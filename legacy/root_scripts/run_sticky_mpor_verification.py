@@ -218,9 +218,32 @@ def _run_native_amccg_check(ore_bin: Path) -> dict[str, object]:
     input_dir.mkdir(parents=True, exist_ok=True)
     shutil.copytree(src, input_dir, dirs_exist_ok=True)
 
+    # This disposable comparison needs active CSA data for CPTY_A; ORE's
+    # current AMC-CG XVA aggregation can fail when that netting set is inactive.
+    netting_path = input_dir / "netting.xml"
+    netting_root = ET.parse(netting_path).getroot()
+    cpty_a_found = False
+    for netting_set in netting_root.findall("./NettingSet"):
+        if (netting_set.findtext("./NettingSetId") or "").strip() != "CPTY_A":
+            continue
+        active_flag = netting_set.find("./ActiveCSAFlag")
+        if active_flag is None:
+            raise RuntimeError("CPTY_A netting set has no ActiveCSAFlag")
+        active_flag.text = "true"
+        cpty_a_found = True
+    if not cpty_a_found:
+        raise RuntimeError("CPTY_A netting set not found in AmericanMonteCarlo/netting.xml")
+    ET.ElementTree(netting_root).write(netting_path, encoding="utf-8", xml_declaration=True)
+
     for ore_name, out_subdir in (("ore_classic.xml", "Output/classic"), ("ore_amccg.xml", "Output/amccg")):
         ore_path = input_dir / ore_name
         root = ET.parse(ore_path).getroot()
+        if ore_name == "ore_classic.xml":
+            portfolio_file = root.find("./Setup/Parameter[@name='portfolioFile']")
+            if portfolio_file is None:
+                raise RuntimeError("ore_classic.xml has no portfolioFile parameter")
+            # Compare exactly the AMC-supported trades with both pricing engines.
+            portfolio_file.text = "portfolio_amccg.xml"
         for analytic in root.findall("./Analytics/Analytic[@type='cashflow']"):
             for node in analytic.findall("./Parameter[@name='active']"):
                 node.text = "N"

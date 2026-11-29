@@ -68,6 +68,7 @@ _EXPORTS = {
     "NettingConfig": ("pythonore.domain.dataclasses", "NettingConfig"),
     "NettingSet": ("pythonore.domain.dataclasses", "NettingSet"),
     "ORESensitivityEntry": ("pythonore.runtime.sensitivity", "ORESensitivityEntry"),
+    "CaseRisk": ("pythonore.runtime.case_sensitivity", "CaseRisk"),
     "ORESwigAdapter": ("pythonore.runtime.runtime", "ORESwigAdapter"),
     "OreSnapshotPythonLgmSensitivityComparator": (
         "pythonore.runtime.sensitivity",
@@ -84,6 +85,7 @@ _EXPORTS = {
     "PythonDynamicSimmCalculator": ("pythonore.runtime.dim", "PythonDynamicSimmCalculator"),
     "PythonLgmAdapter": ("pythonore.runtime.runtime", "PythonLgmAdapter"),
     "PythonSensitivityEntry": ("pythonore.runtime.sensitivity", "PythonSensitivityEntry"),
+    "PortfolioValuationError": ("pythonore.runtime.case_sensitivity", "PortfolioValuationError"),
     "PythonSimpleDynamicSimm": ("pythonore.runtime.dim", "PythonSimpleDynamicSimm"),
     "PythonSimpleDynamicSimmConfig": ("pythonore.runtime.dim", "PythonSimpleDynamicSimmConfig"),
     "PythonVarDimInput": ("pythonore.runtime.dim", "PythonVarDimInput"),
@@ -117,6 +119,7 @@ _EXPORTS = {
         "pythonore.runtime.bermudan",
         "price_bermudan_with_sensis_from_ore_case",
     ),
+    "run_case_sensitivities": ("pythonore.runtime.case_sensitivity", "run_case_sensitivities"),
     "stress_classic_fixing_lines": ("pythonore.runtime.stress_classic_templates", "stress_classic_fixing_lines"),
     "stress_classic_market_lines": ("pythonore.runtime.stress_classic_templates", "stress_classic_market_lines"),
     "stress_classic_native_preset": ("pythonore.runtime.presets", "stress_classic_native_preset"),
@@ -138,6 +141,7 @@ _SUBMODULES = {
     "results": "pythonore.runtime.results",
     "runtime": "pythonore.runtime.runtime",
     "sensitivity": "pythonore.runtime.sensitivity",
+    "case_sensitivity": "pythonore.runtime.case_sensitivity",
 }
 
 for old_name, new_name in _SUBMODULES.items():

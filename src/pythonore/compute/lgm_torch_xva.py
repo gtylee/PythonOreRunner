@@ -8,9 +8,12 @@ state evolution alone.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Mapping, Optional
+from typing import TYPE_CHECKING, Mapping, Optional
 
 import numpy as np
+
+if TYPE_CHECKING:
+    import torch
 
 from .lgm import LGM1F
 from .lgm_torch import _require_torch
@@ -72,7 +75,7 @@ def _natural_cubic_spline_coefficients(x: np.ndarray, y: np.ndarray) -> tuple[np
 @dataclass
 class TorchDiscountCurve:
     times: np.ndarray
-    dfs: np.ndarray
+    dfs: np.ndarray | torch.Tensor
     device: Optional[str] = None
     dtype: object = None
     interpolation: str = "loglinear"
@@ -82,23 +85,27 @@ class TorchDiscountCurve:
     def __post_init__(self) -> None:
         torch = _require_torch()
         times = np.asarray(self.times, dtype=float)
-        dfs = np.asarray(self.dfs, dtype=float)
-        if times.ndim != 1 or dfs.ndim != 1 or times.size != dfs.size:
+        is_tensor = torch.is_tensor(self.dfs)
+        dfs = self.dfs if is_tensor else np.asarray(self.dfs, dtype=float)
+        dfs_size = int(dfs.numel()) if is_tensor else int(dfs.size)
+        if times.ndim != 1 or dfs.ndim != 1 or times.size != dfs_size:
             raise ValueError("times and dfs must be one-dimensional with matching size")
         if times.size < 2:
             raise ValueError("curve requires at least two points")
         if np.any(np.diff(times) <= 0.0):
             raise ValueError("curve times must be strictly increasing")
-        if np.any(dfs <= 0.0):
+        if is_tensor:
+            if not torch.all(torch.isfinite(dfs) & (dfs > 0.0)).item():
+                raise ValueError("curve discount factors must be finite and positive")
+        elif np.any(dfs <= 0.0):
             raise ValueError("curve discount factors must be positive")
         self.times = times
         self.dfs = dfs
-        self.log_dfs = np.log(dfs)
-        self.left_log_slope = (self.log_dfs[1] - self.log_dfs[0]) / max(self.times[1] - self.times[0], 1.0e-12)
-        self.right_log_slope = (self.log_dfs[-1] - self.log_dfs[-2]) / max(self.times[-1] - self.times[-2], 1.0e-12)
         mode = str(self.interpolation).strip().lower()
         if mode not in {"loglinear", "cubic", "logcubic"}:
             raise ValueError("interpolation must be 'loglinear', 'cubic', or 'logcubic'")
+        if is_tensor and mode != "loglinear":
+            raise ValueError("differentiable discount curves currently require loglinear interpolation")
         self.interpolation = mode
         device_obj = torch.device(self.device) if self.device is not None else torch.device("cpu")
         self.device = str(device_obj)
@@ -106,6 +113,9 @@ class TorchDiscountCurve:
             self.dtype = torch.float32 if device_obj.type == "mps" else torch.float64
         self._times_t = torch.as_tensor(times, dtype=self.dtype, device=device_obj)
         self._dfs_t = torch.as_tensor(dfs, dtype=self.dtype, device=device_obj)
+        self.log_dfs = torch.log(self._dfs_t) if is_tensor else np.log(dfs)
+        self.left_log_slope = (self.log_dfs[1] - self.log_dfs[0]) / max(self.times[1] - self.times[0], 1.0e-12)
+        self.right_log_slope = (self.log_dfs[-1] - self.log_dfs[-2]) / max(self.times[-1] - self.times[-2], 1.0e-12)
         if self.interpolation in {"cubic", "logcubic"}:
             basis = np.log(dfs) if self.interpolation == "logcubic" else dfs
             a, b, c, d = _natural_cubic_spline_coefficients(times, np.asarray(basis, dtype=float))
@@ -532,7 +542,7 @@ def deflate_lgm_npv_paths_torch_batched(
     return_numpy: bool = True,
 ):
     torch = _require_torch()
-    with torch.inference_mode():
+    with torch.inference_mode(False):
         t = _clamp_nonnegative_times(times)
         x = torch.as_tensor(x_paths, dtype=disc_curve.dtype, device=disc_curve.device_obj)
         v = torch.as_tensor(npv_paths, dtype=disc_curve.dtype, device=disc_curve.device_obj)
@@ -559,7 +569,7 @@ def swap_npv_paths_from_ore_legs_dual_curve_torch(
     return_numpy: bool = True,
 ):
     torch = _require_torch()
-    with torch.inference_mode():
+    with torch.inference_mode(False):
         eval_times_np = _clamp_nonnegative_times(times)
         x = torch.as_tensor(x_paths, dtype=disc_curve.dtype, device=disc_curve.device_obj)
         if x.ndim != 2 or x.shape[0] != eval_times_np.size:
@@ -658,7 +668,10 @@ def swap_npv_paths_from_ore_legs_dual_curve_torch(
 
         if torch.any(live & fixed):
             if realized_float_coupon is not None:
-                coupons = torch.as_tensor(np.asarray(realized_float_coupon, dtype=float), dtype=x.dtype, device=x.device)
+                if torch.is_tensor(realized_float_coupon):
+                    coupons = realized_float_coupon.to(dtype=x.dtype, device=x.device)
+                else:
+                    coupons = torch.as_tensor(realized_float_coupon, dtype=x.dtype, device=x.device)
             else:
                 coupons = legs_t["float_coupon"][:, None].expand(-1, x.shape[1])
             coupons = torch.nan_to_num(coupons, nan=0.0, posinf=0.0, neginf=0.0)

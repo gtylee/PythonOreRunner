@@ -101,6 +101,18 @@ python -m py_ore_tools.ore_snapshot_cli \
 
 This keeps the run on the Python side and avoids the expensive ORE calibration subprocess.
 
+### 4. Run portfolio sensitivities
+
+Use AAD automatically for supported vanilla swap portfolios. Cases with other
+products, active collateral, or MPOR use quote bumps through the Python runner.
+
+```bash
+python run_case_sensitivities.py path/to/Input/ore.xml --metric CVA --method auto
+```
+
+Use `--method aad` to require the AAD route, or `--method quote-bump` to force
+market quote bumps. Add `--quote-key KEY` to select a quote; it can be repeated.
+
 ### 3. Run pricing only
 
 ```bash
