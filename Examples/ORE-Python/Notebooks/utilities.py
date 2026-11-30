@@ -205,10 +205,15 @@ def is_gz_file(filepath):
 
 def wait_for_gzip_ready(filepath, retries=5, delay=1):
     import gzip
-    """Wait until a gzip file is fully written and readable."""
+    """Wait until scenario data is fully written and readable.
+
+    ORE builds without zlib support write plain CSV even when the output path
+    ends in ``.gz``.  Detect the file format before choosing the reader.
+    """
     for attempt in range(retries):
         try:
-            with gzip.open(filepath, 'rt') as f:
+            open_func = gzip.open if is_gz_file(filepath) else open
+            with open_func(filepath, 'rt') as f:
                 for _ in f:
                     pass
             print(f"✅ Gzip file is ready after {attempt + 1} attempt(s).")
