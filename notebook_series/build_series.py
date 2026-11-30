@@ -3634,7 +3634,8 @@ def notebook_07() -> list[dict]:
             }
             exposure_times = np.array([0.0, 0.29, 0.54, 0.72, 0.96, 1.20])
             sim_times = np.unique(np.concatenate((exposure_times, long_legs["float_fixing_time"][1:])))
-            n_paths = 128
+            n_paths = 1000
+            path_batch_size = 256
             seed = 91
             bump_size = 1.0e-5  # continuous zero-rate shift; DV01 output is per +1 bp
             survival = np.exp(-0.02 * exposure_times)
@@ -3642,7 +3643,10 @@ def notebook_07() -> list[dict]:
             states = simulate_lgm_measure(
                 model, sim_times, n_paths, rng=np.random.default_rng(seed)
             )
-            print(f"Portfolio: {len(trades)} swaps, 1 netting set | paths={n_paths} | seed={seed}")
+            print(
+                f"Portfolio: {len(trades)} swaps, 1 netting set | paths={n_paths} "
+                f"| path batch={path_batch_size} | seed={seed}"
+            )
             """
         ),
         code(
@@ -3733,7 +3737,7 @@ def notebook_07() -> list[dict]:
                     credit=credit if metric == "CVA" else None,
                     n_paths=n_paths,
                     seed=seed,
-                    path_batch_size=32,
+                    path_batch_size=path_batch_size,
                 )
                 aad_elapsed = time.perf_counter() - started
 
