@@ -1,0 +1,48 @@
+{
+  "actual_time_steps": 462,
+  "base_time_steps": 450,
+  "case": "FXFWD_GBPUSD_1Y",
+  "caveat": "ORE CVA and DVA are Monte Carlo estimates; residual XVA difference includes sampling noise as well as model discretization.",
+  "comparison": "Fresh isolated ORE rerun with 20,000 paths; DVA enabled with BANK as own name; PDE repriced on the same ORE outputs.",
+  "grid": [
+    21,
+    21,
+    61
+  ],
+  "metrics": {
+    "CVA": {
+      "absolute_difference": 2.812108180778523,
+      "ore": 7032.91,
+      "python": 7035.722108180778,
+      "relative_difference": 0.00039984987448702216
+    },
+    "DVA": {
+      "absolute_difference": 11.822385803479051,
+      "ore": 846.85,
+      "python": 858.6723858034791,
+      "relative_difference": 0.013960424872739033
+    },
+    "FBA": {
+      "absolute_difference": 0.0,
+      "ore": 0.0,
+      "python": 0.0,
+      "relative_difference": 0.0
+    },
+    "FCA": {
+      "absolute_difference": 0.0,
+      "ore": 0.0,
+      "python": 0.0,
+      "relative_difference": 0.0
+    },
+    "NPV": {
+      "absolute_difference": -3.5309036772232503,
+      "ore": 1087154.416435,
+      "python": 1087150.8855313228,
+      "relative_difference": -3.2478400711481264e-06
+    }
+  },
+  "ore_samples": 20000,
+  "ore_xva": 6186.0599999999995,
+  "python_xva": 6177.049722377299,
+  "xva_cost_convention": "CVA - DVA + FCA + FBA"
+}

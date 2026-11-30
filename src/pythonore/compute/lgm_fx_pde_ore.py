@@ -1,0 +1,521 @@
+"""ORE case adapter for the single-FX/two-LGM-factor PDE example.
+
+This adapter is intentionally strict: it rejects case features that the current
+PDE kernel cannot represent instead of silently substituting toy inputs.
+"""
+
+from __future__ import annotations
+
+import csv
+import json
+from datetime import datetime
+from pathlib import Path
+import xml.etree.ElementTree as ET
+
+import numpy as np
+
+from .irs_xva_utils import (
+    load_ore_default_curve_inputs,
+    load_ore_exposure_profile,
+    parse_lgm_params_from_calibration_xml,
+    parse_lgm_params_from_simulation_xml,
+    survival_probability_from_hazard,
+    _year_fraction_actual_actual,
+)
+from .lgm_fx_pde import LgmFxPDEConfig, price_lgm_fx_forward_pde_aad
+
+
+def _param(root: ET.Element, name: str, default: str = "") -> str:
+    for node in root.findall(f"./Setup/Parameter[@name='{name}']"):
+        return (node.text or default).strip()
+    return default
+
+
+def _resolve_ore_file(value: str, case_dir: Path, input_dir: Path) -> Path:
+    """Resolve absolute paths copied from ORE XML across relocated checkouts."""
+    path = Path(value).expanduser()
+    if path.exists():
+        return path.resolve()
+    candidates = [input_dir / path.name, case_dir / path.name]
+    repo_root = Path(__file__).resolve().parents[3]
+    parts = path.parts
+    if "Examples" in parts:
+        examples_index = parts.index("Examples")
+        candidates.append(repo_root.joinpath(*parts[examples_index:]))
+    candidates.extend((repo_root / "Examples" / "Input" / path.name, repo_root / "Examples" / "Exposure" / "Input" / path.name))
+    for candidate in candidates:
+        if candidate.exists():
+            return candidate.resolve()
+    raise FileNotFoundError(f"ORE input file not found: {value}")
+
+
+def _model_year_fraction(asof: str, value_date: str, day_counter: str) -> float:
+    start = datetime.strptime(asof, "%Y-%m-%d").date()
+    end = datetime.strptime(value_date, "%Y-%m-%d").date()
+    key = str(day_counter).strip().upper().replace(" ", "")
+    if key in {"A365F", "ACT/365(FIXED)", "ACT365F", "ACT/365"}:
+        return (end - start).days / 365.0
+    if key in {"A360", "ACT/360", "ACT360"}:
+        return (end - start).days / 360.0
+    if key in {"ACTUALACTUAL(ISDA)", "ACT/ACT(ISDA)", "ACTUAL/ACTUAL(ISDA)"}:
+        return _year_fraction_actual_actual(start, end)
+    raise ValueError(f"unsupported simulation day counter '{day_counter}'")
+
+
+def _ore_xva(xva_csv: Path, netting_set: str) -> dict[str, float]:
+    with xva_csv.open(newline="", encoding="utf-8") as stream:
+        reader = csv.DictReader(stream)
+        tid_key = "TradeId" if reader.fieldnames and "TradeId" in reader.fieldnames else "#TradeId"
+        for row in reader:
+            if row.get("NettingSetId") == netting_set and not row.get(tid_key, "").strip():
+                def value(key: str) -> float:
+                    raw = (row.get(key, "0") or "0").strip()
+                    return 0.0 if raw in {"", "#N/A"} else float(raw)
+
+                out = {key: value(key) for key in ("CVA", "DVA", "FBA", "FCA")}
+                out["FVA"] = out["FBA"] + out["FCA"]
+                return out
+    raise ValueError(f"ORE aggregate XVA row not found for netting set {netting_set}")
+
+
+def _insert_curve_node(times, dfs, time: float, discount: float):
+    pairs = list(zip(np.asarray(times, dtype=float).tolist(), np.asarray(dfs, dtype=float).tolist()))
+    for index, (node_time, _) in enumerate(pairs):
+        if abs(node_time - time) <= 1.0e-10:
+            pairs[index] = (float(time), float(discount))
+            break
+    else:
+        pairs.append((float(time), float(discount)))
+    pairs.sort(key=lambda item: item[0])
+    return tuple(t for t, _ in pairs), tuple(df for _, df in pairs)
+
+
+def _ore_trade_flow_discounts(flows_csv: Path, trade_id: str) -> dict[str, tuple[str, float]]:
+    out: dict[str, tuple[str, float]] = {}
+    with flows_csv.open(newline="", encoding="utf-8") as stream:
+        for row in csv.DictReader(stream):
+            tid = row.get("TradeId", row.get("#TradeId", ""))
+            if tid != trade_id or row.get("FlowType", "") != "Notional":
+                continue
+            out[row["Currency"].strip().upper()] = (
+                row["PayDate"].strip(), float(row["DiscountFactor"])
+            )
+    return out
+
+
+def _ore_trade_npv(npv_csv: Path, trade_id: str) -> float:
+    with npv_csv.open(newline="", encoding="utf-8") as stream:
+        reader = csv.DictReader(stream)
+        for row in reader:
+            if row.get("TradeId", row.get("#TradeId", "")) == trade_id:
+                return float(row["NPV"])
+    raise ValueError(f"ORE NPV row not found for trade {trade_id}")
+
+
+def _ore_fx_spot(marketdata_csv: Path, base: str, quote: str) -> float:
+    quotes: dict[str, float] = {}
+    with marketdata_csv.open(newline="", encoding="utf-8") as stream:
+        for row in csv.DictReader(stream):
+            datum = row.get("datumId", "").strip().upper()
+            if datum.startswith("FX/RATE/"):
+                quotes[datum] = float(row["datumValue"])
+    direct = f"FX/RATE/{base}/{quote}"
+    inverse = f"FX/RATE/{quote}/{base}"
+    if direct in quotes:
+        return quotes[direct]
+    if inverse in quotes and quotes[inverse] > 0.0:
+        return 1.0 / quotes[inverse]
+    raise ValueError(f"ORE marketdata.csv has no FX spot for {base}/{quote}")
+
+
+def _ore_survival_on_times(
+    curves_csv: Path,
+    curve_name: str,
+    times: np.ndarray,
+    asof_date: str,
+    day_counter: str,
+    hazard_times: np.ndarray,
+    hazard_rates: np.ndarray,
+) -> np.ndarray:
+    """Use ORE's reported survival curve when present, with hazard fallback."""
+    with curves_csv.open(newline="", encoding="utf-8") as stream:
+        headers = {name.strip().lstrip("#") for name in next(csv.reader(stream))}
+    if curve_name in headers:
+        curve_times, survival_nodes = _load_ore_curve_pairs(
+            curves_csv, curve_name, asof_date, day_counter
+        )
+        if np.all((survival_nodes > 0.0) & (survival_nodes <= 1.0 + 1.0e-12)):
+            return np.exp(np.interp(times, curve_times, np.log(survival_nodes)))
+    return survival_probability_from_hazard(times, hazard_times, hazard_rates)
+
+
+def _load_ore_curve_pairs(
+    curves_csv: Path,
+    curve_name: str,
+    asof_date: str,
+    day_counter: str,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Read one ORE report curve using the simulation's date convention."""
+    with curves_csv.open(newline="", encoding="utf-8") as stream:
+        reader = csv.DictReader(stream)
+        fieldnames = reader.fieldnames or []
+        columns = {name.strip().lstrip("#"): name for name in fieldnames if name}
+        column = columns.get(curve_name)
+        if column is None:
+            raise ValueError(f"ORE curves.csv has no curve column '{curve_name}'")
+        nodes: dict[float, float] = {}
+        for row in reader:
+            time = _model_year_fraction(asof_date, row["Date"].strip(), day_counter)
+            nodes.setdefault(time, float(row[column]))
+    if not nodes:
+        raise ValueError(f"ORE curves.csv has no nodes for curve '{curve_name}'")
+    times = np.asarray(sorted(nodes), dtype=float)
+    values = np.asarray([nodes[float(time)] for time in times], dtype=float)
+    if times[0] > 1.0e-12:
+        times = np.insert(times, 0, 0.0)
+        values = np.insert(values, 0, 1.0)
+    else:
+        values[0] = 1.0
+    return times, values
+
+
+def load_lgm_fx_pde_ore_case(
+    case_dir: str | Path,
+    *,
+    trade_id: str | None = None,
+    counterparty: str | None = None,
+    grid_domestic: int = 21,
+    grid_foreign: int = 21,
+    grid_fx: int = 61,
+    time_steps: int = 450,
+) -> tuple[LgmFxPDEConfig, dict[str, object]]:
+    """Load a supported ORE one-FxForward/one-netting-set case into the PDE model.
+
+    Required ORE reports are ``curves.csv``, the trade exposure profile, and
+    ``xva.csv``. Curve time nodes are anchored to ORE's actual as-of date and
+    the exact FX-forward payment-date discount factors are taken from
+    ``flows.csv``. Calibrated parameters are read from ``Output/calibration.xml``
+    when available, with ``Input/simulation.xml`` as the fallback. Spot, trade
+    direction, notional, and strike are read from ORE outputs and the portfolio.
+    """
+    root_dir = Path(case_dir).resolve()
+    input_dir, output_dir = root_dir / "Input", root_dir / "Output"
+    ore_xml = input_dir / "ore.xml"
+    portfolio_xml = input_dir / "portfolio.xml"
+    simulation_xml = input_dir / "simulation.xml"
+    product_json = input_dir / "product_py_compare.json"
+    for required in (ore_xml, portfolio_xml, simulation_xml):
+        if not required.exists():
+            raise FileNotFoundError(required)
+
+    spec = json.loads(product_json.read_text(encoding="utf-8")) if product_json.exists() else {}
+    sim_root = ET.parse(simulation_xml).getroot()
+    model_domestic_hint = (sim_root.findtext("./CrossAssetModel/DomesticCcy") or "").strip().upper()
+    if len(model_domestic_hint) != 3:
+        raise ValueError("simulation.xml must define CrossAssetModel/DomesticCcy")
+    portfolio = ET.parse(portfolio_xml).getroot()
+    trades = portfolio.findall("./Trade")
+    if len(trades) != 1 or (trades[0].findtext("./TradeType") or "").strip() != "FxForward":
+        raise NotImplementedError("PDE adapter supports exactly one FxForward trade")
+    trade = trades[0]
+    selected_trade = trade_id or trade.attrib.get("id", "")
+    if not selected_trade or selected_trade != trade.attrib.get("id", ""):
+        raise ValueError("trade_id must identify the sole FxForward in portfolio.xml")
+    fx_data = trade.find("./FxForwardData")
+    if fx_data is None:
+        raise ValueError("FxForwardData is missing from the ORE trade")
+    bought_ccy = (fx_data.findtext("./BoughtCurrency") or "").strip().upper()
+    sold_ccy = (fx_data.findtext("./SoldCurrency") or "").strip().upper()
+    bought_amount = abs(float((fx_data.findtext("./BoughtAmount") or "0").strip()))
+    sold_amount = abs(float((fx_data.findtext("./SoldAmount") or "0").strip()))
+    if len(bought_ccy) != 3 or len(sold_ccy) != 3 or bought_amount <= 0.0 or sold_amount <= 0.0:
+        raise ValueError("FxForwardData must contain valid bought/sold currencies and non-zero amounts")
+    trade_currencies = {bought_ccy, sold_ccy}
+    if len(trade_currencies) != 2 or model_domestic_hint not in trade_currencies:
+        raise NotImplementedError("the two FxForward currencies must include the ORE domestic currency")
+    quote = model_domestic_hint
+    base = next(ccy for ccy in trade_currencies if ccy != quote)
+    pair = f"{base}/{quote}"
+    if spec.get("pair") and str(spec["pair"]).upper().replace("-", "/") != pair:
+        raise ValueError("product_py_compare.json pair does not match portfolio.xml")
+    if bought_ccy == base:
+        position_sign = 1.0
+        notional_base = bought_amount
+        strike = sold_amount / bought_amount
+    else:
+        position_sign = -1.0
+        notional_base = sold_amount
+        strike = bought_amount / sold_amount
+    discount_columns = spec.get("discount_columns", {})
+    if base not in discount_columns or quote not in discount_columns:
+        raise ValueError(
+            "product_py_compare.json must map each trade currency to its ORE curves.csv discount column"
+        )
+    netting_set = (trade.findtext("./Envelope/NettingSetId") or "").strip()
+    cpty = counterparty or (trade.findtext("./Envelope/CounterParty") or "").strip()
+    if not netting_set or not cpty:
+        raise ValueError("trade must define both CounterParty and NettingSetId")
+
+    ore_root = ET.parse(ore_xml).getroot()
+    analytics = ore_root.find("./Analytics/Analytic[@type='xva']")
+    if analytics is None:
+        raise ValueError("ORE case has no XVA analytic configuration")
+    xva_params = {n.get("name"): (n.text or "").strip() for n in analytics.findall("./Parameter")}
+    cva_enabled = xva_params.get("cva", "N").upper() == "Y"
+    dva_enabled = xva_params.get("dva", "N").upper() == "Y"
+    fva_enabled = xva_params.get("fva", "N").upper() == "Y"
+
+    csa_value = xva_params.get("csaFile", "").strip()
+    if csa_value:
+        csa_file = _resolve_ore_file(csa_value, root_dir, input_dir)
+        csa_root = ET.parse(csa_file).getroot()
+        ns_node = next(
+            (n for n in csa_root.findall("./NettingSet") if (n.findtext("./NettingSetId") or "").strip() == netting_set),
+            None,
+        )
+        if ns_node is not None:
+            active = (ns_node.findtext("./ActiveCSAFlag") or "false").strip().lower()
+            mpor = (ns_node.findtext("./CSADetails/MarginPeriodOfRisk") or "0W").strip().upper()
+            if active == "true" or mpor not in {"0W", "0D", "0Y", "0"}:
+                raise NotImplementedError("PDE parity adapter requires inactive CSA and zero MPOR")
+
+    calibrated_model_file = output_dir / "calibration.xml"
+    model_root = ET.parse(calibrated_model_file).getroot() if calibrated_model_file.exists() else sim_root
+    model_source = "Output/calibration.xml" if calibrated_model_file.exists() else "Input/simulation.xml"
+    asof_date = _param(ore_root, "asofDate")
+    model_day_counter = (sim_root.findtext("./DayCounter") or "A365F").strip()
+    model_domestic = (model_root.findtext("./DomesticCcy") or model_root.findtext("./CrossAssetModel/DomesticCcy") or "").strip().upper()
+    if model_domestic != quote:
+        raise NotImplementedError("FX pair quote currency must equal the ORE model domestic currency")
+    currencies = [n.text.strip().upper() for n in model_root.findall("./Currencies/Currency") if n.text]
+    if not currencies:
+        currencies = [n.text.strip().upper() for n in model_root.findall("./CrossAssetModel/Currencies/Currency") if n.text]
+    if set(currencies) != {base, quote}:
+        raise NotImplementedError("PDE adapter supports exactly the two trade currencies in CrossAssetModel")
+
+    if calibrated_model_file.exists():
+        ir_data = {
+            ccy: parse_lgm_params_from_calibration_xml(str(calibrated_model_file), ccy_key=ccy)
+            for ccy in (quote, base)
+        }
+    else:
+        ir_data = {
+            ccy: parse_lgm_params_from_simulation_xml(str(simulation_xml), ccy_key=ccy)
+            for ccy in (quote, base)
+        }
+    alpha_dom_values = np.asarray(ir_data[quote]["alpha_values"], dtype=float) / float(ir_data[quote]["scaling"])
+    alpha_for_values = np.asarray(ir_data[base]["alpha_values"], dtype=float) / float(ir_data[base]["scaling"])
+    kappa_dom_values = np.asarray(ir_data[quote]["kappa_values"], dtype=float)
+    kappa_for_values = np.asarray(ir_data[base]["kappa_values"], dtype=float)
+    if alpha_dom_values.size == 0 or alpha_for_values.size == 0 or kappa_dom_values.size == 0 or kappa_for_values.size == 0:
+        raise ValueError("simulation.xml has an empty LGM parameter schedule")
+
+    pair_key = pair.replace("/", "")
+    fx_node = model_root.find(f"./ForeignExchangeModels/CrossCcyLGM[@foreignCcy='{base}']")
+    if fx_node is None:
+        fx_node = model_root.find(f"./CrossAssetModel/ForeignExchangeModels/CrossCcyLGM[@foreignCcy='{base}']")
+    if fx_node is None:
+        raise ValueError(f"simulation.xml lacks CrossCcyLGM for foreign currency {base}")
+    fx_domestic = (fx_node.findtext("./DomesticCcy") or "").strip().upper()
+    if fx_domestic != quote:
+        raise NotImplementedError("CrossCcyLGM domestic currency does not match FX quote currency")
+    sigma_node = fx_node.find("./Sigma")
+    if sigma_node is None:
+        raise ValueError("CrossCcyLGM has no Sigma block")
+    fx_vol_values = tuple(float(x.strip()) for x in (sigma_node.findtext("./InitialValue") or "").split(",") if x.strip())
+    fx_vol_times = tuple(float(x.strip()) for x in (sigma_node.findtext("./TimeGrid") or "").split(",") if x.strip())
+    if not fx_vol_values:
+        raise ValueError("CrossCcyLGM has an empty Sigma schedule")
+    fx_vol = fx_vol_values[0]
+
+    corr_nodes = model_root.findall("./InstantaneousCorrelations/Correlation")
+    if not corr_nodes:
+        corr_nodes = model_root.findall("./CrossAssetModel/InstantaneousCorrelations/Correlation")
+    corr = {tuple(sorted((a, b))): float((n.text or "0").strip()) for n in corr_nodes for a, b in [(n.get("factor1", ""), n.get("factor2", ""))]}
+    rho_bq = corr.get(tuple(sorted((f"IR:{base}", f"IR:{quote}"))), 0.0)
+    rho_bfx = corr.get(tuple(sorted((f"IR:{base}", f"FX:{pair_key}"))), 0.0)
+    rho_qfx = corr.get(tuple(sorted((f"IR:{quote}", f"FX:{pair_key}"))), 0.0)
+    curves_csv = output_dir / "curves.csv"
+    curve_data = {}
+    for ccy in (quote, base):
+        column = str(discount_columns[ccy])
+        times, dfs = _load_ore_curve_pairs(curves_csv, column, asof_date, model_day_counter)
+        curve_data[ccy] = (tuple(times.tolist()), tuple(dfs.tolist()))
+
+    exposure_csv = output_dir / f"exposure_trade_{selected_trade}.csv"
+    profile = load_ore_exposure_profile(str(exposure_csv))
+    value_date = (trade.findtext("./FxForwardData/ValueDate") or "").strip()
+    maturity = _model_year_fraction(asof_date, value_date, model_day_counter)
+    flow_discounts = _ore_trade_flow_discounts(output_dir / "flows.csv", selected_trade)
+    for ccy in (base, quote):
+        if ccy not in flow_discounts:
+            raise ValueError(f"ORE flows.csv has no notional discount factor for {ccy}")
+        flow_date, flow_df = flow_discounts[ccy]
+        flow_time = _model_year_fraction(asof_date, flow_date, model_day_counter)
+        times, dfs = curve_data[ccy]
+        curve_data[ccy] = _insert_curve_node(times, dfs, flow_time, flow_df)
+    all_model_times = np.asarray([
+        _model_year_fraction(asof_date, str(d), model_day_counter) for d in profile["date"]
+    ], dtype=float)
+    # ORE simulations often continue for the full grid horizon after this trade
+    # has matured. Those zero-exposure rows are useful for the report comparison,
+    # but are outside the PDE's trade horizon and must not become default events.
+    active_profile = all_model_times <= maturity + 1.0e-12
+    exposure_times = tuple(all_model_times[active_profile].tolist())
+
+    market_data_file = _resolve_ore_file(_param(ore_root, "marketDataFile"), root_dir, input_dir)
+    todaysmarket_file = _resolve_ore_file(_param(ore_root, "marketConfigFile"), root_dir, input_dir)
+    credit = load_ore_default_curve_inputs(str(todaysmarket_file), str(market_data_file), cpty_name=cpty)
+    surv_cpty = _ore_survival_on_times(
+        curves_csv,
+        cpty,
+        np.asarray(exposure_times),
+        asof_date,
+        model_day_counter,
+        np.asarray(credit["hazard_times"], dtype=float),
+        np.asarray(credit["hazard_rates"], dtype=float),
+    )
+    own_credit = None
+    surv_own: np.ndarray | None = None
+    dva_name = xva_params.get("dvaName", "").strip()
+    if dva_enabled and dva_name:
+        own_credit = load_ore_default_curve_inputs(
+            str(todaysmarket_file), str(market_data_file), cpty_name=dva_name
+        )
+        surv_own = _ore_survival_on_times(
+            curves_csv,
+            dva_name,
+            np.asarray(exposure_times),
+            asof_date,
+            model_day_counter,
+            np.asarray(own_credit["hazard_times"], dtype=float),
+            np.asarray(own_credit["hazard_rates"], dtype=float),
+        )
+    curve_tdom, curve_dfdom = curve_data[quote]
+    curve_tfor, curve_dffor = curve_data[base]
+    domestic_zero = -float(np.interp(maturity, curve_tdom, np.log(curve_dfdom))) / maturity
+    foreign_zero = -float(np.interp(maturity, curve_tfor, np.log(curve_dffor))) / maturity
+    funding_borrow = ((), ())
+    funding_lend = ((), ())
+    funding_borrow_name = xva_params.get("fvaBorrowingCurve", "").strip()
+    funding_lend_name = xva_params.get("fvaLendingCurve", "").strip()
+    if fva_enabled and (funding_borrow_name or funding_lend_name):
+        with curves_csv.open(encoding="utf-8") as stream:
+            curve_columns = {h.strip() for h in stream.readline().lstrip("#").strip().split(",")}
+        for name in (funding_borrow_name, funding_lend_name):
+            if name and name not in curve_columns:
+                raise NotImplementedError(
+                    f"funding curve '{name}' is not present in ORE curves.csv; include it in the curves analytic"
+                )
+        if funding_borrow_name:
+            funding_borrow = _load_ore_curve_pairs(
+                curves_csv, funding_borrow_name, asof_date, model_day_counter
+            )
+        if funding_lend_name:
+            funding_lend = _load_ore_curve_pairs(
+                curves_csv, funding_lend_name, asof_date, model_day_counter
+            )
+    elif fva_enabled:
+        # ORE with FVA switched on but no borrowing/lending curve reports zero FVA.
+        funding_borrow = ((), ())
+
+    config = LgmFxPDEConfig(
+        pair=pair,
+        spot=_ore_fx_spot(output_dir / "marketdata.csv", base, quote),
+        strike=strike,
+        notional_base=notional_base,
+        position_sign=position_sign,
+        maturity=maturity,
+        domestic_rate=float(domestic_zero),
+        foreign_rate=float(foreign_zero),
+        alpha_domestic=float(alpha_dom_values[0]),
+        alpha_foreign=float(alpha_for_values[0]),
+        kappa_domestic=float(kappa_dom_values[0]),
+        kappa_foreign=float(kappa_for_values[0]),
+        fx_vol=fx_vol,
+        alpha_domestic_times=tuple(float(x) for x in ir_data[quote]["alpha_times"]),
+        alpha_domestic_values=tuple(float(x) for x in alpha_dom_values),
+        alpha_foreign_times=tuple(float(x) for x in ir_data[base]["alpha_times"]),
+        alpha_foreign_values=tuple(float(x) for x in alpha_for_values),
+        kappa_domestic_times=tuple(float(x) for x in ir_data[quote]["kappa_times"]),
+        kappa_domestic_values=tuple(float(x) for x in kappa_dom_values),
+        kappa_foreign_times=tuple(float(x) for x in ir_data[base]["kappa_times"]),
+        kappa_foreign_values=tuple(float(x) for x in kappa_for_values),
+        fx_vol_times=fx_vol_times,
+        fx_vol_values=fx_vol_values,
+        corr_domestic_foreign=rho_bq,
+        corr_domestic_fx=rho_qfx,
+        corr_foreign_fx=rho_bfx,
+        counterparty_hazard=float(np.asarray(credit["hazard_rates"], dtype=float)[0]),
+        own_hazard=float(np.asarray(own_credit["hazard_rates"], dtype=float)[0]) if own_credit else 0.0,
+        counterparty_recovery=float(credit["recovery"]),
+        own_recovery=float(own_credit["recovery"]) if own_credit else 0.40,
+        funding_spread=0.0,
+        compute_cva=cva_enabled,
+        compute_dva=dva_enabled,
+        compute_fva=fva_enabled,
+        time_steps=time_steps,
+        exposure_times=exposure_times,
+        counterparty_survival=tuple(surv_cpty.tolist()),
+        own_survival=tuple(surv_own.tolist()) if surv_own is not None else (),
+        domestic_curve_times=curve_tdom,
+        domestic_curve_dfs=curve_dfdom,
+        foreign_curve_times=curve_tfor,
+        foreign_curve_dfs=curve_dffor,
+        funding_borrow_curve_times=tuple(float(x) for x in funding_borrow[0]),
+        funding_borrow_curve_dfs=tuple(float(x) for x in funding_borrow[1]),
+        funding_lend_curve_times=tuple(float(x) for x in funding_lend[0]),
+        funding_lend_curve_dfs=tuple(float(x) for x in funding_lend[1]),
+        grid_domestic=grid_domestic,
+        grid_foreign=grid_foreign,
+        grid_fx=grid_fx,
+    )
+    ore_xva = _ore_xva(output_dir / "xva.csv", netting_set)
+    reference = {
+        "case_dir": str(root_dir),
+        "trade_id": selected_trade,
+        "netting_set": netting_set,
+        "counterparty": cpty,
+        "ore_cva": ore_xva["CVA"],
+        "ore_dva": ore_xva["DVA"],
+        "ore_fba": ore_xva["FBA"],
+        "ore_fca": ore_xva["FCA"],
+        "ore_fva": ore_xva["FVA"],
+        "ore_npv": _ore_trade_npv(output_dir / "npv.csv", selected_trade),
+        "dva_name": dva_name if dva_enabled else None,
+        "dva_enabled": dva_enabled,
+        "cva_enabled": cva_enabled,
+        "fva_enabled": fva_enabled,
+        "funding_borrow_curve": funding_borrow_name or None,
+        "funding_lend_curve": funding_lend_name or None,
+        "own_survival": list(surv_own) if surv_own is not None else [],
+        "ore_times": list(profile["time"]),
+        "model_times": list(all_model_times),
+        "ore_epe": list(profile["epe"]),
+        "ore_ene": list(profile["ene"]),
+        "model_domestic_currency": model_domestic,
+        "model_parameter_source": model_source,
+        "correlations": {
+            "rate_rate": rho_bq,
+            "foreign_fx": rho_bfx,
+            "domestic_fx": rho_qfx,
+        },
+    }
+    return config, reference
+
+
+def run_lgm_fx_pde_ore_case(case_dir: str | Path, **kwargs) -> dict[str, object]:
+    config, reference = load_lgm_fx_pde_ore_case(case_dir, **kwargs)
+    result = price_lgm_fx_forward_pde_aad(config)
+    result["ore_reference"] = reference
+    for metric in ("CVA", "DVA", "FBA", "FCA", "FVA"):
+        key = metric.lower()
+        diff = float(result[metric] - reference[f"ore_{key}"])
+        result[f"{key}_abs_diff_vs_ore"] = diff
+        result[f"{key}_rel_diff_vs_ore"] = diff / max(abs(float(reference[f"ore_{key}"])), 1.0)
+    result["npv_abs_diff_vs_ore"] = float(result["NPV"] - reference["ore_npv"])
+    result["npv_rel_diff_vs_ore"] = result["npv_abs_diff_vs_ore"] / max(abs(reference["ore_npv"]), 1.0)
+    return result
+
+
+__all__ = ["load_lgm_fx_pde_ore_case", "run_lgm_fx_pde_ore_case"]

@@ -1,0 +1,58 @@
+{
+  "case": "tests/fixtures/lgm_fx_pde_ore",
+  "note": "ORE XVA is the case report estimate; use a path-matched fresh ORE run when assessing residual Monte Carlo noise.",
+  "ore": {
+    "CVA": 7025.54,
+    "NPV": 1087154.416435
+  },
+  "rows": [
+    {
+      "CVA": 7038.26403488106,
+      "CVA_abs_diff_vs_ore": 12.724034881060106,
+      "CVA_change_from_previous_grid": null,
+      "NPV": 1087146.7092413055,
+      "NPV_abs_diff_vs_ore": -7.707193694543093,
+      "actual_time_steps": 313,
+      "base_time_steps": 300,
+      "explicit_stability_number": 0.057642067526072635,
+      "grid": [
+        17,
+        17,
+        41
+      ],
+      "no_aad_seconds": 2.487958624958992
+    },
+    {
+      "CVA": 7035.722108180778,
+      "CVA_abs_diff_vs_ore": 10.182108180778414,
+      "CVA_change_from_previous_grid": -2.5419267002816923,
+      "NPV": 1087150.8855313228,
+      "NPV_abs_diff_vs_ore": -3.5309036772232503,
+      "actual_time_steps": 462,
+      "base_time_steps": 450,
+      "explicit_stability_number": 0.0723984182855545,
+      "grid": [
+        21,
+        21,
+        61
+      ],
+      "no_aad_seconds": 3.2283497899770737
+    },
+    {
+      "CVA": 7032.801855266338,
+      "CVA_abs_diff_vs_ore": 7.261855266337989,
+      "CVA_change_from_previous_grid": -2.9202529144404252,
+      "NPV": 1087152.4034894996,
+      "NPV_abs_diff_vs_ore": -2.0129455004353076,
+      "actual_time_steps": 713,
+      "base_time_steps": 700,
+      "explicit_stability_number": 0.07525816738865654,
+      "grid": [
+        25,
+        25,
+        81
+      ],
+      "no_aad_seconds": 20.08890825137496
+    }
+  ]
+}

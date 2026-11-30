@@ -1,0 +1,14 @@
+{
+  "trade_id": "FXFWD_GBPUSD_1Y",
+  "pair": "GBP/USD",
+  "notional_base": 10000000.0,
+  "strike": 1.285,
+  "spot0": 1.3946101796,
+  "maturity": 1.066015,
+  "discount_columns": {
+    "USD": "USD-LIBOR-3M",
+    "GBP": "GBP-LIBOR-6M",
+    "EUR": "EUR-EURIBOR-6M",
+    "CAD": "CAD-CDOR-3M"
+  }
+}

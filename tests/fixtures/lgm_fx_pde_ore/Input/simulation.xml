@@ -1,0 +1,92 @@
+<?xml version="1.0"?>
+<Simulation>
+  <Parameters>
+    <Discretization>Exact</Discretization>
+    <Grid>81,3M</Grid>
+    <Calendar>USD,GBP</Calendar>
+    <Sequence>SobolBrownianBridge</Sequence>
+    <Scenario>Simple</Scenario>
+    <Seed>42</Seed>
+    <Samples>2000</Samples>
+    <Ordering>Steps</Ordering>
+    <DirectionIntegers>JoeKuoD7</DirectionIntegers>
+  </Parameters>
+  <CrossAssetModel>
+    <DomesticCcy>USD</DomesticCcy>
+    <Currencies>
+      <Currency>USD</Currency>
+      <Currency>GBP</Currency>
+    </Currencies>
+    <BootstrapTolerance>0.0001</BootstrapTolerance>
+    <Measure>LGM</Measure>
+    <InterestRateModels>
+      <LGM ccy="USD">
+        <CalibrationType>Bootstrap</CalibrationType>
+        <Volatility>
+          <Calibrate>N</Calibrate>
+          <VolatilityType>Hagan</VolatilityType>
+          <ParamType>Piecewise</ParamType>
+          <TimeGrid>1.0,2.0,3.0,5.0,7.0,10.0</TimeGrid>
+          <InitialValue>0.01,0.01,0.01,0.01,0.01,0.01,0.01</InitialValue>
+        </Volatility>
+        <Reversion>
+          <Calibrate>N</Calibrate>
+          <ReversionType>HullWhite</ReversionType>
+          <ParamType>Constant</ParamType>
+          <TimeGrid/>
+          <InitialValue>0.03</InitialValue>
+        </Reversion>
+        <ParameterTransformation><ShiftHorizon>0.0</ShiftHorizon><Scaling>1.0</Scaling></ParameterTransformation>
+      </LGM>
+      <LGM ccy="GBP">
+        <CalibrationType>Bootstrap</CalibrationType>
+        <Volatility>
+          <Calibrate>N</Calibrate>
+          <VolatilityType>Hagan</VolatilityType>
+          <ParamType>Piecewise</ParamType>
+          <TimeGrid>1.0,2.0,3.0,5.0,7.0,10.0</TimeGrid>
+          <InitialValue>0.01,0.01,0.01,0.01,0.01,0.01,0.01</InitialValue>
+        </Volatility>
+        <Reversion>
+          <Calibrate>N</Calibrate>
+          <ReversionType>HullWhite</ReversionType>
+          <ParamType>Constant</ParamType>
+          <TimeGrid/>
+          <InitialValue>0.03</InitialValue>
+        </Reversion>
+        <ParameterTransformation><ShiftHorizon>0.0</ShiftHorizon><Scaling>1.0</Scaling></ParameterTransformation>
+      </LGM>
+    </InterestRateModels>
+    <ForeignExchangeModels>
+      <CrossCcyLGM foreignCcy="GBP">
+        <DomesticCcy>USD</DomesticCcy>
+        <CalibrationType>Bootstrap</CalibrationType>
+        <Sigma>
+          <Calibrate>N</Calibrate>
+          <ParamType>Piecewise</ParamType>
+          <TimeGrid>1.0,2.0,3.0,5.0,7.0,10.0</TimeGrid>
+          <InitialValue>0.10,0.10,0.10,0.10,0.10,0.10,0.10</InitialValue>
+        </Sigma>
+        <CalibrationOptions><Expiries>1Y,2Y,3Y,5Y,10Y</Expiries><Strikes/></CalibrationOptions>
+      </CrossCcyLGM>
+    </ForeignExchangeModels>
+    <InstantaneousCorrelations>
+      <Correlation factor1="IR:USD" factor2="IR:GBP">0.3</Correlation>
+      <Correlation factor1="IR:USD" factor2="FX:GBPUSD">0.0</Correlation>
+      <Correlation factor1="IR:GBP" factor2="FX:GBPUSD">0.0</Correlation>
+    </InstantaneousCorrelations>
+  </CrossAssetModel>
+  <Market>
+    <BaseCurrency>USD</BaseCurrency>
+    <Currencies><Currency>USD</Currency><Currency>GBP</Currency></Currencies>
+    <YieldCurves>
+      <Configuration>
+        <Tenors>3M,6M,1Y,2Y,3Y,4Y,5Y,7Y,10Y,12Y,15Y,20Y</Tenors>
+        <Interpolation>LogLinear</Interpolation>
+        <Extrapolation>Y</Extrapolation>
+      </Configuration>
+    </YieldCurves>
+    <Indices><Index>USD-LIBOR-3M</Index><Index>GBP-LIBOR-6M</Index></Indices>
+    <DefaultCurves><Names/><Tenors>6M,1Y,2Y,5Y,10Y</Tenors></DefaultCurves>
+  </Market>
+</Simulation>
