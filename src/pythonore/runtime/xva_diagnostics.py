@@ -548,8 +548,8 @@ def _parse_args() -> argparse.Namespace:
         choices=["numpy", "ore_parity", "ore_sobol_direct"],
         default="ore_parity",
         help=(
-            "RNG mode; ore_sobol_direct requires QuantLib and a single-factor, "
-            "base-currency IR-only case"
+            "RNG mode; ore_sobol_direct requires QuantLib and base-currency IR trades "
+            "with LGM/CrossCcyLGM factors and the base IR factor first"
         ),
     )
     p.add_argument(

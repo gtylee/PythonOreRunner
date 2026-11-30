@@ -2144,9 +2144,9 @@ def notebook_05() -> list[dict]:
             - how to load a repo parity case into `XVASnapshot` and run both engines explicitly
             - how to read the dual-engine metric table and charts
 
-            **RNG scope:** the live parity case below contains a multi-currency/multi-factor model. Keep its configured RNG;
-            `ore_sobol_direct` is intentionally restricted to single-factor, base-currency IR-only portfolios. The companion
-            Python-only notebook includes a small IRS-only direct-mode example.
+            **RNG alignment:** for this base-currency EUR swap, Python's `ore_sobol_direct` mode reproduces the full
+            ORE Sobol factor dimension and extracts the first EUR rate factor. It reads the path count, process grid,
+            calendar, seed, ordering, direction integers, and factor order from `simulation.xml`.
             """
         ),
         code(BOOTSTRAP),
@@ -2185,6 +2185,7 @@ def notebook_05() -> list[dict]:
             # Use the case's calibrated ORE output curves for Python parity.
             _python_params = dict(live_snapshot.config.params)
             _python_params["python.use_ore_output_curves"] = "Y"
+            _python_params["python.lgm_rng_mode"] = "ore_sobol_direct"
             # Keep this reconciliation on float64; MPS uses float32 and loses
             # precision when the two multi-million-euro swap legs nearly cancel.
             _python_params["python.torch_device"] = "cpu"
@@ -2246,6 +2247,8 @@ def notebook_05() -> list[dict]:
             print("Input dir:", live_meta["input_dir"])
             print("Trade ids:", live_meta["trade_ids"])
             print("Native snapshot num_paths (Python + ORE-SWIG):", live_meta["num_paths"])
+            print("Python RNG mode:", live_py_cold_result.metadata.get("python_lgm_rng_mode"))
+            print("Python ORE factor layout:", live_py_cold_result.metadata.get("python_lgm_rng_factor_layout"))
             print("Python cold (init+session+run) (s):", round(live_py_cold_elapsed, 4))
             print("Python warm (run only) (s):", round(live_py_warm_elapsed, 4))
             if live_ore_cold_elapsed is not None:

@@ -378,6 +378,27 @@ def _resolve_fx_pair_name(ccy1: str, ccy2: str, available_pairs: Sequence[str]) 
     return direct
 
 
+class _SelectedSobolBrownianFactor:
+    """Expose one component of ORE's multi-factor Sobol path to the 1F LGM simulator."""
+
+    def __init__(self, generator: Any, factor_index: int, steps: int):
+        self.generator = generator
+        self.factor_index = int(factor_index)
+        self.steps = int(steps)
+
+    def next_sequence(self, size: int) -> np.ndarray:
+        if int(size) != self.steps:
+            raise ValueError(f"ORE Sobol factor view expects {self.steps} steps, got {int(size)}")
+        path = np.asarray(self.generator.next_path(), dtype=float)
+        if path.ndim != 2 or path.shape[0] != self.steps:
+            raise ValueError("ORE Sobol generator returned an unexpected path shape")
+        if self.factor_index < 0 or self.factor_index >= path.shape[1]:
+            raise ValueError(
+                f"ORE Sobol factor index {self.factor_index} is outside {path.shape[1]} factors"
+            )
+        return path[:, self.factor_index]
+
+
 class PythonLgmAdapter:
     """Adapter that values supported trades using the Python LGM stack."""
 
@@ -1331,6 +1352,8 @@ class PythonLgmAdapter:
             f"metrics={','.join(sorted(result.xva_by_metric)) if result.xva_by_metric else 'none'}"
         )
         result.metadata["python_lgm_rng_mode"] = rng_mode
+        if rng_mode == "ore_sobol_direct":
+            result.metadata["python_lgm_rng_factor_layout"] = self._ore_sobol_direct_factor_layout(snapshot)
         result.metadata["irs_pricing_backend"] = f"torch:{irs_backend[3]}" if irs_backend is not None else "numpy"
         if self._last_irs_backend_error:
             result.metadata["irs_pricing_backend_error"] = self._last_irs_backend_error
@@ -3178,9 +3201,9 @@ class PythonLgmAdapter:
 
         def parse_calendar(name: str):
             aliases = {
-                "TGT": "TARGET", "EUTA": "TARGET", "USD": "US", "USNY": "US",
+                "TGT": "TARGET", "EUTA": "TARGET", "EUR": "TARGET", "USD": "US", "USNY": "US",
                 "US-SET": "US", "GBLO": "GB", "GBP": "GB", "DEU": "DE",
-                "FRA": "DE", "JPN": "JP", "CAN": "CA", "AUS": "AU",
+                "FRA": "DE", "CHF": "Switzerland", "JPN": "JP", "CAN": "CA", "AUS": "AU",
             }
             name = aliases.get(name.strip(), name.strip())
             if name == "TARGET":
@@ -3304,11 +3327,99 @@ class PythonLgmAdapter:
             raise EngineRunError(f"Cannot reproduce ORE Sobol DateGrid: {exc}") from exc
 
     @staticmethod
-    def _validate_ore_sobol_direct_scope(snapshot: XVASnapshot, inputs: _PythonLgmInputs) -> None:
-        if inputs.stochastic_fx_pairs or any(spec.kind == "FXForward" for spec in inputs.trade_specs):
+    def _ore_sobol_direct_factor_layout(snapshot: XVASnapshot) -> Dict[str, Any]:
+        """Return ORE's factor dimension and the base-currency IR factor index.
+
+        The direct path mode supports one-factor LGM and CrossCcyLGM components.
+        ORE lays IR factors out in the CAM currency order, followed by FX factors
+        for modeled foreign currencies. The target IR component must be first so
+        its correlated Brownian driver remains the first Sobol component.
+        """
+        sim_xml = snapshot.config.xml_buffers.get("simulation.xml", "")
+        try:
+            root = ET.fromstring(sim_xml) if sim_xml else None
+            cam = root.find("./CrossAssetModel") if root is not None else None
+        except ET.ParseError as exc:
+            raise EngineRunError(f"Cannot parse simulation.xml CAM factor layout: {exc}") from exc
+        if cam is None:
+            return {
+                "factor_count": 1,
+                "factor_index": 0,
+                "factor_labels": [f"IR:{snapshot.config.base_currency.upper()}"],
+            }
+
+        unsupported_blocks = (
+            "CommodityModels", "EquityModels", "InflationModels", "InflationIndexModels",
+            "CreditModels", "CreditStateModels",
+        )
+        active = [
+            name for name in unsupported_blocks
+            if (node := cam.find(f"./{name}")) is not None and len(node)
+        ]
+        if active:
             raise EngineRunError(
-                "ore_sobol_direct currently supports single-factor IR-only portfolios; "
+                "ore_sobol_direct supports LGM and CrossCcyLGM factors only; "
+                f"simulation.xml configures {', '.join(active)}"
+            )
+
+        domestic = (cam.findtext("./DomesticCcy") or snapshot.config.base_currency).strip().upper()
+        currencies = [
+            str(node.text or "").strip().upper()
+            for node in cam.findall("./Currencies/Currency")
+            if str(node.text or "").strip()
+        ]
+        if not currencies:
+            currencies = [domestic]
+        if domestic not in currencies:
+            currencies.insert(0, domestic)
+
+        ir_block = cam.find("./InterestRateModels")
+        ir_nodes = list(ir_block) if ir_block is not None else []
+        if any(node.tag != "LGM" for node in ir_nodes):
+            raise EngineRunError("ore_sobol_direct requires one-factor LGM rate components")
+        ir_models = {str(node.attrib.get("ccy", "")).strip().upper() for node in ir_nodes}
+        if not ir_models:
+            raise EngineRunError("ore_sobol_direct requires at least one LGM rate component")
+        ir_ccys = [ccy for ccy in currencies if ccy in ir_models or "DEFAULT" in ir_models]
+
+        target_ccy = snapshot.config.base_currency.upper()
+        if target_ccy not in ir_ccys:
+            raise EngineRunError(f"ore_sobol_direct has no LGM factor for {target_ccy}")
+        factor_index = ir_ccys.index(target_ccy)
+        if factor_index != 0:
+            raise EngineRunError(
+                "ore_sobol_direct currently requires the base-currency IR factor to be first "
+                "in CrossAssetModel/Currencies"
+            )
+
+        fx_block = cam.find("./ForeignExchangeModels")
+        fx_nodes = list(fx_block) if fx_block is not None else []
+        if any(node.tag != "CrossCcyLGM" for node in fx_nodes):
+            raise EngineRunError("ore_sobol_direct requires one-factor CrossCcyLGM FX components")
+        fx_models = {str(node.attrib.get("foreignCcy", "")).strip().upper() for node in fx_nodes}
+        fx_ccys = [
+            ccy for ccy in currencies
+            if ccy != domestic and (ccy in fx_models or "DEFAULT" in fx_models)
+        ]
+        labels = [f"IR:{ccy}" for ccy in ir_ccys] + [f"FX:{ccy}" for ccy in fx_ccys]
+        return {"factor_count": len(labels), "factor_index": factor_index, "factor_labels": labels}
+
+    @staticmethod
+    def _validate_ore_sobol_direct_scope(
+        snapshot: XVASnapshot, inputs: _PythonLgmInputs
+    ) -> Dict[str, Any]:
+        if inputs.stochastic_fx_pairs and not snapshot.config.xml_buffers.get("simulation.xml"):
+            raise EngineRunError(
+                "ore_sobol_direct currently supports single-factor IR-only portfolios without a CAM map; "
                 "stochastic FX requires CAM factor alignment"
+            )
+        unsupported = sorted(
+            {str(spec.kind) for spec in inputs.trade_specs if spec.kind not in {"IRS", "RateSwap"}}
+        )
+        if unsupported:
+            raise EngineRunError(
+                "ore_sobol_direct currently supports base-currency IR portfolios only; "
+                f"unsupported trade types: {', '.join(unsupported)}"
             )
         base_currency = snapshot.config.base_currency.upper()
         foreign_rate_ccys = sorted(
@@ -3323,28 +3434,7 @@ class PythonLgmAdapter:
                 "ore_sobol_direct currently supports base-currency IR trades only; "
                 f"foreign-currency trades: {', '.join(foreign_rate_ccys)}"
             )
-        sim_xml = snapshot.config.xml_buffers.get("simulation.xml", "")
-        try:
-            cam = ET.fromstring(sim_xml).find("./CrossAssetModel") if sim_xml else None
-        except ET.ParseError as exc:
-            raise EngineRunError(f"Cannot validate simulation.xml CAM factors: {exc}") from exc
-        if cam is None:
-            return
-        active = []
-        for block_name in (
-            "ForeignExchangeModels", "CommodityModels", "EquityModels", "InflationModels",
-            "CreditModels", "CreditStateModels",
-        ):
-            block = cam.find(f"./{block_name}")
-            if block is not None and len(block):
-                active.append(block_name)
-        ir_models = cam.findall("./InterestRateModels/LGM")
-        if active or len(ir_models) > 1:
-            details = ", ".join(active) if active else "multiple interest-rate factors"
-            raise EngineRunError(
-                "ore_sobol_direct currently supports one IR factor; "
-                f"simulation.xml configures {details}"
-            )
+        return PythonLgmAdapter._ore_sobol_direct_factor_layout(snapshot)
 
     def _is_ore_case_snapshot(self, snapshot: XVASnapshot) -> bool:
         """Return True if the snapshot was loaded from a full ORE directory.
@@ -3441,18 +3531,22 @@ class PythonLgmAdapter:
             if steps is None or steps <= 0:
                 raise EngineRunError("ore_sobol_direct requires a positive ORE process-grid step count")
             settings = dict(rng_settings or {})
+            factor_count = int(settings.get("factor_count", 1))
+            factor_index = int(settings.get("factor_index", 0))
             try:
                 rng = self._lgm_mod.make_ore_gaussian_rng(
                     seed,
                     sequence_type="SobolBrownianBridge",
                     steps=steps,
-                    factors=1,
+                    factors=factor_count,
                     ordering=str(settings.get("ordering", "Steps")),
                     direction_integers=str(settings.get("direction_integers", "JoeKuoD7")),
                 )
             except (ImportError, ValueError, AttributeError) as exc:
                 raise EngineRunError(f"Cannot construct direct ORE Sobol Brownian generator: {exc}") from exc
-            return rng, "ore_path_major"
+            if factor_count == 1 and factor_index == 0:
+                return rng, "ore_path_major"
+            return _SelectedSobolBrownianFactor(rng, factor_index, steps), "ore_path_major"
         raise EngineRunError(
             "Unsupported PythonLgmAdapter RNG mode "
             f"'{rng_mode}'. Use 'numpy', 'ore_parity', 'ore_parity_antithetic', 'ore_sobol' or "
@@ -3476,8 +3570,8 @@ class PythonLgmAdapter:
         if cached is not None:
             return cached
         if rng_mode == "ore_sobol_direct":
-            self._validate_ore_sobol_direct_scope(snapshot, inputs)
             rng_settings = self._python_lgm_rng_settings(snapshot)
+            rng_settings.update(self._validate_ore_sobol_direct_scope(snapshot, inputs))
             mandatory_times = self._ore_sobol_mandatory_times(snapshot)
             process_times = self._lgm_mod.build_ore_process_time_grid(
                 mandatory_times,
