@@ -2125,14 +2125,15 @@ def notebook_05() -> list[dict]:
 
             The main comparison here is **live only**: the same native `XVASnapshot` is valued with
             `PythonLgmAdapter(fallback_to_swig=False)` and, when SWIG is available, `ORESwigAdapter()` (`OREApp`).
-            If SWIG is unavailable, the notebook shows saved `npv.csv` and `xva.csv` values as separately labeled references.
+            XVA metrics use live ORE-SWIG when available, otherwise the saved `xva.csv` reference. The PV row uses
+            live ORE only when its run returns an NPV report; otherwise it uses the saved `npv.csv` reference.
 
             For this ORE-backed case, the Python run reads calibrated discount, forwarding, and funding curves from
             `curves.csv`. This keeps FBA/FCA on the same curve set as the ORE comparison instead of using the
             Python market-overlay approximation.
 
             The ORE curve report uses daily samples so Python can reconstruct forward rates at coupon dates with
-            negligible interpolation drift. The PV row below compares against ORE's `npv.csv` or a live ORE-SWIG run.
+            negligible interpolation drift.
 
             **Purpose**
             - show an apples-to-apples Python LGM vs in-process ORE run on one snapshot
@@ -2313,12 +2314,18 @@ def notebook_05() -> list[dict]:
                 display(_py_xva_rows(live_py_warm_result))
                 print("(ORE-SWIG unavailable for warm comparison" + (f": {live_ore_error}" if live_ore_error else "") + ")")
 
+            live_npv_report = (
+                live_ore_cold_result.reports.get("npv")
+                if live_ore_cold_result is not None
+                else None
+            )
+            has_live_npv = bool(live_npv_report)
             ore_pv = (
                 float(live_ore_cold_result.pv_total)
-                if live_ore_cold_result is not None
+                if has_live_npv
                 else float(aligned_ore_snapshot.ore_t0_npv)
             )
-            pv_source = "live ORE-SWIG" if live_ore_cold_result is not None else "saved ORE npv.csv"
+            pv_source = "live ORE-SWIG" if has_live_npv else "saved ORE npv.csv"
             print(f"Time-zero PV reference ({pv_source}):")
             display(pd.DataFrame([{
                 "metric": "PV",
