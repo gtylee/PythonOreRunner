@@ -53,13 +53,54 @@ def _model_year_fraction(asof: str, value_date: str, day_counter: str) -> float:
     start = datetime.strptime(asof, "%Y-%m-%d").date()
     end = datetime.strptime(value_date, "%Y-%m-%d").date()
     key = str(day_counter).strip().upper().replace(" ", "")
-    if key in {"A365F", "ACT/365(FIXED)", "ACT365F", "ACT/365"}:
+    if key in {"A365F", "ACT/365(FIXED)", "ACTUAL/365(FIXED)", "ACT365F", "ACT/365", "ACTUAL/365"}:
         return (end - start).days / 365.0
-    if key in {"A360", "ACT/360", "ACT360"}:
+    if key in {"A360", "ACT/360", "ACTUAL/360", "ACT360"}:
         return (end - start).days / 360.0
-    if key in {"ACTUALACTUAL(ISDA)", "ACT/ACT(ISDA)", "ACTUAL/ACTUAL(ISDA)"}:
+    if key in {
+        "ACTUALACTUAL(ISDA)",
+        "ACT/ACT(ISDA)",
+        "ACTUAL/ACTUAL(ISDA)",
+        "ACTUALACTUAL",
+        "ACT/ACT",
+        "ACTUAL/ACTUAL",
+    }:
         return _year_fraction_actual_actual(start, end)
     raise ValueError(f"unsupported simulation day counter '{day_counter}'")
+
+
+def _simulation_lgm_volatility_type(sim_root: ET.Element, ccy: str) -> str:
+    """Return the configured LGM alpha convention for one currency."""
+    models = sim_root.find("./CrossAssetModel/InterestRateModels")
+    if models is None:
+        raise ValueError("simulation.xml is missing CrossAssetModel/InterestRateModels")
+    node = models.find(f"./LGM[@ccy='{ccy}']")
+    if node is None:
+        node = models.find("./LGM[@ccy='default']")
+    if node is None:
+        raise ValueError(f"simulation.xml has no LGM volatility block for {ccy} or default")
+    value = (node.findtext("./Volatility/VolatilityType") or "Hagan").strip().lower().replace("_", "")
+    if value in {"hagan", "hullwhite", "hw"}:
+        return "Hagan" if value == "hagan" else "HullWhite"
+    raise NotImplementedError(f"unsupported LGM volatility type '{value}' for {ccy}")
+
+
+def _simulation_lgm_reversion_type(sim_root: ET.Element, ccy: str) -> str:
+    """Return the configured LGM reversion convention for one currency."""
+    models = sim_root.find("./CrossAssetModel/InterestRateModels")
+    if models is None:
+        raise ValueError("simulation.xml is missing CrossAssetModel/InterestRateModels")
+    node = models.find(f"./LGM[@ccy='{ccy}']")
+    if node is None:
+        node = models.find("./LGM[@ccy='default']")
+    if node is None:
+        raise ValueError(f"simulation.xml has no LGM reversion block for {ccy} or default")
+    value = (node.findtext("./Reversion/ReversionType") or "Hagan").strip().lower().replace("_", "")
+    if value in {"hullwhite", "hw"}:
+        return "HullWhite"
+    if value == "hagan":
+        return "Hagan"
+    raise NotImplementedError(f"unsupported LGM reversion type '{value}' for {ccy}")
 
 
 def _ore_xva(xva_csv: Path, netting_set: str) -> dict[str, float]:
@@ -103,12 +144,23 @@ def _ore_trade_flow_discounts(flows_csv: Path, trade_id: str) -> dict[str, tuple
     return out
 
 
-def _ore_trade_npv(npv_csv: Path, trade_id: str) -> float:
+def _ore_trade_npv(npv_csv: Path, trade_id: str, base_currency: str) -> float:
     with npv_csv.open(newline="", encoding="utf-8") as stream:
         reader = csv.DictReader(stream)
         for row in reader:
             if row.get("TradeId", row.get("#TradeId", "")) == trade_id:
-                return float(row["NPV"])
+                reported_base = (row.get("BaseCurrency") or "").strip().upper()
+                npv_base = (row.get("NPV(Base)") or "").strip()
+                if npv_base and reported_base == base_currency.strip().upper():
+                    return float(npv_base)
+                npv_currency = (row.get("NpvCurrency") or "").strip().upper()
+                if npv_currency == base_currency.strip().upper():
+                    return float(row["NPV"])
+                raise ValueError(
+                    f"ORE NPV for {trade_id} is not reported in domestic currency "
+                    f"{base_currency} (NPV currency {npv_currency or 'unknown'}, "
+                    f"base currency {reported_base or 'unknown'})"
+                )
     raise ValueError(f"ORE NPV row not found for trade {trade_id}")
 
 
@@ -283,7 +335,11 @@ def load_lgm_fx_pde_ore_case(
     model_root = ET.parse(calibrated_model_file).getroot() if calibrated_model_file.exists() else sim_root
     model_source = "Output/calibration.xml" if calibrated_model_file.exists() else "Input/simulation.xml"
     asof_date = _param(ore_root, "asofDate")
-    model_day_counter = (sim_root.findtext("./DayCounter") or "A365F").strip()
+    # ScenarioGeneratorData reads DayCounter under Parameters and defaults to
+    # Actual/Actual ISDA when it is omitted.
+    model_day_counter = (
+        sim_root.findtext("./Parameters/DayCounter") or "Actual/Actual (ISDA)"
+    ).strip()
     model_domestic = (model_root.findtext("./DomesticCcy") or model_root.findtext("./CrossAssetModel/DomesticCcy") or "").strip().upper()
     if model_domestic != quote:
         raise NotImplementedError("FX pair quote currency must equal the ORE model domestic currency")
@@ -303,8 +359,27 @@ def load_lgm_fx_pde_ore_case(
             ccy: parse_lgm_params_from_simulation_xml(str(simulation_xml), ccy_key=ccy)
             for ccy in (quote, base)
         }
-    alpha_dom_values = np.asarray(ir_data[quote]["alpha_values"], dtype=float) / float(ir_data[quote]["scaling"])
-    alpha_for_values = np.asarray(ir_data[base]["alpha_values"], dtype=float) / float(ir_data[base]["scaling"])
+    vol_types = {
+        ccy: _simulation_lgm_volatility_type(sim_root, ccy)
+        for ccy in (quote, base)
+    }
+    reversion_types = {
+        ccy: _simulation_lgm_reversion_type(sim_root, ccy)
+        for ccy in (quote, base)
+    }
+    if any(value != "HullWhite" for value in reversion_types.values()):
+        raise NotImplementedError(
+            "the FX PDE adapter currently supports Hull-White LGM reversion only"
+        )
+    alpha_dom_values = np.asarray(ir_data[quote]["alpha_values"], dtype=float)
+    alpha_for_values = np.asarray(ir_data[base]["alpha_values"], dtype=float)
+    # Hull-White inputs are already the short-rate volatility, subject to ORE's
+    # parameter scaling. Hagan inputs are the unscaled raw alpha parameters;
+    # the PDE applies exp(-integral kappa) continuously at each time point.
+    if vol_types[quote] == "HullWhite":
+        alpha_dom_values = alpha_dom_values / float(ir_data[quote]["scaling"])
+    if vol_types[base] == "HullWhite":
+        alpha_for_values = alpha_for_values / float(ir_data[base]["scaling"])
     kappa_dom_values = np.asarray(ir_data[quote]["kappa_values"], dtype=float)
     kappa_for_values = np.asarray(ir_data[base]["kappa_values"], dtype=float)
     if alpha_dom_values.size == 0 or alpha_for_values.size == 0 or kappa_dom_values.size == 0 or kappa_for_values.size == 0:
@@ -435,8 +510,10 @@ def load_lgm_fx_pde_ore_case(
         fx_vol=fx_vol,
         alpha_domestic_times=tuple(float(x) for x in ir_data[quote]["alpha_times"]),
         alpha_domestic_values=tuple(float(x) for x in alpha_dom_values),
+        alpha_domestic_hagan=vol_types[quote] == "Hagan",
         alpha_foreign_times=tuple(float(x) for x in ir_data[base]["alpha_times"]),
         alpha_foreign_values=tuple(float(x) for x in alpha_for_values),
+        alpha_foreign_hagan=vol_types[base] == "Hagan",
         kappa_domestic_times=tuple(float(x) for x in ir_data[quote]["kappa_times"]),
         kappa_domestic_values=tuple(float(x) for x in kappa_dom_values),
         kappa_foreign_times=tuple(float(x) for x in ir_data[base]["kappa_times"]),
@@ -481,7 +558,9 @@ def load_lgm_fx_pde_ore_case(
         "ore_fba": ore_xva["FBA"],
         "ore_fca": ore_xva["FCA"],
         "ore_fva": ore_xva["FVA"],
-        "ore_npv": _ore_trade_npv(output_dir / "npv.csv", selected_trade),
+        "ore_npv": _ore_trade_npv(
+            output_dir / "npv.csv", selected_trade, base_currency=model_domestic
+        ),
         "dva_name": dva_name if dva_enabled else None,
         "dva_enabled": dva_enabled,
         "cva_enabled": cva_enabled,
@@ -495,6 +574,9 @@ def load_lgm_fx_pde_ore_case(
         "ore_ene": list(profile["ene"]),
         "model_domestic_currency": model_domestic,
         "model_parameter_source": model_source,
+        "model_day_counter": model_day_counter,
+        "lgm_volatility_types": vol_types,
+        "lgm_reversion_types": reversion_types,
         "correlations": {
             "rate_rate": rho_bq,
             "foreign_fx": rho_bfx,

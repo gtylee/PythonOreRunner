@@ -1,11 +1,21 @@
 import unittest
 from dataclasses import replace
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import numpy as np
 
-from pythonore.compute.lgm_fx_pde import LgmFxPDEConfig, price_lgm_fx_forward_pde_aad
-from pythonore.compute.lgm_fx_pde_ore import load_lgm_fx_pde_ore_case, run_lgm_fx_pde_ore_case
+from pythonore.compute.lgm_fx_pde import (
+    LgmFxPDEConfig,
+    _positive_part_fx_cell_average,
+    price_lgm_fx_forward_pde_aad,
+)
+from pythonore.compute.lgm_fx_pde_ore import (
+    _model_year_fraction,
+    _ore_trade_npv,
+    load_lgm_fx_pde_ore_case,
+    run_lgm_fx_pde_ore_case,
+)
 
 try:
     import torch  # noqa: F401
@@ -40,6 +50,53 @@ class TestLgmFxPDE(unittest.TestCase):
         finite_difference = (up["CVA"] - dn["CVA"]) / (2.0 * bump)
         derivative = aad["AAD"]["CVA"]["fx_vol_values"][0]
         self.assertAlmostEqual(derivative, finite_difference, delta=max(abs(finite_difference) * 2.0e-3, 1.0e-4))
+
+    def test_hagan_alpha_aad_matches_central_bump(self):
+        config = LgmFxPDEConfig(
+            maturity=0.8,
+            time_steps=45,
+            grid_domestic=7,
+            grid_foreign=7,
+            grid_fx=15,
+            alpha_domestic_times=(0.4,),
+            alpha_domestic_values=(0.01, 0.02),
+            alpha_domestic_hagan=True,
+            average_fx_exposure_source=True,
+        )
+        aad = price_lgm_fx_forward_pde_aad(config)
+        bump = 1.0e-5
+        up = price_lgm_fx_forward_pde_aad(
+            replace(
+                config,
+                alpha_domestic_values=(
+                    config.alpha_domestic_values[0] + bump,
+                    config.alpha_domestic_values[1],
+                ),
+            ),
+            calculate_aad=False,
+        )
+        down = price_lgm_fx_forward_pde_aad(
+            replace(
+                config,
+                alpha_domestic_values=(
+                    config.alpha_domestic_values[0] - bump,
+                    config.alpha_domestic_values[1],
+                ),
+            ),
+            calculate_aad=False,
+        )
+        finite_difference = (up["CVA"] - down["CVA"]) / (2.0 * bump)
+        derivative = aad["AAD"]["CVA"]["alpha_domestic_values"][0]
+        self.assertAlmostEqual(
+            derivative,
+            finite_difference,
+            delta=max(abs(finite_difference) * 2.0e-3, 1.0e-4),
+        )
+
+    def test_fx_cell_average_integrates_linear_positive_part(self):
+        values = torch.tensor([[[-1.0, 1.0, 3.0]]], dtype=torch.float64)
+        averaged = _positive_part_fx_cell_average(torch, values)
+        np.testing.assert_allclose(averaged.numpy(), [[[0.0, 1.0, 2.5]]], atol=1.0e-12)
 
     def test_discrete_maturity_default_jump_uses_terminal_exposure(self):
         config = LgmFxPDEConfig(
@@ -119,6 +176,40 @@ class TestLgmFxPDE(unittest.TestCase):
         )
         self.assertAlmostEqual(short["NPV"], -long["NPV"], places=8)
 
+    def test_shifted_fx_grid_interpolates_at_initial_moneyness(self):
+        config = LgmFxPDEConfig(
+            spot=1.20,
+            strike=1.00,
+            maturity=1.0,
+            domestic_rate=0.0,
+            foreign_rate=0.0,
+            alpha_domestic=0.0,
+            alpha_foreign=0.0,
+            fx_vol=0.0,
+            counterparty_hazard=0.0,
+            own_hazard=0.0,
+            funding_spread=0.0,
+            grid_domestic=5,
+            grid_foreign=5,
+            grid_fx=15,
+            log_fx_width=0.70,
+            log_fx_grid_shift=0.02,
+            time_steps=40,
+        )
+        result = price_lgm_fx_forward_pde_aad(config, calculate_aad=False)
+        spacing = 2.0 * config.log_fx_width / (config.grid_fx - 1)
+        position = (config.log_fx_width - config.log_fx_grid_shift) / spacing
+        lower = int(np.floor(position))
+        weight = position - lower
+        left = -config.log_fx_width + config.log_fx_grid_shift + lower * spacing
+        right = left + spacing
+        expected = config.notional_base * (
+            config.spot * ((1.0 - weight) * np.exp(left) + weight * np.exp(right))
+            - config.strike
+        )
+        self.assertAlmostEqual(result["NPV"], expected, places=8)
+        self.assertEqual(result["log_fx_grid_shift"], config.log_fx_grid_shift)
+
     def test_non_psd_correlation_matrix_is_rejected(self):
         config = LgmFxPDEConfig(
             corr_domestic_foreign=0.9,
@@ -133,12 +224,41 @@ class TestLgmFxPDE(unittest.TestCase):
         config, reference = load_lgm_fx_pde_ore_case(case)
         self.assertEqual((config.grid_domestic, config.grid_foreign, config.grid_fx), (21, 21, 61))
         self.assertEqual(config.time_steps, 450)
+        self.assertAlmostEqual(config.maturity, 1.066015420315892, places=12)
+        self.assertAlmostEqual(config.exposure_times[1], 0.2459016393442623, places=12)
+        self.assertEqual(reference["model_day_counter"], "Actual/Actual (ISDA)")
+        self.assertEqual(reference["lgm_volatility_types"], {"USD": "Hagan", "GBP": "Hagan"})
+        self.assertEqual(reference["lgm_reversion_types"], {"USD": "HullWhite", "GBP": "HullWhite"})
+        self.assertTrue(config.alpha_domestic_hagan)
+        self.assertTrue(config.alpha_foreign_hagan)
+        self.assertAlmostEqual(config.alpha_domestic_values[0], 0.01, places=12)
         maturity_index = config.domestic_curve_times.index(config.maturity)
         self.assertAlmostEqual(config.domestic_curve_dfs[maturity_index], 0.9908572728, places=10)
         self.assertEqual(config.own_hazard, 0.0)
         self.assertEqual(config.funding_spread, 0.0)
         self.assertFalse(reference["dva_enabled"])
         self.assertFalse(reference["fva_enabled"])
+
+    def test_ore_actual_actual_day_count_matches_scenario_grid(self):
+        self.assertAlmostEqual(
+            _model_year_fraction("2016-02-05", "2017-03-01", "Actual/Actual (ISDA)"),
+            1.066015420315892,
+            places=12,
+        )
+
+    def test_ore_npv_uses_requested_base_currency_when_trade_currency_differs(self):
+        with TemporaryDirectory() as temp_dir:
+            npv_csv = Path(temp_dir) / "npv.csv"
+            npv_csv.write_text(
+                "#TradeId,NPV,NpvCurrency,NPV(Base),BaseCurrency\n"
+                "FXFWD, -1383456.916150,GBP,-1929383.098295,USD\n",
+                encoding="utf-8",
+            )
+            self.assertAlmostEqual(
+                _ore_trade_npv(npv_csv, "FXFWD", base_currency="USD"),
+                -1929383.098295,
+                places=8,
+            )
 
     def test_ore_case_cva_and_npv_parity(self):
         case = Path(__file__).resolve().parent / "fixtures/lgm_fx_pde_ore"

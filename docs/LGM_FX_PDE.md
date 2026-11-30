@@ -22,6 +22,21 @@ the trade's exact ORE cashflow discount factors into the discount curves so the
 PDE starts from the same payment-date discount factors as ORE. It also ignores
 post-maturity exposure rows in longer simulation grids.
 
+Simulation dates use the configured `Parameters/DayCounter`, defaulting to
+Actual/Actual ISDA like ORE. The adapter supports Hull-White reversion and both
+Hull-White and Hagan volatility parameterizations. Hagan alpha buckets remain
+the AAD inputs; the PDE evaluates their equivalent short-rate volatility as
+`alpha(t) * exp(-integral(kappa))` at each time step. Hull-White volatility
+inputs are treated directly as short-rate sigma.
+
+By default, positive and negative exposure sources are averaged over the
+node-centered FX log-state cells. The implementation integrates the positive
+part of the piecewise-linear value interpolation exactly within each cell.
+This reduces sensitivity to whether a value zero-crossing falls on a node or
+between nodes. Set `average_fx_exposure_source=False` for nodewise ReLU
+diagnostics. `log_fx_grid_shift` can shift the grid for phase-sensitivity checks;
+the PDE still evaluates at the true initial state `log(S/S0)=0` by interpolation.
+
 The ORE comparison defaults to a `21 x 21 x 61` state grid and 450 base time
 steps. Grid sizes and time steps can be overridden from the demo CLI. The result
 includes grid spacing and a conservative explicit-scheme stability number; the
@@ -61,6 +76,15 @@ refined grid. Run the refinement report with:
 ```bash
 PYTHONPATH=src python3.13 check_lgm_fx_pde_convergence.py \
   --output parity_artifacts/fxfwd_ore_xva_benchmark/python_lgm_fx_pde_convergence.json
+```
+
+Run the analytic exposure-source check and credit/funding AAD bump checks with:
+
+```bash
+PYTHONPATH=src python3.13 check_lgm_fx_pde_source_analytic.py \
+  --output parity_artifacts/lgm_fx_pde_source_analytic.json
+PYTHONPATH=src python3.13 check_lgm_fx_pde_xva_aad.py \
+  --output parity_artifacts/lgm_fx_pde_xva_aad.json
 ```
 
 The generic model-only demonstration remains available through

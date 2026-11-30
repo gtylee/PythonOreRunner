@@ -6,6 +6,11 @@ to the input discount curves; the FX spot follows the domestic risk-neutral carr
 equation. A central-difference backward PDE prices one FX forward; CVA, DVA,
 and funding adjustments use the same operator.
 
+Rate volatilities are Hull-White short-rate sigmas by default. The ORE adapter
+can mark Hagan alpha schedules so the effective sigma
+``alpha(t) * exp(-integral kappa)`` is evaluated at each PDE time while AAD
+remains with respect to the original alpha.
+
 This is a deliberately scoped numerical model, not a full ORE CAM implementation.
 It supports deterministic discount curves, piecewise-constant model parameters,
 and discrete exposure/default dates, but covers a single uncollateralized FX
@@ -76,6 +81,13 @@ class LgmFxPDEConfig:
     grid_fx: int = 25
     rate_state_width: float = 0.07
     log_fx_width: float = 0.70
+    # When true, values are raw Hagan alpha inputs rather than HW short-rate sigma.
+    alpha_domestic_hagan: bool = False
+    alpha_foreign_hagan: bool = False
+    # Translate the uniform FX log-state grid while retaining S=S0 at valuation.
+    log_fx_grid_shift: float = 0.0
+    # Average ReLU exposure sources over the local FX log-state cell.
+    average_fx_exposure_source: bool = True
 
 
 _AAD_INPUTS = (
@@ -149,6 +161,8 @@ def _validate(config: LgmFxPDEConfig) -> None:
         raise ValueError("each PDE grid size must be odd and at least five")
     if config.rate_state_width <= 0 or config.log_fx_width <= 0:
         raise ValueError("grid widths must be positive")
+    if not np.isfinite(config.log_fx_grid_shift) or abs(config.log_fx_grid_shift) >= config.log_fx_width:
+        raise ValueError("log_fx_grid_shift must be finite and keep log-moneyness zero inside the FX grid")
     for name in (
         "alpha_domestic",
         "alpha_foreign",
@@ -317,13 +331,71 @@ def _second_derivative(torch, value, axis: int, spacing: float):
     return torch.cat((edge_lo.unsqueeze(axis), mid, edge_hi.unsqueeze(axis)), dim=axis)
 
 
+def _positive_linear_segment_average(torch, left, right):
+    """Average max(linear interpolation(left, right), 0) over a unit segment."""
+    both_positive = (left >= 0.0) & (right >= 0.0)
+    both_negative = (left <= 0.0) & (right <= 0.0)
+    safe_left_denominator = torch.where(left > right, left - right, torch.ones_like(left))
+    safe_right_denominator = torch.where(right > left, right - left, torch.ones_like(right))
+    crossing_from_positive = 0.5 * left.square() / safe_left_denominator
+    crossing_to_positive = 0.5 * right.square() / safe_right_denominator
+    crossing_average = torch.where(left > 0.0, crossing_from_positive, crossing_to_positive)
+    return torch.where(
+        both_positive,
+        0.5 * (left + right),
+        torch.where(both_negative, torch.zeros_like(left), crossing_average),
+    )
+
+
+def _positive_part_fx_cell_average(torch, value):
+    """Return local averages of a positive part over log-FX dual cells.
+
+    A piecewise-linear interpolation is assumed between neighboring FX nodes,
+    and its positive part is integrated exactly over each node-centered dual
+    cell. This reduces phase error when the exposure zero crossing lies between
+    grid nodes.
+    """
+    moved = torch.movedim(value, 2, -1)
+    averaged = torch.empty_like(moved)
+    left = moved[..., :-2]
+    center = moved[..., 1:-1]
+    right = moved[..., 2:]
+    left_midpoint = 0.5 * (left + center)
+    right_midpoint = 0.5 * (center + right)
+    averaged[..., 1:-1] = 0.5 * (
+        _positive_linear_segment_average(torch, left_midpoint, center)
+        + _positive_linear_segment_average(torch, center, right_midpoint)
+    )
+    first_midpoint = 0.5 * (moved[..., 0] + moved[..., 1])
+    last_midpoint = 0.5 * (moved[..., -2] + moved[..., -1])
+    averaged[..., 0] = _positive_linear_segment_average(
+        torch, moved[..., 0], first_midpoint
+    )
+    averaged[..., -1] = _positive_linear_segment_average(
+        torch, last_midpoint, moved[..., -1]
+    )
+    return torch.movedim(averaged, -1, 2)
+
+
 def _term_value(torch, p, config, name: str, time: float):
     times = getattr(config, f"{name}_times")
     values = getattr(config, f"{name}_values")
     if not values:
-        return p[name]
-    idx = int(np.searchsorted(times, float(time), side="right"))
-    return p[f"{name}_values"][idx]
+        value = p[name]
+    else:
+        idx = int(np.searchsorted(times, float(time), side="right"))
+        value = p[f"{name}_values"][idx]
+    if name.startswith("alpha_") and getattr(config, f"{name}_hagan"):
+        # ORE stores the unscaled Hagan alpha. In its LGM parametrization,
+        # alpha(t) = raw_alpha(t) / scaling and H'(t) = scaling * exp(-K(t)),
+        # so the equivalent Hull-White short-rate volatility is
+        # raw_alpha(t) * exp(-K(t)). Keep this calculation in torch so AAD
+        # differentiates the original alpha buckets and the reversion schedule.
+        kappa_name = f"kappa_{name.removeprefix('alpha_')}"
+        value = value * torch.exp(
+            -_integrated_kappa(torch, p, config, kappa_name, 0.0, float(time))
+        )
+    return value
 
 
 _GAUSS_X, _GAUSS_W = np.polynomial.legendre.leggauss(8)
@@ -377,7 +449,7 @@ def _curve_shift(torch, p, config, label: str, time: float):
     rate = _curve_forward(torch, p, config, label, time)
     alpha_times = getattr(config, f"{alpha_name}_times")
     kappa_times = getattr(config, f"{kappa_name}_times")
-    if not alpha_times and not kappa_times:
+    if not alpha_times and not kappa_times and not getattr(config, f"{alpha_name}_hagan"):
         safe_kappa = torch.where(kappa > 1.0e-8, kappa, torch.ones_like(kappa))
         b = torch.where(kappa > 1.0e-8, -torch.expm1(-kappa * time) / safe_kappa, time)
         return rate + 0.5 * alpha * alpha * b * b
@@ -543,7 +615,10 @@ def price_lgm_fx_forward_pde_aad(
         -config.rate_state_width, config.rate_state_width, nf, dtype=torch.float64
     )
     logm_axis = torch.linspace(
-        -config.log_fx_width, config.log_fx_width, ns, dtype=torch.float64
+        -config.log_fx_width + config.log_fx_grid_shift,
+        config.log_fx_width + config.log_fx_grid_shift,
+        ns,
+        dtype=torch.float64,
     )
     xd, xf, logm = torch.meshgrid(xd_axis, xf_axis, logm_axis, indexing="ij")
     state = (
@@ -566,6 +641,11 @@ def price_lgm_fx_forward_pde_aad(
     dva = torch.zeros_like(value)
     fca = torch.zeros_like(value)
     fba = torch.zeros_like(value)
+
+    def positive_exposure(surface):
+        if config.average_fx_exposure_source:
+            return _positive_part_fx_cell_average(torch, surface)
+        return torch.relu(surface)
 
     # Backward explicit Euler for the derivative and XVA source equations.
     # Discrete credit/funding jumps are evaluated at each report exposure date
@@ -661,13 +741,13 @@ def price_lgm_fx_forward_pde_aad(
         # the final maturity date, then discount/propagate its XVA contribution
         # back to t0.
         if config.compute_cva and config.exposure_times and t1 in event_cpty:
-            cva = cva + event_cpty[t1] * (1.0 - p["counterparty_recovery"]) * torch.relu(value)
+            cva = cva + event_cpty[t1] * (1.0 - p["counterparty_recovery"]) * positive_exposure(value)
         if config.compute_dva and config.exposure_times and t1 in event_own:
-            dva = dva + event_own[t1] * (1.0 - p["own_recovery"]) * torch.relu(-value)
+            dva = dva + event_own[t1] * (1.0 - p["own_recovery"]) * positive_exposure(-value)
         if config.compute_fva and t1 in event_fca:
-            fca = fca + event_fca[t1] * torch.relu(value)
+            fca = fca + event_fca[t1] * positive_exposure(value)
         if config.compute_fva and t1 in event_fba:
-            fba = fba + event_fba[t1] * torch.relu(-value)
+            fba = fba + event_fba[t1] * positive_exposure(-value)
         value = _operator(torch, value, axes, state, p, config, step_dt, time)
         cva = _operator(torch, cva, axes, state, p, config, step_dt, time)
         dva = _operator(torch, dva, axes, state, p, config, step_dt, time)
@@ -676,23 +756,34 @@ def price_lgm_fx_forward_pde_aad(
         if config.compute_cva and not config.exposure_times:
             cva = cva + step_dt * p["counterparty_hazard"] * (
                 1.0 - p["counterparty_recovery"]
-            ) * torch.relu(value)
+            ) * positive_exposure(value)
         if config.compute_dva and not config.exposure_times:
-            dva = dva + step_dt * p["own_hazard"] * (1.0 - p["own_recovery"]) * torch.relu(-value)
+            dva = dva + step_dt * p["own_hazard"] * (1.0 - p["own_recovery"]) * positive_exposure(-value)
         if config.compute_fva and (not config.exposure_times or not (
             config.funding_borrow_curve_times or config.funding_lend_curve_times
         )):
-            fca = fca + step_dt * p["funding_spread"] * torch.relu(value)
+            fca = fca + step_dt * p["funding_spread"] * positive_exposure(value)
 
-    center = (nd // 2, nf // 2, ns // 2)
+    center = (nd // 2, nf // 2)
+    fx_spacing = 2.0 * config.log_fx_width / (ns - 1)
+    fx_position = (config.log_fx_width - config.log_fx_grid_shift) / fx_spacing
+    fx_lower = int(np.floor(fx_position))
+    fx_weight = float(fx_position - fx_lower)
+
+    def value_at_initial_state(surface):
+        return (
+            (1.0 - fx_weight) * surface[center[0], center[1], fx_lower]
+            + fx_weight * surface[center[0], center[1], fx_lower + 1]
+        )
+
     metrics = {
-        "NPV": value[center],
-        "CVA": cva[center],
-        "DVA": dva[center],
-        "FCA": fca[center],
-        "FBA": fba[center],
-        "FVA": fca[center] + fba[center],
-        "XVA": cva[center] - dva[center] + fca[center] + fba[center],
+        "NPV": value_at_initial_state(value),
+        "CVA": value_at_initial_state(cva),
+        "DVA": value_at_initial_state(dva),
+        "FCA": value_at_initial_state(fca),
+        "FBA": value_at_initial_state(fba),
+        "FVA": value_at_initial_state(fca + fba),
+        "XVA": value_at_initial_state(cva - dva + fca + fba),
     }
     sensitivities: dict[str, dict[str, float]] = {}
     if calculate_aad:
@@ -723,6 +814,13 @@ def price_lgm_fx_forward_pde_aad(
         config.spot * p0_foreign - config.strike * p0_domestic
     )
     parameter_output: dict[str, Any] = dict(raw)
+    parameter_output["alpha_domestic_volatility_type"] = (
+        "Hagan" if config.alpha_domestic_hagan else "HullWhite"
+    )
+    parameter_output["alpha_foreign_volatility_type"] = (
+        "Hagan" if config.alpha_foreign_hagan else "HullWhite"
+    )
+    parameter_output["average_fx_exposure_source"] = config.average_fx_exposure_source
     for name in (
         "alpha_domestic",
         "alpha_foreign",
@@ -756,6 +854,7 @@ def price_lgm_fx_forward_pde_aad(
             2.0 * config.rate_state_width / (nf - 1),
             2.0 * config.log_fx_width / (ns - 1),
         ],
+        "log_fx_grid_shift": config.log_fx_grid_shift,
         "explicit_stability_number": _explicit_stability_number(config),
         "explicit_stability_limit": 0.45,
         "time_steps": int(time_nodes.size - 1),
