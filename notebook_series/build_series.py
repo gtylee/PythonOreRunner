@@ -3535,6 +3535,9 @@ def notebook_07() -> list[dict]:
             using the Python NumPy LGM pricer. Both methods use the same vanilla-swap portfolio, curve nodes, model,
             exposure dates, and common random numbers. No ORE-SWIG valuation or ORE execution is involved.
 
+            The benchmark uses 51 discount-curve nodes and 51 forward-curve nodes to show how revaluation cost scales
+            with the number of risk buckets.
+
             It reports NPV and CVA node DV01s, numerical differences, and elapsed time. The AAD kernel currently covers
             domestic vanilla-swap portfolios for NPV and CVA. Other Python-supported products use the existing quote-bump
             fallback exposed by `run_case_sensitivities(method="auto")`.
@@ -3624,9 +3627,9 @@ def notebook_07() -> list[dict]:
                 SwapRiskTrade(short_legs, "EUR6M", "NS_A"),
             ]
 
-            disc_times = np.array([0.0, 0.4, 1.2])
+            disc_times = np.linspace(0.0, 1.2, 51)
             disc_dfs = np.exp(-0.020 * disc_times)
-            fwd_times = np.array([0.0, 0.5, 1.3, 2.0])
+            fwd_times = np.linspace(0.0, 1.2, 51)
             fwd_dfs = np.exp(-0.028 * fwd_times)
             curves = {
                 "EUR-OIS": TorchDiscountCurve(disc_times, disc_dfs),
@@ -3640,12 +3643,15 @@ def notebook_07() -> list[dict]:
             bump_size = 1.0e-5  # continuous zero-rate shift; DV01 output is per +1 bp
             survival = np.exp(-0.02 * exposure_times)
             recovery = 0.40
+            numpy_simulation_started = time.perf_counter()
             states = simulate_lgm_measure(
                 model, sim_times, n_paths, rng=np.random.default_rng(seed)
             )
+            numpy_simulation_elapsed = time.perf_counter() - numpy_simulation_started
             print(
                 f"Portfolio: {len(trades)} swaps, 1 netting set | paths={n_paths} "
-                f"| path batch={path_batch_size} | seed={seed}"
+                f"| path batch={path_batch_size} | nodes={disc_times.size}+{fwd_times.size} "
+                f"| seed={seed}"
             )
             """
         ),
@@ -3698,10 +3704,12 @@ def notebook_07() -> list[dict]:
 
             def bump_revalue(metric: str, curve_name: str, node_index: int) -> float:
                 nodes, dfs = base_curve_data[curve_name]
+                node_shock = np.zeros_like(nodes)
+                node_shock[node_index] = 1.0
                 changes = []
                 for direction in (1.0, -1.0):
                     bumped_dfs = dfs * np.exp(
-                        -nodes * direction * bump_size * np.eye(1, len(nodes), node_index).reshape(-1)
+                        -nodes * direction * bump_size * node_shock
                     )
                     bumped = dict(base_curve_data)
                     bumped[curve_name] = (nodes, bumped_dfs)
@@ -3717,6 +3725,9 @@ def notebook_07() -> list[dict]:
 
             A positive node shock means the continuously compounded zero rate rises by 1 bp. Both methods report signed
             P&L change per +1 bp. The finite-difference calculation uses symmetric ±0.1 bp bumps and common paths.
+            With 102 curve buckets total, bump-and-revalue runs 204 valuations per metric.
+            CVA timings include one simulation pass per method; the bump path set is generated once and reused across
+            all its node revaluations.
             """
         ),
         code(
@@ -3751,6 +3762,8 @@ def notebook_07() -> list[dict]:
                     ]),
                 }
                 bump_elapsed = time.perf_counter() - started
+                if metric == "CVA":
+                    bump_elapsed += numpy_simulation_elapsed
                 timing_rows.extend([
                     {"metric": metric, "method": "PyTorch AAD", "seconds": aad_elapsed},
                     {"metric": metric, "method": "Python bump + revalue", "seconds": bump_elapsed},
