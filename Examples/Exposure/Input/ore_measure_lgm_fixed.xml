@@ -38,7 +38,8 @@
     <Analytic type="curves">
       <Parameter name="active">Y</Parameter>
       <Parameter name="configuration">default</Parameter>
-      <Parameter name="grid">240,1M</Parameter>
+      <!-- Daily samples let Python reconstruct the ORE curve at coupon dates without monthly-grid PV drift. -->
+      <Parameter name="grid">7300,1D</Parameter>
       <Parameter name="outputFileName">curves.csv</Parameter>
     </Analytic>
     <Analytic type="simulation">

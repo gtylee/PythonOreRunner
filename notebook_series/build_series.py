@@ -2131,6 +2131,9 @@ def notebook_05() -> list[dict]:
             `curves.csv`. This keeps FBA/FCA on the same curve set as the ORE comparison instead of using the
             Python market-overlay approximation.
 
+            The ORE curve report uses daily samples so Python can reconstruct forward rates at coupon dates with
+            negligible interpolation drift. The PV row below compares against ORE's `npv.csv` or a live ORE-SWIG run.
+
             **Purpose**
             - show an apples-to-apples Python LGM vs in-process ORE run on one snapshot
             - audit the case before trusting the numbers
