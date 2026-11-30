@@ -7,7 +7,11 @@
 
 The main comparison here is **live only**: the same native `XVASnapshot` is valued with
 `PythonLgmAdapter(fallback_to_swig=False)` and, when SWIG is available, `ORESwigAdapter()` (`OREApp`).
-There is **no** regression-style comparison against saved `Output/*.csv` files.
+If SWIG is unavailable, the notebook shows the saved case `xva.csv` as a separately labeled reference.
+
+For this ORE-backed case, the Python run reads calibrated discount, forwarding, and funding curves from
+`curves.csv`. This keeps FBA/FCA on the same curve set as the ORE comparison instead of using the
+Python market-overlay approximation.
 
 **Purpose**
 - show an apples-to-apples Python LGM vs in-process ORE run on one snapshot
@@ -108,12 +112,16 @@ _new_runtime = (
     if _existing_runtime is not None
     else RuntimeConfig(xva_analytic=_xva_analytic)
 )
+# Use the case's calibrated ORE output curves for Python parity.
+_python_params = dict(live_snapshot.config.params)
+_python_params["python.use_ore_output_curves"] = "Y"
 live_snapshot = _dc_replace(
     live_snapshot,
     config=_dc_replace(
         live_snapshot.config,
         analytics=("CVA", "DVA", "FVA"),
         runtime=_new_runtime,
+        params=_python_params,
     ),
 )
 
@@ -177,7 +185,8 @@ if live_ore_warm_elapsed is not None:
 ## Live dual-engine comparison on the repo parity case
 
 `load_case_snapshots` builds the native `XVASnapshot` used by both adapters (`compare_paths` in the setup cell).
-ORE numbers below come **only** from `ORESwigAdapter` / `OREApp` in this session — not from precomputed CSVs.
+When ORE-SWIG is available, ORE numbers come from `ORESwigAdapter` / `OREApp` in this session. If it is
+unavailable, the notebook compares against the case's saved `xva.csv` and labels that reference separately.
 
 Input validation is a preflight on `ore.xml` (linkages, markets, etc.); it does not substitute for the parity audit
 later in the notebook.
@@ -229,6 +238,34 @@ if live_adapter_compare is not None:
 else:
     display(_py_xva_rows(live_py_warm_result))
     print("(ORE-SWIG unavailable for warm comparison" + (f": {live_ore_error}" if live_ore_error else "") + ")")
+
+if live_cold_compare is None:
+    stored_ore = {
+        "CVA": float(aligned_ore_snapshot.ore_cva),
+        "DVA": float(aligned_ore_snapshot.ore_dva),
+        "FBA": float(aligned_ore_snapshot.ore_fba),
+        "FCA": float(aligned_ore_snapshot.ore_fca),
+    }
+    stored_ore["FVA"] = stored_ore["FBA"] + stored_ore["FCA"]
+    reference_rows = []
+    for metric in ("CVA", "DVA", "FBA", "FCA", "FVA"):
+        py_value = (
+            float(live_py_cold_result.xva_by_metric[metric])
+            if metric in live_py_cold_result.xva_by_metric
+            else float(live_py_cold_result.xva_by_metric.get("FBA", 0.0)
+                       + live_py_cold_result.xva_by_metric.get("FCA", 0.0))
+            if metric == "FVA"
+            else 0.0
+        )
+        ore_value = stored_ore[metric]
+        reference_rows.append({
+            "metric": metric,
+            "python_lgm": py_value,
+            "ore_saved_xva_csv": ore_value,
+            "delta": ore_value - py_value,
+        })
+    print("Stored ORE reference from the case's existing Output/xva.csv:")
+    display(pd.DataFrame(reference_rows))
 
 # %% cell 5
 """
