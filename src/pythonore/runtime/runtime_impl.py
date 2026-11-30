@@ -3730,15 +3730,22 @@ class PythonLgmAdapter:
         if portfolio_xml:
             asof = self._normalized_asof(snapshot)
             try:
+                # Keep portfolio event times on the same clock used to load
+                # ORE's exported curve nodes.  The loader defaults to
+                # Actual/Actual, while ORE LGM cases commonly use A365F for
+                # curve time; mixing those clocks creates a visible t0 PV
+                # residual around leap years even when the cashflow schedule
+                # itself matches.
+                time_day_counter = self._day_counter_from_sim_xml(simulation_xml) if simulation_xml else "A365F"
                 legs = self._irs_utils.load_swap_legs_from_portfolio_root(
                     self._portfolio_root_from_xml(portfolio_xml),
                     trade.trade_id,
                     asof,
+                    time_day_counter=time_day_counter,
                 )
-                sim_xml = simulation_xml
-                if sim_xml:
+                if simulation_xml:
                     try:
-                        legs["node_tenors"] = self._simulation_node_tenors_from_xml(sim_xml)
+                        legs["node_tenors"] = self._simulation_node_tenors_from_xml(simulation_xml)
                     except Exception:
                         pass
                 self._augment_irs_overnight_metadata_from_portfolio_xml(legs, portfolio_xml, trade.trade_id)

@@ -7,7 +7,7 @@
 
 The main comparison here is **live only**: the same native `XVASnapshot` is valued with
 `PythonLgmAdapter(fallback_to_swig=False)` and, when SWIG is available, `ORESwigAdapter()` (`OREApp`).
-If SWIG is unavailable, the notebook shows the saved case `xva.csv` as a separately labeled reference.
+If SWIG is unavailable, the notebook shows saved `npv.csv` and `xva.csv` values as separately labeled references.
 
 For this ORE-backed case, the Python run reads calibrated discount, forwarding, and funding curves from
 `curves.csv`. This keeps FBA/FCA on the same curve set as the ORE comparison instead of using the
@@ -115,6 +115,9 @@ _new_runtime = (
 # Use the case's calibrated ORE output curves for Python parity.
 _python_params = dict(live_snapshot.config.params)
 _python_params["python.use_ore_output_curves"] = "Y"
+# Keep this reconciliation on float64; MPS uses float32 and loses
+# precision when the two multi-million-euro swap legs nearly cancel.
+_python_params["python.torch_device"] = "cpu"
 live_snapshot = _dc_replace(
     live_snapshot,
     config=_dc_replace(
@@ -239,6 +242,20 @@ else:
     display(_py_xva_rows(live_py_warm_result))
     print("(ORE-SWIG unavailable for warm comparison" + (f": {live_ore_error}" if live_ore_error else "") + ")")
 
+ore_pv = (
+    float(live_ore_cold_result.pv_total)
+    if live_ore_cold_result is not None
+    else float(aligned_ore_snapshot.ore_t0_npv)
+)
+pv_source = "live ORE-SWIG" if live_ore_cold_result is not None else "saved ORE npv.csv"
+print(f"Time-zero PV reference ({pv_source}):")
+display(pd.DataFrame([{
+    "metric": "PV",
+    "python_lgm": float(live_py_cold_result.pv_total),
+    "ore_reference": ore_pv,
+    "delta_ore_minus_python": ore_pv - float(live_py_cold_result.pv_total),
+}]))
+
 if live_cold_compare is None:
     stored_ore = {
         "CVA": float(aligned_ore_snapshot.ore_cva),
@@ -270,8 +287,9 @@ if live_cold_compare is None:
 # %% cell 5
 """
 Both cold and warm runs produce the same XVA numbers on the same snapshot — only the wall time differs.
-`delta` is **ORE-SWIG minus Python LGM**. FVA here means FBA + FCA; if either engine does not compute
-them they will appear as 0.
+The PV row compares time-zero NPV; its source is labeled as live ORE-SWIG or saved `npv.csv`.
+`delta` in the XVA reference table is **ORE-SWIG minus Python LGM**. FVA here means FBA + FCA; if either
+engine does not compute them they will appear as 0.
 """
 
 # %% cell 6
