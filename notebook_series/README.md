@@ -26,11 +26,17 @@ This folder contains the main Python + ORE notebook track plus Python-only compa
 4. `06_1_python_bermudan_swaption_pricing.ipynb`
 5. `06_2_python_swap_fxforward_capfloor_pricing.ipynb`
 
+## PDE and AAD Extensions
+
+- `07_python_aad_vs_bump_reval.ipynb`: portfolio curve DV01 comparison for the Python IRS AAD kernel.
+- `08_python_lgm_fx_pde_aad.ipynb`: one-FX/two-rate PDE valuation, exposure profile, selected CVA AAD checks, and a bump-speed estimate.
+
 ## Notes
 
 - `03_1` covers programmatic curve fitting, rates-futures convexity, and the Python-native curve/LGM setup.
 - `04_1` now includes the larger 256-trade multi-ccy portfolio example and the numpy vs torch backend comparison.
 - `05_1` is the primary native walkthrough and should be the first notebook for users focused on Python-only XVA.
+- `08` uses the checked-in ORE fixture as input/reference data but runs the Python PDE only; it does not invoke ORE-SWIG.
 - `series_helpers.py` provides the shared plotting, loader, and benchmark helpers used across the notebooks.
 - The checked-in `.py` files are notebook sources; rebuild the `.ipynb` outputs after editing the builder or those sources.
 
