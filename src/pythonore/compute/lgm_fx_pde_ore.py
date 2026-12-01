@@ -7,6 +7,7 @@ PDE kernel cannot represent instead of silently substituting toy inputs.
 from __future__ import annotations
 
 import csv
+import gzip
 import json
 from datetime import datetime
 from pathlib import Path
@@ -231,6 +232,141 @@ def _load_ore_curve_pairs(
     return times, values
 
 
+def _open_ore_csv(path: Path):
+    """Open an ORE .csv or .csv.gz output (some ORE builds write plain CSV)."""
+    with path.open("rb") as stream:
+        is_gzip = stream.read(2) == b"\x1f\x8b"
+    if is_gzip:
+        return gzip.open(path, "rt", newline="", encoding="utf-8")
+    return path.open(newline="", encoding="utf-8")
+
+
+def _load_numeraire_reinstated_exposure_profile(
+    raw_cube_file: Path,
+    scenario_data_file: Path,
+    trade_id: str,
+    profile_dates: list[str],
+    active_date_indices: list[int],
+) -> dict[str, object] | None:
+    """Undo the domestic-numeraire deflation in ORE's exposure cube pathwise.
+
+    ORE's NPVCalculator stores ``NPV * FX / numeraire`` in its cube. Its
+    exposure report averages positive and negative parts of those stored
+    values. Multiplying each path by its matching numeraire before taking the
+    positive/negative part recovers date-currency exposures. The cube's FX
+    conversion convention is preserved; ORE's t0 cube conversion can therefore
+    differ slightly from the spot-converted NPV report.
+    """
+    if not raw_cube_file.is_file() or not scenario_data_file.is_file():
+        return None
+    date_indices = sorted(set(int(i) for i in active_date_indices))
+    if not date_indices:
+        return None
+    max_date_index = max(date_indices)
+    future_date_indices = {i for i in date_indices if i > 0}
+
+    # The aggregation-scenario-data file declares the key order in metadata;
+    # identify the key whose enum value is AggregationScenarioDataType::Numeraire (2).
+    numeraire_keys: set[int] = set()
+    metadata_key_index = 0
+    with _open_ore_csv(scenario_data_file) as stream:
+        for line in stream:
+            if not line.startswith("#"):
+                break
+            stripped = line[1:].strip()
+            if stripped.lower().startswith("date,sample,key,value"):
+                break
+            if stripped and stripped[0].isdigit() and "," in stripped:
+                type_text = stripped.split(",", 1)[0].strip()
+                try:
+                    if int(type_text) == 2:
+                        numeraire_keys.add(metadata_key_index)
+                except ValueError:
+                    pass
+                metadata_key_index += 1
+    if not numeraire_keys:
+        return None
+
+    numeraires: dict[int, dict[int, float]] = {i: {} for i in future_date_indices}
+    with _open_ore_csv(scenario_data_file) as stream:
+        reader = csv.reader(stream)
+        for row in reader:
+            if not row or row[0].startswith("#"):
+                continue
+            date_index = int(row[0])
+            if date_index > max_date_index:
+                break
+            if date_index not in future_date_indices or int(row[2]) not in numeraire_keys:
+                continue
+            numeraires[date_index][int(row[1])] = float(row[3])
+
+    value_sums: dict[int, list[float]] = {
+        i: [0.0, 0.0, 0.0, 0.0] for i in date_indices
+    }
+    value_counts: dict[int, int] = {i: 0 for i in date_indices}
+    raw_cube_sample_offset: int | None = None
+    with _open_ore_csv(raw_cube_file) as stream:
+        fieldnames = next(csv.reader(stream))
+        fieldnames[0] = fieldnames[0].lstrip("#")
+        reader = csv.DictReader(stream, fieldnames=fieldnames)
+        for row in reader:
+            date_index = int(row["DateIndex"])
+            if date_index > max_date_index:
+                break
+            if date_index not in value_sums or row["Id"].strip() != trade_id:
+                continue
+            value = float(row["Value"])
+            if date_index == 0:
+                numeraire = 1.0
+            else:
+                sample = int(row["Sample"])
+                if raw_cube_sample_offset is None:
+                    # ORE writes future path samples as 1..N; scenario data uses 0..N-1.
+                    raw_cube_sample_offset = 1 if sample == 1 else 0
+                scenario_sample = sample - raw_cube_sample_offset
+                try:
+                    numeraire = numeraires[date_index][scenario_sample]
+                except KeyError as exc:
+                    raise ValueError(
+                        f"ORE numeraire is missing for date index {date_index}, sample {scenario_sample}"
+                    ) from exc
+            revalued = value * numeraire
+            acc = value_sums[date_index]
+            acc[0] += max(value, 0.0)
+            acc[1] += max(-value, 0.0)
+            acc[2] += max(revalued, 0.0)
+            acc[3] += max(-revalued, 0.0)
+            value_counts[date_index] += 1
+
+    reported_epe = []
+    reported_ene = []
+    reinstated_epe = []
+    reinstated_ene = []
+    for date_index in range(len(profile_dates)):
+        if date_index not in value_sums:
+            reported_epe.append(None)
+            reported_ene.append(None)
+            reinstated_epe.append(None)
+            reinstated_ene.append(None)
+            continue
+        count = value_counts[date_index]
+        if count == 0:
+            raise ValueError(f"ORE raw cube has no exposure samples at date index {date_index}")
+        acc = value_sums[date_index]
+        reported_epe.append(acc[0] / count)
+        reported_ene.append(acc[1] / count)
+        reinstated_epe.append(acc[2] / count)
+        reinstated_ene.append(acc[3] / count)
+    return {
+        "reported_epe": reported_epe,
+        "reported_ene": reported_ene,
+        "value_epe": reinstated_epe,
+        "value_ene": reinstated_ene,
+        "sample_counts": [value_counts.get(i, 0) for i in range(len(profile_dates))],
+        "convention": "pathwise ORE cube values multiplied by simulated domestic numeraire",
+    }
+
+
 def load_lgm_fx_pde_ore_case(
     case_dir: str | Path,
     *,
@@ -437,6 +573,25 @@ def load_lgm_fx_pde_ore_case(
     # but are outside the PDE's trade horizon and must not become default events.
     active_profile = all_model_times <= maturity + 1.0e-12
     exposure_times = tuple(all_model_times[active_profile].tolist())
+    simulation_analytic = ore_root.find("./Analytics/Analytic[@type='simulation']")
+    simulation_params = {
+        n.get("name"): (n.text or "").strip()
+        for n in simulation_analytic.findall("./Parameter")
+    } if simulation_analytic is not None else {}
+    scenario_data_name = (
+        xva_params.get("scenarioFile", "").strip()
+        or simulation_params.get("aggregationScenarioDataFileName", "").strip()
+    )
+    raw_cube_name = xva_params.get("rawCubeOutputFile", "").strip()
+    reinstated_profile = None
+    if scenario_data_name and raw_cube_name:
+        reinstated_profile = _load_numeraire_reinstated_exposure_profile(
+            output_dir / Path(raw_cube_name).name,
+            output_dir / Path(scenario_data_name).name,
+            selected_trade,
+            [str(x) for x in profile["date"]],
+            np.flatnonzero(active_profile).tolist(),
+        )
 
     market_data_file = _resolve_ore_file(_param(ore_root, "marketDataFile"), root_dir, input_dir)
     todaysmarket_file = _resolve_ore_file(_param(ore_root, "marketConfigFile"), root_dir, input_dir)
@@ -573,6 +728,14 @@ def load_lgm_fx_pde_ore_case(
         "model_times": list(all_model_times),
         "ore_epe": list(profile["epe"]),
         "ore_ene": list(profile["ene"]),
+        "ore_value_epe": reinstated_profile["value_epe"] if reinstated_profile else None,
+        "ore_value_ene": reinstated_profile["value_ene"] if reinstated_profile else None,
+        "ore_cube_reported_epe": reinstated_profile["reported_epe"] if reinstated_profile else None,
+        "ore_cube_reported_ene": reinstated_profile["reported_ene"] if reinstated_profile else None,
+        "ore_profile_reinstated_sample_counts": reinstated_profile["sample_counts"] if reinstated_profile else None,
+        "ore_profile_value_convention": (
+            reinstated_profile["convention"] if reinstated_profile else "numeraire-deflated ORE report; path data unavailable"
+        ),
         "model_domestic_currency": model_domestic,
         "model_parameter_source": model_source,
         "model_day_counter": model_day_counter,
@@ -590,13 +753,30 @@ def load_lgm_fx_pde_ore_case(
 def compare_lgm_fx_pde_exposure_profiles(
     python_profile: list[dict[str, float]], reference: dict[str, object]
 ) -> list[dict[str, object]]:
-    """Match Python EPE/ENE results to ORE exposure rows by model year fraction."""
+    """Compare Python currency exposures with ORE values rehydrated from its cube.
+
+    ORE's published EPE/ENE profile is in numeraire units. A direct comparison
+    with the PDE's date-currency EPE/ENE is only made when raw cube and
+    scenario-numeraire data are available for pathwise revaluation.
+    """
     model_times = np.asarray(reference.get("model_times", ()), dtype=float)
-    ore_epe = np.asarray(reference.get("ore_epe", ()), dtype=float)
-    ore_ene = np.asarray(reference.get("ore_ene", ()), dtype=float)
+    ore_report_epe = np.asarray(reference.get("ore_epe", ()), dtype=float)
+    ore_report_ene = np.asarray(reference.get("ore_ene", ()), dtype=float)
+    reinstated_epe = reference.get("ore_value_epe")
+    reinstated_ene = reference.get("ore_value_ene")
     dates = list(reference.get("ore_dates", ()))
-    if model_times.size == 0 or ore_epe.shape != model_times.shape or ore_ene.shape != model_times.shape:
+    if (
+        model_times.size == 0
+        or ore_report_epe.shape != model_times.shape
+        or ore_report_ene.shape != model_times.shape
+    ):
         return []
+    has_reinstated_profile = (
+        isinstance(reinstated_epe, (list, tuple))
+        and isinstance(reinstated_ene, (list, tuple))
+        and len(reinstated_epe) == model_times.size
+        and len(reinstated_ene) == model_times.size
+    )
 
     comparison = []
     for row in python_profile:
@@ -607,23 +787,32 @@ def compare_lgm_fx_pde_exposure_profiles(
             continue
         python_epe = float(row["EPE"])
         python_ene = float(row["ENE"])
-        ore_positive = float(ore_epe[index])
-        ore_negative = float(ore_ene[index])
-        comparison.append(
-            {
-                "time": time,
-                "date": dates[index] if index < len(dates) else None,
-                "matched_ore_date": True,
-                "python_epe": python_epe,
-                "ore_epe": ore_positive,
-                "epe_abs_diff": python_epe - ore_positive,
-                "epe_rel_diff": (python_epe - ore_positive) / max(abs(ore_positive), 1.0),
-                "python_ene": python_ene,
-                "ore_ene": ore_negative,
-                "ene_abs_diff": python_ene - ore_negative,
-                "ene_rel_diff": (python_ene - ore_negative) / max(abs(ore_negative), 1.0),
-            }
-        )
+        result: dict[str, object] = {
+            "time": time,
+            "date": dates[index] if index < len(dates) else None,
+            "matched_ore_date": True,
+            "python_epe": python_epe,
+            "python_ene": python_ene,
+            "ore_report_epe": float(ore_report_epe[index]),
+            "ore_report_ene": float(ore_report_ene[index]),
+            "comparison_available": False,
+            "comparison_convention": str(reference.get("ore_profile_value_convention", "")),
+        }
+        if has_reinstated_profile and reinstated_epe[index] is not None and reinstated_ene[index] is not None:
+            ore_value_epe = float(reinstated_epe[index])
+            ore_value_ene = float(reinstated_ene[index])
+            result.update(
+                {
+                    "comparison_available": True,
+                    "ore_value_epe": ore_value_epe,
+                    "ore_value_ene": ore_value_ene,
+                    "epe_abs_diff": python_epe - ore_value_epe,
+                    "epe_rel_diff": (python_epe - ore_value_epe) / max(abs(ore_value_epe), 1.0),
+                    "ene_abs_diff": python_ene - ore_value_ene,
+                    "ene_rel_diff": (python_ene - ore_value_ene) / max(abs(ore_value_ene), 1.0),
+                }
+            )
+        comparison.append(result)
     return comparison
 
 

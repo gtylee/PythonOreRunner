@@ -1,3 +1,4 @@
+import gzip
 import unittest
 from dataclasses import replace
 from pathlib import Path
@@ -11,8 +12,10 @@ from pythonore.compute.lgm_fx_pde import (
     price_lgm_fx_forward_pde_aad,
 )
 from pythonore.compute.lgm_fx_pde_ore import (
+    _load_numeraire_reinstated_exposure_profile,
     _model_year_fraction,
     _ore_trade_npv,
+    compare_lgm_fx_pde_exposure_profiles,
     load_lgm_fx_pde_ore_case,
     run_lgm_fx_pde_ore_case,
 )
@@ -299,6 +302,79 @@ class TestLgmFxPDE(unittest.TestCase):
                 places=8,
             )
 
+    def test_ore_exposure_profile_reinstates_pathwise_numeraire(self):
+        with TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            raw_cube = root / "rawcube.csv"
+            raw_cube.write_text(
+                "#Id,NettingSet,DateIndex,Date,Sample,Depth,Value\n"
+                "FXFWD,NS,0,2016-02-05,0,0,-100.0\n"
+                "FXFWD,NS,1,2016-05-05,1,0,-80.0\n"
+                "FXFWD,NS,1,2016-05-05,2,0,30.0\n",
+                encoding="utf-8",
+            )
+            scenario_data = root / "scenariodata.csv.gz"
+            scenario_data.write_text(
+                "# dimDates   : 1\n"
+                "# dimSamples : 2\n"
+                "# keys       : 1\n"
+                "# 2,\n"
+                "#date,sample,key,value\n"
+                "1,0,0,1.1\n"
+                "1,1,0,1.2\n",
+                encoding="utf-8",
+            )
+            profile = _load_numeraire_reinstated_exposure_profile(
+                raw_cube,
+                scenario_data,
+                "FXFWD",
+                ["2016-02-05", "2016-05-05"],
+                [0, 1],
+            )
+            self.assertIsNotNone(profile)
+            assert profile is not None
+            self.assertEqual(profile["reported_epe"], [0.0, 15.0])
+            self.assertEqual(profile["reported_ene"], [100.0, 40.0])
+            self.assertEqual(profile["value_epe"], [0.0, 18.0])
+            self.assertEqual(profile["value_ene"], [100.0, 44.0])
+
+            compressed_scenario_data = root / "scenariodata-compressed.csv.gz"
+            with gzip.open(compressed_scenario_data, "wt", encoding="utf-8") as stream:
+                stream.write(
+                    "# dimDates   : 1\n"
+                    "# dimSamples : 2\n"
+                    "# keys       : 1\n"
+                    "# 2,\n"
+                    "#date,sample,key,value\n"
+                    "1,0,0,1.1\n"
+                    "1,1,0,1.2\n"
+                )
+            compressed_profile = _load_numeraire_reinstated_exposure_profile(
+                raw_cube,
+                compressed_scenario_data,
+                "FXFWD",
+                ["2016-02-05", "2016-05-05"],
+                [0, 1],
+            )
+            self.assertEqual(compressed_profile, profile)
+
+    def test_exposure_comparison_does_not_mix_numeraire_and_currency_values(self):
+        comparison = compare_lgm_fx_pde_exposure_profiles(
+            [{"time": 0.5, "EPE": 20.0, "ENE": 100.0}],
+            {
+                "model_times": [0.5],
+                "ore_dates": ["2020-07-01"],
+                "ore_epe": [10.0],
+                "ore_ene": [200.0],
+                "ore_profile_value_convention": "numeraire-deflated ORE report",
+            },
+        )
+        self.assertEqual(len(comparison), 1)
+        self.assertTrue(comparison[0]["matched_ore_date"])
+        self.assertFalse(comparison[0]["comparison_available"])
+        self.assertEqual(comparison[0]["ore_report_epe"], 10.0)
+        self.assertNotIn("epe_abs_diff", comparison[0])
+
     def test_ore_case_cva_and_npv_parity(self):
         case = Path(__file__).resolve().parent / "fixtures/lgm_fx_pde_ore"
         result = run_lgm_fx_pde_ore_case(case)
@@ -309,6 +385,9 @@ class TestLgmFxPDE(unittest.TestCase):
         )
         self.assertTrue(
             all(row["matched_ore_date"] for row in result["exposure_profile_comparison"])
+        )
+        self.assertTrue(
+            all(not row["comparison_available"] for row in result["exposure_profile_comparison"])
         )
         self.assertEqual(result["DVA"], 0.0)
         self.assertEqual(result["FVA"], 0.0)

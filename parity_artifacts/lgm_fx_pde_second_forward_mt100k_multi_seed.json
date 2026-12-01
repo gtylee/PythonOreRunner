@@ -1,0 +1,607 @@
+{
+  "description": "Four independent 100k-path ORE Mersenne Twister runs compared with the refined Python LGM FX PDE.",
+  "ore_runs": [
+    {
+      "sequence": "MersenneTwister",
+      "seed": 42,
+      "samples": 100000,
+      "CVA": 94.52,
+      "profile": [
+        {
+          "date": "2016-02-05",
+          "time": 0.0,
+          "reported_EPE": 0.0,
+          "reported_ENE": 1929847.0,
+          "numeraire_reinstated_EPE": 0.0,
+          "numeraire_reinstated_ENE": 1929846.625,
+          "raw_cube_t0_value": -1929846.625
+        },
+        {
+          "date": "2016-05-05",
+          "time": 0.245902,
+          "reported_EPE": 226.0,
+          "reported_ENE": 1931932.0,
+          "numeraire_reinstated_EPE": 226.78823173577447,
+          "numeraire_reinstated_ENE": 1935850.9006725717,
+          "raw_cube_t0_value": null
+        },
+        {
+          "date": "2016-08-05",
+          "time": 0.497268,
+          "reported_EPE": 5553.0,
+          "reported_ENE": 1935433.0,
+          "numeraire_reinstated_EPE": 5572.736002554383,
+          "numeraire_reinstated_ENE": 1943440.9497883124,
+          "raw_cube_t0_value": null
+        },
+        {
+          "date": "2016-11-07",
+          "time": 0.754098,
+          "reported_EPE": 19125.0,
+          "reported_ENE": 1949582.0,
+          "numeraire_reinstated_EPE": 19227.325322584235,
+          "numeraire_reinstated_ENE": 1962187.287871456,
+          "raw_cube_t0_value": null
+        },
+        {
+          "date": "2017-02-06",
+          "time": 1.003002,
+          "reported_EPE": 38071.0,
+          "reported_ENE": 1968976.0,
+          "numeraire_reinstated_EPE": 38358.30023081302,
+          "numeraire_reinstated_ENE": 1986423.8306393796,
+          "raw_cube_t0_value": null
+        }
+      ]
+    },
+    {
+      "sequence": "MersenneTwister",
+      "seed": 43,
+      "samples": 100000,
+      "CVA": 95.07,
+      "profile": [
+        {
+          "date": "2016-02-05",
+          "time": 0.0,
+          "reported_EPE": 0.0,
+          "reported_ENE": 1929847.0,
+          "numeraire_reinstated_EPE": 0.0,
+          "numeraire_reinstated_ENE": 1929846.625,
+          "raw_cube_t0_value": -1929846.625
+        },
+        {
+          "date": "2016-05-05",
+          "time": 0.245902,
+          "reported_EPE": 241.0,
+          "reported_ENE": 1934183.0,
+          "numeraire_reinstated_EPE": 241.48432471202668,
+          "numeraire_reinstated_ENE": 1938112.4456083956,
+          "raw_cube_t0_value": null
+        },
+        {
+          "date": "2016-08-05",
+          "time": 0.497268,
+          "reported_EPE": 5668.0,
+          "reported_ENE": 1938080.0,
+          "numeraire_reinstated_EPE": 5687.421298448862,
+          "numeraire_reinstated_ENE": 1946098.1381801628,
+          "raw_cube_t0_value": null
+        },
+        {
+          "date": "2016-11-07",
+          "time": 0.754098,
+          "reported_EPE": 19241.0,
+          "reported_ENE": 1955483.0,
+          "numeraire_reinstated_EPE": 19345.032288683717,
+          "numeraire_reinstated_ENE": 1968105.5604080278,
+          "raw_cube_t0_value": null
+        },
+        {
+          "date": "2017-02-06",
+          "time": 1.003002,
+          "reported_EPE": 38194.0,
+          "reported_ENE": 1972249.0,
+          "numeraire_reinstated_EPE": 38492.943839382395,
+          "numeraire_reinstated_ENE": 1989731.189107725,
+          "raw_cube_t0_value": null
+        }
+      ]
+    },
+    {
+      "sequence": "MersenneTwister",
+      "seed": 44,
+      "samples": 100000,
+      "CVA": 93.8,
+      "profile": [
+        {
+          "date": "2016-02-05",
+          "time": 0.0,
+          "reported_EPE": 0.0,
+          "reported_ENE": 1929847.0,
+          "numeraire_reinstated_EPE": 0.0,
+          "numeraire_reinstated_ENE": 1929846.625,
+          "raw_cube_t0_value": -1929846.625
+        },
+        {
+          "date": "2016-05-05",
+          "time": 0.245902,
+          "reported_EPE": 257.0,
+          "reported_ENE": 1933655.0,
+          "numeraire_reinstated_EPE": 257.43870970010494,
+          "numeraire_reinstated_ENE": 1937563.0878741988,
+          "raw_cube_t0_value": null
+        },
+        {
+          "date": "2016-08-05",
+          "time": 0.497268,
+          "reported_EPE": 5440.0,
+          "reported_ENE": 1932488.0,
+          "numeraire_reinstated_EPE": 5459.643616928221,
+          "numeraire_reinstated_ENE": 1940437.4562965792,
+          "raw_cube_t0_value": null
+        },
+        {
+          "date": "2016-11-07",
+          "time": 0.754098,
+          "reported_EPE": 18704.0,
+          "reported_ENE": 1947439.0,
+          "numeraire_reinstated_EPE": 18806.788218678554,
+          "numeraire_reinstated_ENE": 1959937.5444998327,
+          "raw_cube_t0_value": null
+        },
+        {
+          "date": "2017-02-06",
+          "time": 1.003002,
+          "reported_EPE": 38105.0,
+          "reported_ENE": 1967757.0,
+          "numeraire_reinstated_EPE": 38400.42064708408,
+          "numeraire_reinstated_ENE": 1985121.5108197466,
+          "raw_cube_t0_value": null
+        }
+      ]
+    },
+    {
+      "sequence": "MersenneTwister",
+      "seed": 45,
+      "samples": 100000,
+      "CVA": 93.28,
+      "profile": [
+        {
+          "date": "2016-02-05",
+          "time": 0.0,
+          "reported_EPE": 0.0,
+          "reported_ENE": 1929847.0,
+          "numeraire_reinstated_EPE": 0.0,
+          "numeraire_reinstated_ENE": 1929846.625,
+          "raw_cube_t0_value": -1929846.625
+        },
+        {
+          "date": "2016-05-05",
+          "time": 0.245902,
+          "reported_EPE": 216.0,
+          "reported_ENE": 1936606.0,
+          "numeraire_reinstated_EPE": 216.08833928705792,
+          "numeraire_reinstated_ENE": 1940522.2437064776,
+          "raw_cube_t0_value": null
+        },
+        {
+          "date": "2016-08-05",
+          "time": 0.497268,
+          "reported_EPE": 5254.0,
+          "reported_ENE": 1940681.0,
+          "numeraire_reinstated_EPE": 5271.700242945041,
+          "numeraire_reinstated_ENE": 1948657.5602687688,
+          "raw_cube_t0_value": null
+        },
+        {
+          "date": "2016-11-07",
+          "time": 0.754098,
+          "reported_EPE": 18729.0,
+          "reported_ENE": 1957550.0,
+          "numeraire_reinstated_EPE": 18831.028719339472,
+          "numeraire_reinstated_ENE": 1970116.7830694492,
+          "raw_cube_t0_value": null
+        },
+        {
+          "date": "2017-02-06",
+          "time": 1.003002,
+          "reported_EPE": 37960.0,
+          "reported_ENE": 1977079.0,
+          "numeraire_reinstated_EPE": 38251.9819175485,
+          "numeraire_reinstated_ENE": 1994542.433418225,
+          "raw_cube_t0_value": null
+        }
+      ]
+    }
+  ],
+  "ore_CVA_stats": {
+    "mean": 94.16749999999999,
+    "sample_sd": 0.7877129341750468,
+    "standard_error": 0.3938564670875234,
+    "ci95_t_df3": [
+      92.91407294150498,
+      95.420927058495
+    ],
+    "min": 93.28,
+    "max": 95.07
+  },
+  "pde": {
+    "grid": [
+      43,
+      43,
+      241
+    ],
+    "base_time_steps": 1300,
+    "actual_time_steps": 1313,
+    "CVA": 94.43485745559818,
+    "NPV": -1929382.7253574145,
+    "exposure_profile": [
+      {
+        "time": 0.0,
+        "EPE": 0.0,
+        "ENE": 1929382.7253574145
+      },
+      {
+        "time": 0.2459016393442623,
+        "EPE": 232.7166969640856,
+        "ENE": 1933542.753974197
+      },
+      {
+        "time": 0.4972677595628415,
+        "EPE": 5535.15227336912,
+        "ENE": 1942857.6437604718
+      },
+      {
+        "time": 0.7540983606557377,
+        "EPE": 19286.94719274073,
+        "ENE": 1961049.1290308344
+      },
+      {
+        "time": 1.003001721685755,
+        "EPE": 38217.39107522702,
+        "ENE": 1984597.7996045293
+      }
+    ],
+    "case": "/private/tmp/pythonorerunner-lgm_second_forward_mt100k_seed42"
+  },
+  "pde_CVA_minus_ore_mean": 0.26735745559818724,
+  "pde_CVA_relative_difference_vs_ore_mean": 0.002839169093351605,
+  "pde_CVA_inside_ci95": true,
+  "method_note": "Four independent seeds provide a preliminary uncertainty estimate. Profile comparisons multiply pathwise raw cube values by the matching simulated domestic numeraire before aggregation; ORE cube FX conversion remains its fxRate convention, so the deterministic t0 FX convention gap is reported separately.",
+  "reported_profile_convention": "ORE report profile is the mean of NPV-cube values divided by the pathwise domestic numeraire.",
+  "reconstructed_profile_convention": "Each raw-cube path value was multiplied by its corresponding scenario numeraire before computing EPE/ENE; ORE FX conversion is retained.",
+  "numeraire_reinstated_profile_stats": [
+    {
+      "date": "2016-02-05",
+      "time": 0.0,
+      "EPE": {
+        "mean": 0.0,
+        "sample_sd": 0.0,
+        "standard_error": 0.0,
+        "ci95_t_df3": [
+          0.0,
+          0.0
+        ],
+        "min": 0.0,
+        "max": 0.0,
+        "pde_value": 0.0,
+        "pde_minus_ore_mean": 0.0,
+        "pde_difference_inside_ci95": true
+      },
+      "ENE": {
+        "mean": 1929846.625,
+        "sample_sd": 0.0,
+        "standard_error": 0.0,
+        "ci95_t_df3": [
+          1929846.625,
+          1929846.625
+        ],
+        "min": 1929846.625,
+        "max": 1929846.625,
+        "pde_value": 1929382.7253574145,
+        "pde_minus_ore_mean": -463.8996425855439,
+        "pde_difference_inside_ci95": false
+      }
+    },
+    {
+      "date": "2016-05-05",
+      "time": 0.2459016393442623,
+      "EPE": {
+        "mean": 235.449901358741,
+        "sample_sd": 17.97977163363478,
+        "standard_error": 8.98988581681739,
+        "ci95_t_df3": [
+          206.84007245608308,
+          264.0597302613989
+        ],
+        "min": 216.08833928705792,
+        "max": 257.43870970010494,
+        "pde_value": 232.7166969640856,
+        "pde_minus_ore_mean": -2.733204394655388,
+        "pde_difference_inside_ci95": true
+      },
+      "ENE": {
+        "mean": 1938012.169465411,
+        "sample_sd": 1930.7412282147313,
+        "standard_error": 965.3706141073657,
+        "ci95_t_df3": [
+          1934939.929321315,
+          1941084.409609507
+        ],
+        "min": 1935850.9006725717,
+        "max": 1940522.2437064776,
+        "pde_value": 1933542.753974197,
+        "pde_minus_ore_mean": -4469.415491214022,
+        "pde_difference_inside_ci95": false
+      }
+    },
+    {
+      "date": "2016-08-05",
+      "time": 0.4972677595628415,
+      "EPE": {
+        "mean": 5497.875290219126,
+        "sample_sd": 177.152127035143,
+        "standard_error": 88.5760635175715,
+        "ci95_t_df3": [
+          5215.986724141007,
+          5779.763856297246
+        ],
+        "min": 5271.700242945041,
+        "max": 5687.421298448862,
+        "pde_value": 5535.15227336912,
+        "pde_minus_ore_mean": 37.27698314999361,
+        "pde_difference_inside_ci95": true
+      },
+      "ENE": {
+        "mean": 1944658.5261334558,
+        "sample_sd": 3529.1490751768324,
+        "standard_error": 1764.5745375884162,
+        "ci95_t_df3": [
+          1939042.8624159088,
+          1950274.1898510028
+        ],
+        "min": 1940437.4562965792,
+        "max": 1948657.5602687688,
+        "pde_value": 1942857.6437604718,
+        "pde_minus_ore_mean": -1800.8823729839642,
+        "pde_difference_inside_ci95": true
+      }
+    },
+    {
+      "date": "2016-11-07",
+      "time": 0.7540983606557377,
+      "EPE": {
+        "mean": 19052.543637321494,
+        "sample_sd": 274.2035942871185,
+        "standard_error": 137.10179714355925,
+        "ci95_t_df3": [
+          18616.224529554143,
+          19488.862745088845
+        ],
+        "min": 18806.788218678554,
+        "max": 19345.032288683717,
+        "pde_value": 19286.94719274073,
+        "pde_minus_ore_mean": 234.40355541923418,
+        "pde_difference_inside_ci95": true
+      },
+      "ENE": {
+        "mean": 1965086.7939621913,
+        "sample_sd": 4807.481907383319,
+        "standard_error": 2403.7409536916593,
+        "ci95_t_df3": [
+          1957437.0174452548,
+          1972736.5704791278
+        ],
+        "min": 1959937.5444998327,
+        "max": 1970116.7830694492,
+        "pde_value": 1961049.1290308344,
+        "pde_minus_ore_mean": -4037.664931356907,
+        "pde_difference_inside_ci95": true
+      }
+    },
+    {
+      "date": "2017-02-06",
+      "time": 1.003001721685755,
+      "EPE": {
+        "mean": 38375.911658707,
+        "sample_sd": 99.94325883717383,
+        "standard_error": 49.971629418586915,
+        "ci95_t_df3": [
+          38216.87963129479,
+          38534.943686119215
+        ],
+        "min": 38251.9819175485,
+        "max": 38492.943839382395,
+        "pde_value": 38217.39107522702,
+        "pde_minus_ore_mean": -158.52058347998536,
+        "pde_difference_inside_ci95": true
+      },
+      "ENE": {
+        "mean": 1988954.740996269,
+        "sample_sd": 4200.17218269998,
+        "standard_error": 2100.08609134999,
+        "ci95_t_df3": [
+          1982271.3297740733,
+          1995638.1522184648
+        ],
+        "min": 1985121.5108197466,
+        "max": 1994542.433418225,
+        "pde_value": 1984597.7996045293,
+        "pde_minus_ore_mean": -4356.9413917397615,
+        "pde_difference_inside_ci95": true
+      }
+    }
+  ],
+  "opening_date_diagnostic": {
+    "ore_npv_gbp": -1383456.91615,
+    "ore_npv_base_usd": -1929383.098295,
+    "flow_report_fx_spot": 1.3946101796,
+    "ore_xva_cube_t0_usd": -1929846.625,
+    "cube_t0_minus_npv_base_usd": -463.5267050000839,
+    "fx_rate_implied_by_cube_t0": 1.3949452292092617,
+    "implied_fx_minus_spot": 0.0003350496092615618,
+    "interpretation": "ORE NPVCalculator uses SimMarket::fxRate for currency conversion; the NPV/Base cashflow report uses spot FX. The raw t0 cube value is negative (a liability); its FX-implied rate is 1.39494523 versus spot 1.39461018."
+  },
+  "reported_numeraire_deflated_profile_stats": [
+    {
+      "date": "2016-02-05",
+      "time": 0.0,
+      "EPE": {
+        "mean": 0.0,
+        "sample_sd": 0.0,
+        "standard_error": 0.0,
+        "ci95_t_df3": [
+          0.0,
+          0.0
+        ],
+        "min": 0.0,
+        "max": 0.0,
+        "pde_value": 0.0,
+        "pde_minus_ore_mean": 0.0,
+        "pde_difference_inside_ci95": true
+      },
+      "ENE": {
+        "mean": 1929846.63,
+        "sample_sd": 0.0,
+        "standard_error": 0.0,
+        "ci95_t_df3": [
+          1929846.63,
+          1929846.63
+        ],
+        "min": 1929846.63,
+        "max": 1929846.63,
+        "pde_value": 1929382.7253574145,
+        "pde_minus_ore_mean": -463.90464258543216,
+        "pde_difference_inside_ci95": false
+      }
+    },
+    {
+      "date": "2016-05-05",
+      "time": 0.2459016393442623,
+      "EPE": {
+        "mean": 235.035,
+        "sample_sd": 17.981237443513173,
+        "standard_error": 8.990618721756586,
+        "ci95_t_df3": [
+          206.42283866672622,
+          263.64716133327374
+        ],
+        "min": 215.64,
+        "max": 257.0,
+        "pde_value": 232.7166969640856,
+        "pde_minus_ore_mean": -2.318303035914397,
+        "pde_difference_inside_ci95": true
+      },
+      "ENE": {
+        "mean": 1934094.095,
+        "sample_sd": 1930.950726395332,
+        "standard_error": 965.475363197666,
+        "ci95_t_df3": [
+          1931021.5214975486,
+          1937166.6685024514
+        ],
+        "min": 1931932.25,
+        "max": 1936606.25,
+        "pde_value": 1933542.753974197,
+        "pde_minus_ore_mean": -551.3410258030053,
+        "pde_difference_inside_ci95": true
+      }
+    },
+    {
+      "date": "2016-08-05",
+      "time": 0.4972677595628415,
+      "EPE": {
+        "mean": 5478.5725,
+        "sample_sd": 176.36724098218087,
+        "standard_error": 88.18362049109044,
+        "ci95_t_df3": [
+          5197.932862781539,
+          5759.212137218461
+        ],
+        "min": 5253.7,
+        "max": 5667.7,
+        "pde_value": 5535.15227336912,
+        "pde_minus_ore_mean": 56.57977336911972,
+        "pde_difference_inside_ci95": true
+      },
+      "ENE": {
+        "mean": 1936670.3175,
+        "sample_sd": 3516.3822043816094,
+        "standard_error": 1758.1911021908047,
+        "ci95_t_df3": [
+          1931074.9687228492,
+          1942265.6662771506
+        ],
+        "min": 1932487.88,
+        "max": 1940680.63,
+        "pde_value": 1942857.6437604718,
+        "pde_minus_ore_mean": 6187.326260471949,
+        "pde_difference_inside_ci95": false
+      }
+    },
+    {
+      "date": "2016-11-07",
+      "time": 0.7540983606557377,
+      "EPE": {
+        "mean": 18949.8025,
+        "sample_sd": 273.48822770215656,
+        "standard_error": 136.74411385107828,
+        "ci95_t_df3": [
+          18514.62170010527,
+          19384.983299894735
+        ],
+        "min": 18704.32,
+        "max": 19240.93,
+        "pde_value": 19286.94719274073,
+        "pde_minus_ore_mean": 337.1446927407269,
+        "pde_difference_inside_ci95": true
+      },
+      "ENE": {
+        "mean": 1952513.44,
+        "sample_sd": 4779.436803097218,
+        "standard_error": 2389.718401548609,
+        "ci95_t_df3": [
+          1944908.2895023217,
+          1960118.5904976781
+        ],
+        "min": 1947438.63,
+        "max": 1957549.75,
+        "pde_value": 1961049.1290308344,
+        "pde_minus_ore_mean": 8535.689030834474,
+        "pde_difference_inside_ci95": false
+      }
+    },
+    {
+      "date": "2017-02-06",
+      "time": 1.003001721685755,
+      "EPE": {
+        "mean": 38082.1475,
+        "sample_sd": 96.85619249691928,
+        "standard_error": 48.42809624845964,
+        "ci95_t_df3": [
+          37928.02768402214,
+          38236.26731597786
+        ],
+        "min": 37959.61,
+        "max": 38193.91,
+        "pde_value": 38217.39107522702,
+        "pde_minus_ore_mean": 135.24357522701757,
+        "pde_difference_inside_ci95": true
+      },
+      "ENE": {
+        "mean": 1971515.345,
+        "sample_sd": 4166.024203934323,
+        "standard_error": 2083.0121019671615,
+        "ci95_t_df3": [
+          1964886.2708322322,
+          1978144.4191677677
+        ],
+        "min": 1967757.0,
+        "max": 1977079.25,
+        "pde_value": 1984597.7996045293,
+        "pde_minus_ore_mean": 13082.45460452931,
+        "pde_difference_inside_ci95": false
+      }
+    }
+  ]
+}

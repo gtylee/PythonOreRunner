@@ -67,6 +67,17 @@ surface, using exact normal integration across the piecewise-linear FX grid
 and Gaussian quadrature over the two rate factors. Profiles are valuation
 outputs; AAD sensitivities are currently reported for NPV and XVA metrics.
 
+ORE's published exposure reports average cube values after conversion by
+`FX / numeraire`; those values are not directly comparable with the PDE's
+date-currency profile. When ORE's raw cube and aggregation scenario data are
+available, the adapter multiplies each path by its matching simulated
+domestic numeraire before computing EPE and ENE. This restores the
+date-currency convention while retaining ORE's FX conversion. If path data are
+missing, the adapter reports the ORE profile values without calculating
+cross-model profile differences. At time zero, ORE's cube uses `SimMarket::fxRate`
+while the NPV report uses spot FX, so a small opening-date conversion gap can
+remain even when the domestic-currency NPVs otherwise agree.
+
 ## Run and compare with ORE
 
 From the Engine checkout:
