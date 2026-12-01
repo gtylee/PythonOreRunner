@@ -22,7 +22,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from math import erf
-from typing import Any
+from typing import Any, Mapping
 
 import numpy as np
 
@@ -828,13 +828,25 @@ def _operator(torch, value, axes, state, p, config, dt, time):
 
 
 def price_lgm_fx_forward_pde_aad(
-    config: LgmFxPDEConfig = LgmFxPDEConfig(), *, calculate_aad: bool = True
+    config: LgmFxPDEConfig = LgmFxPDEConfig(),
+    *,
+    calculate_aad: bool = True,
+    return_value_surfaces: bool = False,
+    return_differentiable_value_surfaces: bool = False,
+    parameter_tensors: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Return PDE NPV, CVA, DVA, FVA and PyTorch AAD gradients for one FX forward.
 
     Sensitivities are derivatives per unit of the named input (for example,
     ``dCVA/dalpha_domestic``), not per-bp amounts.  Correlation inputs are direct
     correlations; bump comparisons should keep the resulting matrix PSD.
+
+    When ``return_value_surfaces`` is true, also return detached NumPy value grids
+    at every configured exposure date and their state axes. Set
+    ``return_differentiable_value_surfaces`` to retain the Torch surfaces and their
+    graph for portfolio aggregation. ``parameter_tensors`` can supply shared Torch
+    scalar inputs so gradients flow across multiple PDE solves into common market
+    parameters.
     """
     _validate(config)
     try:
@@ -843,10 +855,19 @@ def price_lgm_fx_forward_pde_aad(
         raise ImportError("PyTorch is required for the LGM FX PDE/AAD example") from exc
 
     raw = {name: float(getattr(config, name)) for name in _AAD_INPUTS}
-    p = {
-        name: torch.tensor(value, dtype=torch.float64, requires_grad=calculate_aad)
-        for name, value in raw.items()
-    }
+    parameter_tensors = dict(parameter_tensors or {})
+
+    def _input_tensor(name: str, value: float):
+        supplied = parameter_tensors.get(name)
+        if supplied is None:
+            return torch.tensor(value, dtype=torch.float64, requires_grad=calculate_aad)
+        if not torch.is_tensor(supplied) or supplied.numel() != 1:
+            raise ValueError(f"parameter_tensors['{name}'] must be a scalar torch tensor")
+        if supplied.dtype != torch.float64 or supplied.device.type != "cpu":
+            raise ValueError(f"parameter_tensors['{name}'] must be a CPU float64 tensor")
+        return supplied.reshape(())
+
+    p = {name: _input_tensor(name, value) for name, value in raw.items()}
     gradient_specs = [(name, p[name]) for name in _AAD_INPUTS]
     for name in (
         "alpha_domestic",
@@ -876,6 +897,9 @@ def price_lgm_fx_forward_pde_aad(
             )
             gradient_specs.append((f"{label}_survival", p[f"{label}_survival"]))
     nd, nf, ns = config.grid_domestic, config.grid_foreign, config.grid_fx
+    return_value_surfaces = bool(
+        return_value_surfaces or return_differentiable_value_surfaces
+    )
     xd_axis = torch.linspace(
         -config.rate_state_width, config.rate_state_width, nd, dtype=torch.float64
     )
@@ -942,6 +966,7 @@ def price_lgm_fx_forward_pde_aad(
     )
     profile_moments = _forward_state_moments(config, time_nodes) if config.exposure_times else {}
     profile_values: dict[float, tuple[float, float]] = {}
+    value_surfaces: dict[float, Any] = {}
     profile_times = set(float(t) for t in active_exposure_times)
     event_cpty: dict[float, float] = {}
     event_own: dict[float, float] = {}
@@ -1025,6 +1050,10 @@ def price_lgm_fx_forward_pde_aad(
             dva = dva + own_default_probability * (1.0 - p["own_recovery"]) * positive_exposure(-value)
         if t1 in profile_times:
             surface = value.detach().cpu().numpy()
+            if return_value_surfaces:
+                value_surfaces[t1] = (
+                    value if return_differentiable_value_surfaces else surface.copy()
+                )
             profile_values[t1] = _expected_exposure_pair(
                 surface, profile_moments[t1], config
             )
@@ -1074,6 +1103,12 @@ def price_lgm_fx_forward_pde_aad(
     if config.exposure_times:
         initial_npv = float(metrics["NPV"].detach())
         profile_values[0.0] = (max(initial_npv, 0.0), max(-initial_npv, 0.0))
+        if return_value_surfaces:
+            value_surfaces[0.0] = (
+                value
+                if return_differentiable_value_surfaces
+                else value.detach().cpu().numpy().copy()
+            )
     exposure_profile = [
         {
             "time": float(time),
@@ -1090,7 +1125,10 @@ def price_lgm_fx_forward_pde_aad(
             grads = torch.autograd.grad(
                 result,
                 tuple(tensor for _, tensor in gradient_specs),
-                retain_graph=index < len(metric_items) - 1,
+                retain_graph=(
+                    index < len(metric_items) - 1
+                    or return_differentiable_value_surfaces
+                ),
                 allow_unused=True,
             )
             sensitivities[metric] = {
@@ -1141,7 +1179,7 @@ def price_lgm_fx_forward_pde_aad(
         survival = getattr(config, f"{label}_survival")
         if survival:
             parameter_output[f"{label}_survival"] = list(survival)
-    return {
+    result = {
         "pair": f"{base}/{quote}",
         "position_sign": config.position_sign,
         "measure": "domestic risk-neutral",
@@ -1174,6 +1212,23 @@ def price_lgm_fx_forward_pde_aad(
         "AAD": sensitivities,
         "parameters": parameter_output,
     }
+    if return_value_surfaces:
+        result["value_surface_times"] = sorted(value_surfaces)
+        result["value_surfaces"] = [value_surfaces[t] for t in sorted(value_surfaces)]
+        result["value_surface_axes"] = {
+            "x_domestic": np.linspace(
+                -config.rate_state_width, config.rate_state_width, nd
+            ),
+            "x_foreign": np.linspace(
+                -config.rate_state_width, config.rate_state_width, nf
+            ),
+            "log_spot_over_initial": np.linspace(
+                -config.log_fx_width + config.log_fx_grid_shift,
+                config.log_fx_width + config.log_fx_grid_shift,
+                ns,
+            ),
+        }
+    return result
 
 
 __all__ = ["LgmFxPDEConfig", "price_lgm_fx_forward_pde_aad"]

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from pythonore.payoff_ir.black_scholes import BlackScholesMonteCarloModel, build_equity_ore_black_scholes_model
 from pythonore.payoff_ir.diff import diff_modules, render_module
+from pythonore.payoff_ir.exec_amc import LSMCContinuation, execute_amc
 from pythonore.payoff_ir.emit_ore import emit_ore_script
 from pythonore.payoff_ir.ir import (
     AbsExpr,
@@ -62,6 +63,7 @@ __all__ = [
     "ForEachDateStmt",
     "IfStmt",
     "IndexAtDateExpr",
+    "LSMCContinuation",
     "LetStmt",
     "LocalRefExpr",
     "LogExpr",
@@ -78,6 +80,7 @@ __all__ = [
     "UnaryExpr",
     "WhereExpr",
     "diff_modules",
+    "execute_amc",
     "emit_ore_script",
     "lower_ore_script",
     "lower_python_payoff",

@@ -141,6 +141,13 @@ class ScheduleItemExpr(Expr):
 
 @dataclass(frozen=True)
 class ContinuationValueExpr(Expr):
+    """Project a pathwise continuation target onto supplied state features.
+
+    AMC execution treats ``value`` as the realized continuation target and
+    regresses it against ``features`` at the optional ``when`` date. Product
+    logic remains in the IR; the engine supplies the continuation estimator.
+    """
+
     label: str
     value: Expr
     features: Tuple[Expr, ...] = ()

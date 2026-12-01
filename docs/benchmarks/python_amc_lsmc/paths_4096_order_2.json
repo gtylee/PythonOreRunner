@@ -1,0 +1,66 @@
+{
+  "case_input_dir": "/private/tmp/pythonorerunner-lgm-main/Examples/Generated/USD_AllRatesProductsSnapshot_20PerType/Input",
+  "direct": {
+    "exposure_by_netting_set": {
+      "CPTY_A": 7457833.508506922
+    },
+    "lsmc_factor_names": [],
+    "lsmc_fit_count": 0,
+    "lsmc_max_fit_rmse": null,
+    "lsmc_mean_fit_rmse": null,
+    "pv_total": -95260715.20459929,
+    "xva_by_metric": {
+      "CVA": 443349.95127717237
+    }
+  },
+  "lsmc": {
+    "exposure_by_netting_set": {
+      "CPTY_A": 7463726.460267432
+    },
+    "lsmc_factor_names": [
+      "IR:MAIN_LGM"
+    ],
+    "lsmc_fit_count": 164,
+    "lsmc_max_fit_rmse": 16339950.227204587,
+    "lsmc_mean_fit_rmse": 2473473.442972325,
+    "pv_total": -95546259.97407511,
+    "xva_by_metric": {
+      "CVA": 399706.1138852053
+    }
+  },
+  "paths": 4096,
+  "pv_total_difference": -285544.7694758177,
+  "regression_order": 2,
+  "repeats": 3,
+  "ridge": 0.0,
+  "rng": "numpy",
+  "timing_scope": "warm runs; direct prices all paths, LSMC prices the training subset and regresses held-out paths",
+  "timing_seconds": {
+    "direct_median": 4.94374450109899,
+    "direct_samples": [
+      4.923196500167251,
+      4.967341206967831,
+      4.94374450109899
+    ],
+    "direct_speedup_over_lsmc": 1.9185959145237785,
+    "lsmc_median": 2.5767512917518616,
+    "lsmc_over_direct": 0.5212144946364141,
+    "lsmc_samples": [
+      2.5767512917518616,
+      2.561321122571826,
+      2.583049040287733
+    ]
+  },
+  "trade_count": 340,
+  "training_path_count": 1024,
+  "valuation_path_count": 3072,
+  "warmups": 1,
+  "xva_metric_differences": {
+    "CVA": {
+      "absolute_difference": -43643.83739196707,
+      "direct": 443349.95127717237,
+      "lsmc": 399706.1138852053,
+      "relative_difference_pct": -9.844105602412016
+    }
+  }
+}

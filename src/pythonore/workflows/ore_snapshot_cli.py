@@ -33,7 +33,7 @@ except Exception:  # pragma: no cover - optional at import time
 import pythonore.io.ore_snapshot as ore_snapshot_mod
 from pythonore.io import XVALoader
 from pythonore.payoff_ir import build_equity_ore_black_scholes_model, lower_ore_script
-from pythonore.payoff_ir.exec_numpy import execute_numpy
+from pythonore.payoff_ir.exec_amc import execute_amc
 from pythonore.compute.irs_xva_utils import (
     apply_parallel_float_spread_shift_to_match_npv,
     calibrate_float_spreads_from_coupon,
@@ -4173,9 +4173,11 @@ def _price_scripted_trade_case(ore_xml: Path, *, trade_id: str, trade_node: ET.E
             npv_variable=str(defn["npv_variable"]),
             results=tuple((str(name), str(ref)) for name, ref in defn["results"]),
         )
-        execution = execute_numpy(module, model.make_env(params))
+        execution = execute_amc(module, model.make_env(params))
         py_t0_npv = float(execution.metadata["npv_t0"])
         metadata = dict(execution.metadata)
+        if execution.metadata.get("amc_regression_fits"):
+            pricing_mode = "python_scripted_trade_ir_amc_lsmc"
     npv_csv = _find_reference_npv_file(ore_xml, trade_id=trade_id)
     npv_details = ore_snapshot_mod._load_ore_npv_details(npv_csv, trade_id=trade_id) if npv_csv is not None else None
     pricing: dict[str, Any] = {

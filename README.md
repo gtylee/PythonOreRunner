@@ -425,6 +425,39 @@ Recommended default for current parity work:
 
 - `--rng ore_sobol_bridge`
 
+### Portfolio AMC regression
+
+The native Python LGM adapter can optionally apply an out-of-sample LSMC
+regression to each netting set's valuation and closeout paths. It randomly splits
+simulated paths into training and valuation samples, prices supported Python
+products on the training paths, and fits the netting-set value against simulated
+LGM rate states and, when present, shared FX log-spot states. The fitted surfaces
+value the separate valuation paths before collateral and XVA exposure are
+calculated. This keeps cross-trade netting in the regression target. It is off
+by default so the full direct pathwise calculation remains available for
+comparisons.
+
+Enable it through snapshot parameters:
+
+```python
+params = {
+    **snapshot.config.params,
+    "python.amc_lsmc": "Y",
+    "python.amc_lsmc_order": 2,  # total-degree polynomial basis
+    "python.amc_lsmc_ridge": 0.0,
+    "python.amc_lsmc_train_fraction": 0.25,
+}
+snapshot = replace(
+    snapshot,
+    config=replace(snapshot.config, params=params),
+)
+```
+
+The result metadata records training and valuation path counts, regression
+factors, and per-date fit diagnostics under `result.metadata["amc_lsmc"]`. The
+trade NPV cube contains direct training-sample valuations; the netting-set
+exposure cube and CVA/FVA calculations use LSMC-predicted valuation-sample paths.
+
 ### XVA calculation controls
 
 - `--xva-mode MODE`

@@ -77,6 +77,7 @@ from pythonore.mapping.mapper import (
     build_input_parameters,
     map_snapshot,
 )
+from pythonore.payoff_ir.exec_amc import LSMCContinuation
 from pythonore.runtime.exposure_profiles import (
     build_ore_exposure_profile_from_paths,
     one_year_profile_value,
@@ -1057,6 +1058,24 @@ class PythonLgmAdapter:
 
         n_times = int(inputs.times.size)
         n_paths = int(snapshot.config.num_paths)
+        amc_lsmc_enabled = str(snapshot.config.params.get("python.amc_lsmc", "N")).strip().upper() in {
+            "Y",
+            "YES",
+            "TRUE",
+            "1",
+        }
+        amc_lsmc_train_fraction = 0.25
+        if amc_lsmc_enabled:
+            try:
+                amc_lsmc_train_fraction = float(
+                    snapshot.config.params.get("python.amc_lsmc_train_fraction", 0.25)
+                )
+            except (TypeError, ValueError) as exc:
+                raise EngineRunError(f"Invalid Python AMC LSMC training fraction: {exc}") from exc
+            if not np.isfinite(amc_lsmc_train_fraction) or not 0.0 < amc_lsmc_train_fraction < 1.0:
+                raise EngineRunError("python.amc_lsmc_train_fraction must be between 0 and 1")
+            if n_paths < 4:
+                raise EngineRunError("Python AMC LSMC requires at least four total paths")
         npv_by_trade: Dict[str, np.ndarray] = {}
         fallback_trades: List[Trade] = []
         unsupported: List[Trade] = list(inputs.unsupported)
@@ -1084,8 +1103,39 @@ class PythonLgmAdapter:
         )
         rng_mode = self._python_lgm_rng_mode(snapshot)
         reporter.log("simulating LGM state paths")
-        x_paths, shared_fx_sim = self._simulate_lgm_paths_cached(snapshot, inputs, model, n_paths, rng_mode)
-        reporter.log(f"simulation complete: x_paths_shape={tuple(x_paths.shape)}")
+        x_paths_all, shared_fx_sim_all = self._simulate_lgm_paths_cached(
+            snapshot, inputs, model, n_paths, rng_mode
+        )
+        reporter.log(f"simulation complete: x_paths_shape={tuple(x_paths_all.shape)}")
+        if amc_lsmc_enabled:
+            partition_rng = np.random.default_rng(int(inputs.seed) + 104729)
+            path_order = partition_rng.permutation(n_paths)
+            training_path_count = min(
+                max(int(round(n_paths * amc_lsmc_train_fraction)), 2),
+                n_paths - 2,
+            )
+            training_path_indices = path_order[:training_path_count]
+            valuation_path_indices = path_order[training_path_count:]
+            x_paths = x_paths_all[:, training_path_indices]
+            shared_fx_sim = self._subset_shared_fx_simulation(
+                shared_fx_sim_all, training_path_indices
+            )
+            x_paths_valuation = x_paths_all[:, valuation_path_indices]
+            shared_fx_sim_valuation = self._subset_shared_fx_simulation(
+                shared_fx_sim_all, valuation_path_indices
+            )
+            reporter.log(
+                "portfolio AMC LSMC path split: "
+                f"training={training_path_count} valuation={valuation_path_indices.size} "
+                f"fraction={amc_lsmc_train_fraction:.3f}"
+            )
+        else:
+            x_paths = x_paths_all
+            shared_fx_sim = shared_fx_sim_all
+            x_paths_valuation = x_paths_all
+            shared_fx_sim_valuation = shared_fx_sim_all
+            training_path_count = n_paths
+            valuation_path_indices = np.arange(n_paths, dtype=np.int64)
         valuation_idx, obs_idx, obs_closeout_idx, obs_dates = self._validated_grid_indices(inputs)
         df_base = inputs.discount_curves[snapshot.config.base_currency.upper()]
         obs_df_vec = np.asarray([df_base(float(t)) for t in inputs.times], dtype=float)[obs_idx]
@@ -1113,7 +1163,7 @@ class PythonLgmAdapter:
             irs_backend=irs_backend,
             shared_fx_sim=shared_fx_sim,
             n_times=n_times,
-            n_paths=n_paths,
+            n_paths=int(x_paths.shape[1]),
             torch_curve_cache=torch_curve_cache,
             torch_rate_leg_value_cache=torch_rate_leg_value_cache,
             capfloor_value_cache=capfloor_value_cache,
@@ -1333,8 +1383,10 @@ class PythonLgmAdapter:
             snapshot=snapshot,
             inputs=inputs,
             model=model,
-            x_paths=x_paths,
-            shared_fx_sim=shared_fx_sim,
+            x_paths=x_paths_valuation,
+            shared_fx_sim=shared_fx_sim_valuation,
+            amc_lsmc_train_x_paths=x_paths if amc_lsmc_enabled else None,
+            amc_lsmc_train_shared_fx_sim=shared_fx_sim if amc_lsmc_enabled else None,
             npv_by_trade=npv_by_trade,
             pv_total_precomputed=pv_total_native,
             npv_cube_payload_precomputed=npv_cube_payload,
@@ -6529,6 +6581,63 @@ class PythonLgmAdapter:
             )
         return converted
 
+    @staticmethod
+    def _amc_lsmc_features_at(
+        time_index: int,
+        x_paths: np.ndarray,
+        shared_fx_sim: _SharedFxSimulation | None,
+    ) -> tuple[tuple[str, ...], tuple[np.ndarray, ...]]:
+        """Return the simulated rate/FX state vector used by portfolio AMC."""
+        names: list[str] = []
+        columns: list[np.ndarray] = []
+        if shared_fx_sim is not None:
+            sim = shared_fx_sim.sim
+            for ccy, values in sorted((sim.get("x") or {}).items()):
+                arr = np.asarray(values, dtype=float)
+                if arr.ndim == 2 and time_index < arr.shape[0]:
+                    names.append(f"IR:{str(ccy).upper()}")
+                    columns.append(arr[time_index, :])
+            for pair, values in sorted((sim.get("log_s") or {}).items()):
+                arr = np.asarray(values, dtype=float)
+                if arr.ndim == 2 and time_index < arr.shape[0]:
+                    names.append(f"FX:{str(pair).upper()}:LOG_SPOT")
+                    columns.append(arr[time_index, :])
+        # The main LGM simulation drives single-currency IRS pricing. Keep it
+        # alongside the shared multi-currency factors, which use a separate
+        # simulation stream in the current Python runtime.
+        main = np.asarray(x_paths, dtype=float)
+        if main.ndim == 2 and time_index < main.shape[0]:
+            names.insert(0, "IR:MAIN_LGM")
+            columns.insert(0, main[time_index, :])
+        return tuple(names), tuple(columns)
+
+    @staticmethod
+    def _subset_shared_fx_simulation(
+        shared_fx_sim: _SharedFxSimulation | None,
+        path_indices: np.ndarray,
+    ) -> _SharedFxSimulation | None:
+        if shared_fx_sim is None:
+            return None
+        sim = dict(shared_fx_sim.sim)
+        for section in ("x", "log_s", "s"):
+            states = sim.get(section)
+            if not isinstance(states, Mapping):
+                continue
+            sliced: dict[str, np.ndarray] = {}
+            for key, values in states.items():
+                array = np.asarray(values, dtype=float)
+                sliced[str(key)] = (
+                    array[:, path_indices]
+                    if array.ndim == 2
+                    else array
+                )
+            sim[section] = sliced
+        return _SharedFxSimulation(
+            hybrid=shared_fx_sim.hybrid,
+            sim=sim,
+            pair_keys=shared_fx_sim.pair_keys,
+        )
+
     def _assemble_result(
         self,
         run_id: str,
@@ -6547,6 +6656,8 @@ class PythonLgmAdapter:
         ns_valuation_paths_precomputed: Dict[str, np.ndarray] | None = None,
         ns_closeout_paths_precomputed: Dict[str, np.ndarray] | None = None,
         xva_deflated_by_ns_precomputed: Dict[str, bool] | None = None,
+        amc_lsmc_train_x_paths: np.ndarray | None = None,
+        amc_lsmc_train_shared_fx_sim: _SharedFxSimulation | None = None,
     ) -> XVAResult:
         times = inputs.times
         valuation_times = inputs.valuation_times
@@ -6621,6 +6732,121 @@ class PythonLgmAdapter:
                 ns_closeout_paths[ns] = ns_closeout_paths.get(ns, np.zeros_like(v_xva_obs)) + v_xva_obs
                 xva_deflated_by_ns[ns] = xva_deflated_by_ns.get(ns, True) and xva_deflated
                 exposure_profiles_by_trade[spec.trade.trade_id] = trade_profile
+
+        amc_lsmc_enabled = str(snapshot.config.params.get("python.amc_lsmc", "N")).strip().upper() in {
+            "Y",
+            "YES",
+            "TRUE",
+            "1",
+        }
+        amc_lsmc_order = 2
+        amc_lsmc_ridge = 0.0
+        amc_lsmc_factor_names: tuple[str, ...] = ()
+        amc_lsmc_fits: tuple[dict[str, Any], ...] = ()
+        training_x_paths = amc_lsmc_train_x_paths if amc_lsmc_train_x_paths is not None else x_paths
+        training_shared_fx_sim = (
+            amc_lsmc_train_shared_fx_sim
+            if amc_lsmc_train_x_paths is not None
+            else shared_fx_sim
+        )
+        if amc_lsmc_enabled:
+            try:
+                amc_lsmc_order = int(snapshot.config.params.get("python.amc_lsmc_order", 2))
+                amc_lsmc_ridge = float(snapshot.config.params.get("python.amc_lsmc_ridge", 0.0))
+                continuation = LSMCContinuation(
+                    amc_lsmc_order,
+                    ridge=amc_lsmc_ridge,
+                )
+            except (TypeError, ValueError) as exc:
+                raise EngineRunError(f"Invalid Python AMC LSMC settings: {exc}") from exc
+
+            feature_cache: dict[int, tuple[tuple[str, ...], tuple[np.ndarray, ...]]] = {}
+            training_feature_cache: dict[int, tuple[tuple[str, ...], tuple[np.ndarray, ...]]] = {}
+
+            def _features(index: int) -> tuple[tuple[str, ...], tuple[np.ndarray, ...]]:
+                cached = feature_cache.get(int(index))
+                if cached is None:
+                    cached = self._amc_lsmc_features_at(int(index), x_paths, shared_fx_sim)
+                    feature_cache[int(index)] = cached
+                return cached
+
+            def _training_features(index: int) -> tuple[tuple[str, ...], tuple[np.ndarray, ...]]:
+                cached = training_feature_cache.get(int(index))
+                if cached is None:
+                    cached = self._amc_lsmc_features_at(
+                        int(index), training_x_paths, training_shared_fx_sim
+                    )
+                    training_feature_cache[int(index)] = cached
+                return cached
+
+            for ns in sorted(ns_valuation_paths):
+                training_valuation_paths = np.asarray(ns_valuation_paths[ns], dtype=float)
+                training_closeout_paths = np.asarray(ns_closeout_paths[ns], dtype=float)
+                if training_valuation_paths.ndim != 2 or training_valuation_paths.shape[0] != obs_idx.size:
+                    raise EngineRunError(
+                        f"Cannot apply Python AMC LSMC to netting set {ns}: "
+                        "training valuation path grid does not match observation dates"
+                    )
+                if training_closeout_paths.ndim != 2 or training_closeout_paths.shape[0] != obs_closeout_idx.size:
+                    raise EngineRunError(
+                        f"Cannot apply Python AMC LSMC to netting set {ns}: "
+                        "training closeout path grid does not match closeout dates"
+                    )
+                if training_valuation_paths.shape[1] != training_x_paths.shape[1]:
+                    raise EngineRunError(
+                        f"Cannot apply Python AMC LSMC to netting set {ns}: "
+                        "training valuation paths do not match training states"
+                    )
+                if training_closeout_paths.shape[1] != training_x_paths.shape[1]:
+                    raise EngineRunError(
+                        f"Cannot apply Python AMC LSMC to netting set {ns}: "
+                        "training closeout paths do not match training states"
+                    )
+                valuation_paths = np.empty(
+                    (obs_idx.size, x_paths.shape[1]), dtype=float
+                )
+                closeout_paths = np.empty(
+                    (obs_closeout_idx.size, x_paths.shape[1]), dtype=float
+                )
+                for row, time_index in enumerate(obs_idx):
+                    factor_names, prediction_factors = _features(int(time_index))
+                    train_factor_names, training_factors = _training_features(int(time_index))
+                    if train_factor_names != factor_names:
+                        raise EngineRunError(
+                            "Python AMC LSMC training and valuation factor layouts differ"
+                        )
+                    if not amc_lsmc_factor_names:
+                        amc_lsmc_factor_names = factor_names
+                    valuation_paths[row, :] = continuation.fit_predict(
+                        f"{ns}:valuation",
+                        training_valuation_paths[row, :],
+                        training_factors,
+                        prediction_factors,
+                        float(obs_times[row]),
+                        n_training_paths=training_x_paths.shape[1],
+                        n_prediction_paths=valuation_paths.shape[1],
+                    )
+                for row, time_index in enumerate(obs_closeout_idx):
+                    factor_names, prediction_factors = _features(int(time_index))
+                    train_factor_names, training_factors = _training_features(int(time_index))
+                    if train_factor_names != factor_names:
+                        raise EngineRunError(
+                            "Python AMC LSMC training and valuation factor layouts differ"
+                        )
+                    if not amc_lsmc_factor_names:
+                        amc_lsmc_factor_names = factor_names
+                    closeout_paths[row, :] = continuation.fit_predict(
+                        f"{ns}:closeout",
+                        training_closeout_paths[row, :],
+                        training_factors,
+                        prediction_factors,
+                        float(obs_closeout_times[row]),
+                        n_training_paths=training_x_paths.shape[1],
+                        n_prediction_paths=closeout_paths.shape[1],
+                    )
+                ns_valuation_paths[ns] = valuation_paths
+                ns_closeout_paths[ns] = closeout_paths
+            amc_lsmc_fits = continuation.diagnostics
 
         epe_by_ns_paths: Dict[str, np.ndarray] = {}
         ene_by_ns_paths: Dict[str, np.ndarray] = {}
@@ -6808,6 +7034,27 @@ class PythonLgmAdapter:
             "observation_grid_size": int(obs_times.size),
             "closeout_grid_size": int(np.unique(inputs.observation_closeout_times).size),
             "path_count": int(snapshot.config.num_paths),
+            "amc_lsmc": {
+                "enabled": bool(amc_lsmc_enabled),
+                "fit_mode": "train_holdout" if amc_lsmc_enabled else "direct_pathwise",
+                "scope": "netting_set_valuation_and_closeout",
+                "regression_order": int(amc_lsmc_order),
+                "ridge": float(amc_lsmc_ridge),
+                "training_split_seed": int(inputs.seed) + 104729 if amc_lsmc_enabled else None,
+                "training_path_count": (
+                    int(training_x_paths.shape[1]) if amc_lsmc_enabled else 0
+                ),
+                "valuation_path_count": int(x_paths.shape[1]) if amc_lsmc_enabled else 0,
+                "training_fraction": (
+                    float(training_x_paths.shape[1])
+                    / float(training_x_paths.shape[1] + x_paths.shape[1])
+                    if amc_lsmc_enabled
+                    else None
+                ),
+                "factor_names": list(amc_lsmc_factor_names),
+                "fit_count": len(amc_lsmc_fits),
+                "fits": list(amc_lsmc_fits),
+            },
             "pfe_quantile": float(pfe_quantile),
             "mpor_enabled": bool(inputs.mpor.enabled),
             "mpor_days": int(inputs.mpor.mpor_days),
