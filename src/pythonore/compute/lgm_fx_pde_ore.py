@@ -569,6 +569,7 @@ def load_lgm_fx_pde_ore_case(
         "funding_lend_curve": funding_lend_name or None,
         "own_survival": list(surv_own) if surv_own is not None else [],
         "ore_times": list(profile["time"]),
+        "ore_dates": list(profile["date"]),
         "model_times": list(all_model_times),
         "ore_epe": list(profile["epe"]),
         "ore_ene": list(profile["ene"]),
@@ -586,10 +587,53 @@ def load_lgm_fx_pde_ore_case(
     return config, reference
 
 
+def compare_lgm_fx_pde_exposure_profiles(
+    python_profile: list[dict[str, float]], reference: dict[str, object]
+) -> list[dict[str, object]]:
+    """Match Python EPE/ENE results to ORE exposure rows by model year fraction."""
+    model_times = np.asarray(reference.get("model_times", ()), dtype=float)
+    ore_epe = np.asarray(reference.get("ore_epe", ()), dtype=float)
+    ore_ene = np.asarray(reference.get("ore_ene", ()), dtype=float)
+    dates = list(reference.get("ore_dates", ()))
+    if model_times.size == 0 or ore_epe.shape != model_times.shape or ore_ene.shape != model_times.shape:
+        return []
+
+    comparison = []
+    for row in python_profile:
+        time = float(row["time"])
+        index = int(np.argmin(np.abs(model_times - time)))
+        if abs(float(model_times[index]) - time) > 1.0e-8:
+            comparison.append({"time": time, "matched_ore_date": False})
+            continue
+        python_epe = float(row["EPE"])
+        python_ene = float(row["ENE"])
+        ore_positive = float(ore_epe[index])
+        ore_negative = float(ore_ene[index])
+        comparison.append(
+            {
+                "time": time,
+                "date": dates[index] if index < len(dates) else None,
+                "matched_ore_date": True,
+                "python_epe": python_epe,
+                "ore_epe": ore_positive,
+                "epe_abs_diff": python_epe - ore_positive,
+                "epe_rel_diff": (python_epe - ore_positive) / max(abs(ore_positive), 1.0),
+                "python_ene": python_ene,
+                "ore_ene": ore_negative,
+                "ene_abs_diff": python_ene - ore_negative,
+                "ene_rel_diff": (python_ene - ore_negative) / max(abs(ore_negative), 1.0),
+            }
+        )
+    return comparison
+
+
 def run_lgm_fx_pde_ore_case(case_dir: str | Path, **kwargs) -> dict[str, object]:
     config, reference = load_lgm_fx_pde_ore_case(case_dir, **kwargs)
     result = price_lgm_fx_forward_pde_aad(config)
     result["ore_reference"] = reference
+    result["exposure_profile_comparison"] = compare_lgm_fx_pde_exposure_profiles(
+        result["exposure_profile"], reference
+    )
     for metric in ("CVA", "DVA", "FBA", "FCA", "FVA"):
         key = metric.lower()
         diff = float(result[metric] - reference[f"ore_{key}"])
@@ -600,4 +644,8 @@ def run_lgm_fx_pde_ore_case(case_dir: str | Path, **kwargs) -> dict[str, object]
     return result
 
 
-__all__ = ["load_lgm_fx_pde_ore_case", "run_lgm_fx_pde_ore_case"]
+__all__ = [
+    "compare_lgm_fx_pde_exposure_profiles",
+    "load_lgm_fx_pde_ore_case",
+    "run_lgm_fx_pde_ore_case",
+]

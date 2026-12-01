@@ -1,0 +1,389 @@
+{
+  "notes": [
+    "SobolBrownianBridge produced identical 100k CVA and profile reports for configured seeds 42 and 43.",
+    "MersenneTwister produced seed-dependent 20k CVAs; five seeds are a small exploratory sample, not a confidence interval.",
+    "MersenneTwister seed 42 at 100k paths reported CVA 94.52; the 43x43x241 refined PDE CVA 94.4349 differs by 0.0851 (0.09%). A single pseudorandom run does not estimate its own sampling error."
+  ],
+  "ore_runs": [
+    {
+      "active_exposure_profile": [
+        {
+          "ENE": 1929847.0,
+          "EPE": 0.0,
+          "date": "2016-02-05",
+          "time": 0.0
+        },
+        {
+          "ENE": 1933374.0,
+          "EPE": 252.0,
+          "date": "2016-05-05",
+          "time": 0.245902
+        },
+        {
+          "ENE": 1934598.0,
+          "EPE": 5297.0,
+          "date": "2016-08-05",
+          "time": 0.497268
+        },
+        {
+          "ENE": 1947679.0,
+          "EPE": 18790.0,
+          "date": "2016-11-07",
+          "time": 0.754098
+        },
+        {
+          "ENE": 1966678.0,
+          "EPE": 37664.0,
+          "date": "2017-02-06",
+          "time": 1.003002
+        }
+      ],
+      "ore_cva": 93.05,
+      "ore_npv_base": -1929383.098295,
+      "samples": 20000,
+      "seed": 42,
+      "sequence": "SobolBrownianBridge"
+    },
+    {
+      "active_exposure_profile": [
+        {
+          "ENE": 1929847.0,
+          "EPE": 0.0,
+          "date": "2016-02-05",
+          "time": 0.0
+        },
+        {
+          "ENE": 1933475.0,
+          "EPE": 216.0,
+          "date": "2016-05-05",
+          "time": 0.245902
+        },
+        {
+          "ENE": 1935053.0,
+          "EPE": 5378.0,
+          "date": "2016-08-05",
+          "time": 0.497268
+        },
+        {
+          "ENE": 1948270.0,
+          "EPE": 18934.0,
+          "date": "2016-11-07",
+          "time": 0.754098
+        },
+        {
+          "ENE": 1967069.0,
+          "EPE": 37687.0,
+          "date": "2017-02-06",
+          "time": 1.003002
+        }
+      ],
+      "ore_cva": 93.38,
+      "ore_npv_base": -1929383.098295,
+      "samples": 100000,
+      "seed": 42,
+      "sequence": "SobolBrownianBridge"
+    },
+    {
+      "active_exposure_profile": [
+        {
+          "ENE": 1929847.0,
+          "EPE": 0.0,
+          "date": "2016-02-05",
+          "time": 0.0
+        },
+        {
+          "ENE": 1933475.0,
+          "EPE": 216.0,
+          "date": "2016-05-05",
+          "time": 0.245902
+        },
+        {
+          "ENE": 1935053.0,
+          "EPE": 5378.0,
+          "date": "2016-08-05",
+          "time": 0.497268
+        },
+        {
+          "ENE": 1948270.0,
+          "EPE": 18934.0,
+          "date": "2016-11-07",
+          "time": 0.754098
+        },
+        {
+          "ENE": 1967069.0,
+          "EPE": 37687.0,
+          "date": "2017-02-06",
+          "time": 1.003002
+        }
+      ],
+      "ore_cva": 93.38,
+      "ore_npv_base": -1929383.098295,
+      "samples": 100000,
+      "seed": 43,
+      "sequence": "SobolBrownianBridge"
+    },
+    {
+      "active_exposure_profile": [
+        {
+          "ENE": 1929847.0,
+          "EPE": 0.0,
+          "date": "2016-02-05",
+          "time": 0.0
+        },
+        {
+          "ENE": 1935350.0,
+          "EPE": 202.0,
+          "date": "2016-05-05",
+          "time": 0.245902
+        },
+        {
+          "ENE": 1941658.0,
+          "EPE": 5344.0,
+          "date": "2016-08-05",
+          "time": 0.497268
+        },
+        {
+          "ENE": 1954586.0,
+          "EPE": 18323.0,
+          "date": "2016-11-07",
+          "time": 0.754098
+        },
+        {
+          "ENE": 1975306.0,
+          "EPE": 35986.0,
+          "date": "2017-02-06",
+          "time": 1.003002
+        }
+      ],
+      "ore_cva": 89.85,
+      "ore_npv_base": -1929383.098295,
+      "samples": 20000,
+      "seed": 42,
+      "sequence": "MersenneTwister"
+    },
+    {
+      "active_exposure_profile": [
+        {
+          "ENE": 1929847.0,
+          "EPE": 0.0,
+          "date": "2016-02-05",
+          "time": 0.0
+        },
+        {
+          "ENE": 1935613.0,
+          "EPE": 215.0,
+          "date": "2016-05-05",
+          "time": 0.245902
+        },
+        {
+          "ENE": 1931535.0,
+          "EPE": 6154.0,
+          "date": "2016-08-05",
+          "time": 0.497268
+        },
+        {
+          "ENE": 1945811.0,
+          "EPE": 19960.0,
+          "date": "2016-11-07",
+          "time": 0.754098
+        },
+        {
+          "ENE": 1964058.0,
+          "EPE": 38223.0,
+          "date": "2017-02-06",
+          "time": 1.003002
+        }
+      ],
+      "ore_cva": 96.92,
+      "ore_npv_base": -1929383.098295,
+      "samples": 20000,
+      "seed": 43,
+      "sequence": "MersenneTwister"
+    },
+    {
+      "active_exposure_profile": [
+        {
+          "ENE": 1929847.0,
+          "EPE": 0.0,
+          "date": "2016-02-05",
+          "time": 0.0
+        },
+        {
+          "ENE": 1934279.0,
+          "EPE": 226.0,
+          "date": "2016-05-05",
+          "time": 0.245902
+        },
+        {
+          "ENE": 1929788.0,
+          "EPE": 5712.0,
+          "date": "2016-08-05",
+          "time": 0.497268
+        },
+        {
+          "ENE": 1953503.0,
+          "EPE": 18119.0,
+          "date": "2016-11-07",
+          "time": 0.754098
+        },
+        {
+          "ENE": 1969679.0,
+          "EPE": 37665.0,
+          "date": "2017-02-06",
+          "time": 1.003002
+        }
+      ],
+      "ore_cva": 92.61,
+      "ore_npv_base": -1929383.098295,
+      "samples": 20000,
+      "seed": 44,
+      "sequence": "MersenneTwister"
+    },
+    {
+      "active_exposure_profile": [
+        {
+          "ENE": 1929847.0,
+          "EPE": 0.0,
+          "date": "2016-02-05",
+          "time": 0.0
+        },
+        {
+          "ENE": 1934541.0,
+          "EPE": 246.0,
+          "date": "2016-05-05",
+          "time": 0.245902
+        },
+        {
+          "ENE": 1934752.0,
+          "EPE": 6037.0,
+          "date": "2016-08-05",
+          "time": 0.497268
+        },
+        {
+          "ENE": 1945807.0,
+          "EPE": 20716.0,
+          "date": "2016-11-07",
+          "time": 0.754098
+        },
+        {
+          "ENE": 1958660.0,
+          "EPE": 40860.0,
+          "date": "2017-02-06",
+          "time": 1.003002
+        }
+      ],
+      "ore_cva": 101.85,
+      "ore_npv_base": -1929383.098295,
+      "samples": 20000,
+      "seed": 45,
+      "sequence": "MersenneTwister"
+    },
+    {
+      "active_exposure_profile": [
+        {
+          "ENE": 1929847.0,
+          "EPE": 0.0,
+          "date": "2016-02-05",
+          "time": 0.0
+        },
+        {
+          "ENE": 1932706.0,
+          "EPE": 124.0,
+          "date": "2016-05-05",
+          "time": 0.245902
+        },
+        {
+          "ENE": 1925328.0,
+          "EPE": 6018.0,
+          "date": "2016-08-05",
+          "time": 0.497268
+        },
+        {
+          "ENE": 1939411.0,
+          "EPE": 19847.0,
+          "date": "2016-11-07",
+          "time": 0.754098
+        },
+        {
+          "ENE": 1966589.0,
+          "EPE": 39062.0,
+          "date": "2017-02-06",
+          "time": 1.003002
+        }
+      ],
+      "ore_cva": 97.65,
+      "ore_npv_base": -1929383.098295,
+      "samples": 20000,
+      "seed": 46,
+      "sequence": "MersenneTwister"
+    },
+    {
+      "sequence": "MersenneTwister",
+      "seed": 42,
+      "samples": 100000,
+      "ore_cva": 94.52,
+      "ore_npv_base": -1929383.098295,
+      "active_exposure_profile": [
+        {
+          "date": "2016-02-05",
+          "time": 0.0,
+          "EPE": 0.0,
+          "ENE": 1929847.0
+        },
+        {
+          "date": "2016-05-05",
+          "time": 0.2459016393442623,
+          "EPE": 226.0,
+          "ENE": 1931932.0
+        },
+        {
+          "date": "2016-08-05",
+          "time": 0.4972677595628415,
+          "EPE": 5553.0,
+          "ENE": 1935433.0
+        },
+        {
+          "date": "2016-11-07",
+          "time": 0.7540983606557377,
+          "EPE": 19125.0,
+          "ENE": 1949582.0
+        },
+        {
+          "date": "2017-02-06",
+          "time": 1.003001721685755,
+          "EPE": 38071.0,
+          "ENE": 1968976.0
+        }
+      ]
+    }
+  ],
+  "python": {
+    "base_time_steps": 1300,
+    "default_grid_cva": 97.82853504258681,
+    "refined_43x43x241_cva": 94.43485745559818,
+    "refined_grid": [
+      43,
+      43,
+      241
+    ]
+  },
+  "sampling_summary": {
+    "mersenne_twister_20k_max": 101.85,
+    "mersenne_twister_20k_mean": 95.776,
+    "mersenne_twister_20k_min": 89.85,
+    "mersenne_twister_20k_sample_standard_deviation": 4.659804716938255,
+    "mersenne_twister_20k_sample_standard_error": 2.0839280217896206,
+    "sobol_100k_seed42_cva": 93.38,
+    "sobol_100k_seed43_cva": 93.38,
+    "sobol_seed_change_difference": 0.0,
+    "mersenne_twister_100k_seed42_cva": 94.52,
+    "mersenne_twister_100k_vs_refined_pde_absolute_difference": -0.085143,
+    "mersenne_twister_100k_vs_refined_pde_relative_difference": -0.0009007886627361301,
+    "mersenne_twister_100k_vs_default_pde_absolute_difference": 3.308535
+  },
+  "trade": {
+    "position": "short GBP 10,000,000 / long USD 12,000,000",
+    "spot": 1.3946101796,
+    "strike": 1.2
+  }
+}

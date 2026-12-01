@@ -98,6 +98,45 @@ class TestLgmFxPDE(unittest.TestCase):
         averaged = _positive_part_fx_cell_average(torch, values)
         np.testing.assert_allclose(averaged.numpy(), [[[0.0, 1.0, 2.5]]], atol=1.0e-12)
 
+    def test_exposure_profile_reports_positive_and_negative_values(self):
+        config = LgmFxPDEConfig(
+            spot=1.08,
+            strike=1.10,
+            notional_base=1_000.0,
+            maturity=1.0,
+            domestic_rate=0.0,
+            foreign_rate=0.0,
+            alpha_domestic=0.0,
+            alpha_foreign=0.0,
+            kappa_domestic=0.0,
+            kappa_foreign=0.0,
+            fx_vol=0.0,
+            corr_domestic_foreign=0.0,
+            corr_domestic_fx=0.0,
+            corr_foreign_fx=0.0,
+            compute_cva=False,
+            compute_dva=False,
+            compute_fva=False,
+            exposure_times=(0.0, 0.5, 1.0),
+            time_steps=10,
+            grid_domestic=5,
+            grid_foreign=5,
+            grid_fx=9,
+        )
+        long_position = price_lgm_fx_forward_pde_aad(config, calculate_aad=False)
+        short_position = price_lgm_fx_forward_pde_aad(
+            replace(config, position_sign=-1.0), calculate_aad=False
+        )
+        self.assertEqual(
+            [row["time"] for row in long_position["exposure_profile"]], [0.0, 0.5, 1.0]
+        )
+        for row in long_position["exposure_profile"]:
+            self.assertAlmostEqual(row["EPE"], 0.0, places=8)
+            self.assertAlmostEqual(row["ENE"], 20.0, places=8)
+        for row in short_position["exposure_profile"]:
+            self.assertAlmostEqual(row["EPE"], 20.0, places=8)
+            self.assertAlmostEqual(row["ENE"], 0.0, places=8)
+
     def test_discrete_maturity_default_jump_uses_terminal_exposure(self):
         config = LgmFxPDEConfig(
             pair="EUR/USD",
@@ -265,6 +304,12 @@ class TestLgmFxPDE(unittest.TestCase):
         result = run_lgm_fx_pde_ore_case(case)
         self.assertLess(abs(result["cva_rel_diff_vs_ore"]), 0.02)
         self.assertLess(abs(result["npv_rel_diff_vs_ore"]), 2.0e-5)
+        self.assertEqual(
+            len(result["exposure_profile"]), len(result["exposure_profile_comparison"])
+        )
+        self.assertTrue(
+            all(row["matched_ore_date"] for row in result["exposure_profile_comparison"])
+        )
         self.assertEqual(result["DVA"], 0.0)
         self.assertEqual(result["FVA"], 0.0)
 

@@ -39,6 +39,10 @@ def _case_rows(
 ) -> list[dict[str, float | str]]:
     rows: list[dict[str, float | str]] = []
     recovery = base.counterparty_recovery
+    full_profile = price_lgm_fx_forward_pde_aad(
+        replace(base, strike=strike, position_sign=sign), calculate_aad=False
+    )["exposure_profile"]
+    profile_by_time = {float(row["time"]): row for row in full_profile}
     for event_index, time in enumerate(base.exposure_times[1:], start=1):
         survival = [1.0] * len(base.exposure_times)
         for index in range(event_index, len(survival)):
@@ -61,6 +65,9 @@ def _case_rows(
         )
         difference = pde_exposure - analytic_exposure
         relative_error = difference / max(abs(analytic_exposure), 1.0)
+        profile_exposure = float(profile_by_time[float(time)]["EPE"])
+        profile_difference = profile_exposure - analytic_exposure
+        profile_relative_error = profile_difference / max(abs(analytic_exposure), 1.0)
         rows.append(
             {
                 "case": name,
@@ -69,6 +76,9 @@ def _case_rows(
                 "pde_epe": float(pde_exposure),
                 "absolute_error": float(difference),
                 "relative_error": float(relative_error),
+                "profile_epe": profile_exposure,
+                "profile_absolute_error": profile_difference,
+                "profile_relative_error": profile_relative_error,
             }
         )
     return rows
@@ -132,6 +142,7 @@ def main() -> None:
         )
     ]
     max_relative_error = max(abs(float(row["relative_error"])) for row in rows)
+    max_profile_relative_error = max(abs(float(row["profile_relative_error"])) for row in rows)
     summary = {
         "purpose": "Isolate FX positive-part source accuracy against analytic exposures.",
         "assumptions": {
@@ -149,7 +160,9 @@ def main() -> None:
         },
         "tolerance": args.tolerance,
         "max_absolute_relative_error": max_relative_error,
+        "max_profile_relative_error": max_profile_relative_error,
         "within_tolerance": max_relative_error <= args.tolerance,
+        "profile_within_tolerance": max_profile_relative_error <= args.tolerance,
         "rows": rows,
         "note": "Each date is isolated by placing one default-probability jump there. Zero rates and zero rate volatilities make the date exposure equal to its undiscounted Black call or put expectation.",
     }
@@ -158,7 +171,7 @@ def main() -> None:
         args.output.parent.mkdir(parents=True, exist_ok=True)
         args.output.write_text(rendered + "\n", encoding="utf-8")
     print(rendered)
-    if not summary["within_tolerance"]:
+    if not summary["within_tolerance"] or not summary["profile_within_tolerance"]:
         raise SystemExit(1)
 
 

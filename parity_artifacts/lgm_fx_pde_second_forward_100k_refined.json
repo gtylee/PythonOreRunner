@@ -1,0 +1,26 @@
+{
+  "case": "/private/tmp/pythonorerunner-lgm_second_forward_100k",
+  "note": "ORE XVA is the case report estimate; use a path-matched fresh ORE run when assessing residual Monte Carlo noise.",
+  "ore": {
+    "CVA": 93.38,
+    "NPV": -1929383.098295
+  },
+  "rows": [
+    {
+      "CVA": 94.43485745559818,
+      "CVA_abs_diff_vs_ore": 1.0548574555981816,
+      "CVA_change_from_previous_grid": null,
+      "NPV": -1929382.7253574145,
+      "NPV_abs_diff_vs_ore": 0.3729375854600221,
+      "actual_time_steps": 1313,
+      "base_time_steps": 1300,
+      "explicit_stability_number": 0.2815979706284324,
+      "grid": [
+        43,
+        43,
+        241
+      ],
+      "no_aad_seconds": 50.98617937415838
+    }
+  ]
+}

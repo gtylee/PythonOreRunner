@@ -21,6 +21,7 @@ for convergence before using results for production decisions.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from math import erf
 from typing import Any
 
 import numpy as np
@@ -507,6 +508,273 @@ def _curve_discount_torch(torch, p, config, label: str, time: float):
     return torch.exp(log_df)
 
 
+def _profile_integrated_kappa(config, name: str, start: float, end: float) -> float:
+    if end <= start:
+        return 0.0
+    times = getattr(config, f"{name}_times")
+    values = getattr(config, f"{name}_values")
+    if not values:
+        return float(getattr(config, name)) * (end - start)
+    boundaries = (0.0, *times, float("inf"))
+    total = 0.0
+    for index, (left, right) in enumerate(zip(boundaries[:-1], boundaries[1:])):
+        overlap = min(end, right) - max(start, left)
+        if overlap > 0.0:
+            total += float(values[index]) * overlap
+    return total
+
+
+def _profile_term_value(config, name: str, time: float) -> float:
+    times = getattr(config, f"{name}_times")
+    values = getattr(config, f"{name}_values")
+    value = (
+        float(getattr(config, name))
+        if not values
+        else float(values[int(np.searchsorted(times, float(time), side="right"))])
+    )
+    if name.startswith("alpha_") and getattr(config, f"{name}_hagan"):
+        kappa_name = f"kappa_{name.removeprefix('alpha_')}"
+        value *= np.exp(-_profile_integrated_kappa(config, kappa_name, 0.0, float(time)))
+    return float(value)
+
+
+def _profile_bond_loading(config, kappa_name: str, start: float, end: float) -> float:
+    if end <= start:
+        return 0.0
+    times = getattr(config, f"{kappa_name}_times")
+    values = getattr(config, f"{kappa_name}_values")
+    if not values:
+        kappa = float(getattr(config, kappa_name))
+        duration = end - start
+        return duration if kappa <= 1.0e-8 else -np.expm1(-kappa * duration) / kappa
+    cuts = sorted({float(start), float(end), *(x for x in times if start < x < end)})
+    result = 0.0
+    for left, right in zip(cuts[:-1], cuts[1:]):
+        midpoint = 0.5 * (left + right)
+        index = int(np.searchsorted(times, midpoint, side="right"))
+        kappa = float(values[index])
+        duration = right - left
+        segment = duration if kappa <= 1.0e-8 else -np.expm1(-kappa * duration) / kappa
+        result += np.exp(-_profile_integrated_kappa(config, kappa_name, start, left)) * segment
+    return float(result)
+
+
+def _profile_curve_forward(config, label: str, time: float) -> float:
+    times = getattr(config, f"{label}_curve_times")
+    dfs = getattr(config, f"{label}_curve_dfs")
+    if not times:
+        return float(getattr(config, f"{label}_rate"))
+    index = int(np.searchsorted(times, float(time), side="right") - 1)
+    index = max(0, min(index, len(times) - 2))
+    return float(-(np.log(dfs[index + 1]) - np.log(dfs[index])) / (times[index + 1] - times[index]))
+
+
+def _profile_curve_shift(config, label: str, time: float) -> float:
+    alpha_name = f"alpha_{label}"
+    kappa_name = f"kappa_{label}"
+    alpha_times = getattr(config, f"{alpha_name}_times")
+    kappa_times = getattr(config, f"{kappa_name}_times")
+    alpha = _profile_term_value(config, alpha_name, time)
+    kappa = _profile_term_value(config, kappa_name, time)
+    forward = _profile_curve_forward(config, label, time)
+    if not alpha_times and not kappa_times and not getattr(config, f"{alpha_name}_hagan"):
+        safe_kappa = kappa if kappa > 1.0e-8 else 1.0
+        loading = -np.expm1(-kappa * time) / safe_kappa if kappa > 1.0e-8 else time
+        return float(forward + 0.5 * alpha * alpha * loading * loading)
+
+    cuts = sorted({0.0, float(time), *(x for x in alpha_times if 0.0 < x < time), *(x for x in kappa_times if 0.0 < x < time)})
+    correction = 0.0
+    for left, right in zip(cuts[:-1], cuts[1:]):
+        midpoint = 0.5 * (left + right)
+        half_width = 0.5 * (right - left)
+        for node, weight in zip(_GAUSS_X, _GAUSS_W):
+            u = midpoint + half_width * float(node)
+            alpha_u = _profile_term_value(config, alpha_name, u)
+            attenuation = np.exp(-_profile_integrated_kappa(config, kappa_name, u, time))
+            loading = _profile_bond_loading(config, kappa_name, u, time)
+            correction += float(weight) * half_width * alpha_u * alpha_u * attenuation * loading
+    return float(forward + correction)
+
+
+def _forward_state_moments(config, time_nodes):
+    """Integrate the Gaussian state moments under the domestic measure."""
+    targets = set(float(t) for t in config.exposure_times)
+    moments = {0.0: (np.zeros(3, dtype=float), np.zeros((3, 3), dtype=float))}
+    if len(targets) <= 1:
+        return moments
+
+    mean = np.zeros(3, dtype=float)
+    covariance = np.zeros((3, 3), dtype=float)
+    correlations = np.array(
+        [
+            [1.0, config.corr_domestic_foreign, config.corr_domestic_fx],
+            [config.corr_domestic_foreign, 1.0, config.corr_foreign_fx],
+            [config.corr_domestic_fx, config.corr_foreign_fx, 1.0],
+        ],
+        dtype=float,
+    )
+    last_target = max(targets)
+    for t0, t1 in zip(time_nodes[:-1], time_nodes[1:]):
+        t0, t1 = float(t0), float(t1)
+        if t0 >= last_target:
+            break
+        h = t1 - t0
+        midpoint = 0.5 * (t0 + t1)
+        alpha_domestic = _profile_term_value(config, "alpha_domestic", midpoint)
+        alpha_foreign = _profile_term_value(config, "alpha_foreign", midpoint)
+        kappa_domestic = _profile_term_value(config, "kappa_domestic", midpoint)
+        kappa_foreign = _profile_term_value(config, "kappa_foreign", midpoint)
+        fx_vol = _profile_term_value(config, "fx_vol", midpoint)
+        drift_matrix = np.array(
+            [
+                [-kappa_domestic, 0.0, 0.0],
+                [0.0, -kappa_foreign, 0.0],
+                [1.0, -1.0, 0.0],
+            ],
+            dtype=float,
+        )
+        volatilities = np.diag([alpha_domestic, alpha_foreign, fx_vol])
+        diffusion = volatilities @ correlations @ volatilities
+
+        def deterministic_drift(time: float) -> np.ndarray:
+            phi_domestic = _profile_curve_shift(config, "domestic", time)
+            phi_foreign = _profile_curve_shift(config, "foreign", time)
+            foreign_fx_drift = -config.corr_foreign_fx * alpha_foreign * fx_vol
+            log_fx_drift = phi_domestic - phi_foreign - 0.5 * fx_vol * fx_vol
+            return np.array([0.0, foreign_fx_drift, log_fx_drift], dtype=float)
+
+        def mean_rhs(value: np.ndarray, time: float) -> np.ndarray:
+            return drift_matrix @ value + deterministic_drift(time)
+
+        k1 = mean_rhs(mean, t0)
+        k2 = mean_rhs(mean + 0.5 * h * k1, midpoint)
+        k3 = mean_rhs(mean + 0.5 * h * k2, midpoint)
+        k4 = mean_rhs(mean + h * k3, float(np.nextafter(t1, t0)))
+        mean = mean + (h / 6.0) * (k1 + 2.0 * k2 + 2.0 * k3 + k4)
+
+        def covariance_rhs(value: np.ndarray) -> np.ndarray:
+            return drift_matrix @ value + value @ drift_matrix.T + diffusion
+
+        c1 = covariance_rhs(covariance)
+        c2 = covariance_rhs(covariance + 0.5 * h * c1)
+        c3 = covariance_rhs(covariance + 0.5 * h * c2)
+        c4 = covariance_rhs(covariance + h * c3)
+        covariance = covariance + (h / 6.0) * (c1 + 2.0 * c2 + 2.0 * c3 + c4)
+        covariance = 0.5 * (covariance + covariance.T)
+        if t1 in targets:
+            moments[t1] = (mean.copy(), covariance.copy())
+    return moments
+
+
+_PROFILE_GH_NODES, _PROFILE_GH_WEIGHTS = np.polynomial.hermite.hermgauss(15)
+_PROFILE_GH_GRID = np.stack(
+    np.meshgrid(_PROFILE_GH_NODES, _PROFILE_GH_NODES, indexing="ij"), axis=-1
+).reshape(-1, 2)
+_PROFILE_GH_PRODUCT_WEIGHTS = np.prod(
+    np.stack(
+        np.meshgrid(_PROFILE_GH_WEIGHTS, _PROFILE_GH_WEIGHTS, indexing="ij"), axis=-1
+    ),
+    axis=-1,
+).reshape(-1) / np.pi
+
+
+def _normal_cdf_array(values: np.ndarray) -> np.ndarray:
+    errors = np.frompyfunc(erf, 1, 1)(values / np.sqrt(2.0)).astype(float)
+    return 0.5 * (1.0 + errors)
+
+
+def _positive_piecewise_normal_expectation(
+    axis: np.ndarray, values: np.ndarray, mean: float, standard_deviation: float, sign: float
+) -> float:
+    """Integrate a piecewise-linear positive part against a normal density."""
+    signed = sign * values
+    if standard_deviation <= 1.0e-14:
+        return float(max(np.interp(mean, axis, signed, left=signed[0], right=signed[-1]), 0.0))
+
+    z_axis = (axis - mean) / standard_deviation
+    cdf_axis = _normal_cdf_array(z_axis)
+    pdf_axis = np.exp(-0.5 * z_axis * z_axis) / np.sqrt(2.0 * np.pi)
+    total = max(float(signed[0]), 0.0) * float(cdf_axis[0])
+    total += max(float(signed[-1]), 0.0) * float(1.0 - cdf_axis[-1])
+
+    y0, y1 = axis[:-1], axis[1:]
+    v0, v1 = signed[:-1], signed[1:]
+    slope = (v1 - v0) / (y1 - y0)
+    crossing = y0 - v0 / np.where(np.abs(slope) > 1.0e-14, slope, 1.0)
+    positive_left = (v0 >= 0.0) & (v1 < 0.0)
+    positive_right = (v0 < 0.0) & (v1 >= 0.0)
+    positive_full = (v0 >= 0.0) & (v1 >= 0.0)
+    lower = np.where(positive_left, y0, np.where(positive_right, crossing, y0))
+    upper = np.where(positive_left, crossing, y1)
+    upper = np.where(positive_right, y1, upper)
+    upper = np.where(positive_full, y1, upper)
+    lower = np.where(positive_full, y0, lower)
+    active = positive_left | positive_right | positive_full
+    z_lower = (lower - mean) / standard_deviation
+    z_upper = (upper - mean) / standard_deviation
+    probability = _normal_cdf_array(z_upper) - _normal_cdf_array(z_lower)
+    density_lower = np.exp(-0.5 * z_lower * z_lower) / np.sqrt(2.0 * np.pi)
+    density_upper = np.exp(-0.5 * z_upper * z_upper) / np.sqrt(2.0 * np.pi)
+    first_moment = mean * probability + standard_deviation * (density_lower - density_upper)
+    intercept = v0 - slope * y0
+    segment_values = intercept * probability + slope * first_moment
+    total += float(np.sum(np.where(active, segment_values, 0.0)))
+    return float(total)
+
+
+def _rate_interpolated_fx_values(
+    surface: np.ndarray, domestic: float, foreign: float, config
+) -> np.ndarray:
+    positions = (
+        (domestic + config.rate_state_width)
+        / (2.0 * config.rate_state_width / (config.grid_domestic - 1)),
+        (foreign + config.rate_state_width)
+        / (2.0 * config.rate_state_width / (config.grid_foreign - 1)),
+    )
+    dpos = float(np.clip(positions[0], 0.0, config.grid_domestic - 1.0))
+    fpos = float(np.clip(positions[1], 0.0, config.grid_foreign - 1.0))
+    d0 = min(int(np.floor(dpos)), config.grid_domestic - 2)
+    f0 = min(int(np.floor(fpos)), config.grid_foreign - 2)
+    wd, wf = dpos - d0, fpos - f0
+    low = surface[d0, f0, :] * (1.0 - wf) + surface[d0, f0 + 1, :] * wf
+    high = surface[d0 + 1, f0, :] * (1.0 - wf) + surface[d0 + 1, f0 + 1, :] * wf
+    return low * (1.0 - wd) + high * wd
+
+
+def _expected_exposure_pair(surface: np.ndarray, moments, config) -> tuple[float, float]:
+    mean, covariance = moments
+    rate_covariance = covariance[:2, :2]
+    cross_covariance = covariance[2, :2]
+    inverse_rate_covariance = np.linalg.pinv(rate_covariance, rcond=1.0e-12)
+    conditional_beta = cross_covariance @ inverse_rate_covariance
+    conditional_variance = max(
+        float(covariance[2, 2] - conditional_beta @ covariance[:2, 2]), 0.0
+    )
+    rate_eigenvalues, rate_eigenvectors = np.linalg.eigh(rate_covariance)
+    rate_transform = rate_eigenvectors @ np.diag(np.sqrt(np.maximum(rate_eigenvalues, 0.0)))
+    rate_points = mean[:2] + np.sqrt(2.0) * (_PROFILE_GH_GRID @ rate_transform.T)
+    fx_axis = np.linspace(
+        -config.log_fx_width + config.log_fx_grid_shift,
+        config.log_fx_width + config.log_fx_grid_shift,
+        config.grid_fx,
+    )
+    positive_values = np.empty(rate_points.shape[0], dtype=float)
+    negative_values = np.empty_like(positive_values)
+    conditional_sd = np.sqrt(conditional_variance)
+    for index, (domestic, foreign) in enumerate(rate_points):
+        fx_values = _rate_interpolated_fx_values(surface, domestic, foreign, config)
+        conditional_mean = float(mean[2] + conditional_beta @ (np.array([domestic, foreign]) - mean[:2]))
+        positive_values[index] = _positive_piecewise_normal_expectation(
+            fx_axis, fx_values, conditional_mean, conditional_sd, 1.0
+        )
+        negative_values[index] = _positive_piecewise_normal_expectation(
+            fx_axis, fx_values, conditional_mean, conditional_sd, -1.0
+        )
+    epe = float(np.dot(_PROFILE_GH_PRODUCT_WEIGHTS, positive_values))
+    ene = float(np.dot(_PROFILE_GH_PRODUCT_WEIGHTS, negative_values))
+    return epe, ene
+
+
 def _operator(torch, value, axes, state, p, config, dt, time):
     xd, xf, _log_moneyness = state
     hd = (axes[1] - axes[0]) / (value.shape[0] - 1)
@@ -672,6 +940,9 @@ def price_lgm_fx_forward_pde_aad(
     time_nodes = np.unique(
         np.concatenate((base_nodes, active_exposure_times, model_knots, [config.maturity]))
     )
+    profile_moments = _forward_state_moments(config, time_nodes) if config.exposure_times else {}
+    profile_values: dict[float, tuple[float, float]] = {}
+    profile_times = set(float(t) for t in active_exposure_times)
     event_cpty: dict[float, float] = {}
     event_own: dict[float, float] = {}
     event_fca: dict[float, Any] = {}
@@ -736,6 +1007,11 @@ def price_lgm_fx_forward_pde_aad(
         t1 = float(time_nodes[step + 1])
         step_dt = t1 - t0
         time = 0.5 * (t0 + t1)
+        if t1 in profile_times:
+            surface = value.detach().cpu().numpy()
+            profile_values[t1] = _expected_exposure_pair(
+                surface, profile_moments[t1], config
+            )
         # ORE assigns the default probability over (t0, t1] to exposure at t1.
         # Inject the event while the exposure surface is still at t1, including
         # the final maturity date, then discount/propagate its XVA contribution
@@ -785,6 +1061,18 @@ def price_lgm_fx_forward_pde_aad(
         "FVA": value_at_initial_state(fca + fba),
         "XVA": value_at_initial_state(cva - dva + fca + fba),
     }
+    if config.exposure_times:
+        initial_npv = float(metrics["NPV"].detach())
+        profile_values[0.0] = (max(initial_npv, 0.0), max(-initial_npv, 0.0))
+    exposure_profile = [
+        {
+            "time": float(time),
+            "EPE": float(profile_values[float(time)][0]),
+            "ENE": float(profile_values[float(time)][1]),
+        }
+        for time in config.exposure_times
+        if float(time) in profile_values
+    ]
     sensitivities: dict[str, dict[str, float]] = {}
     if calculate_aad:
         metric_items = list(metrics.items())
@@ -860,6 +1148,7 @@ def price_lgm_fx_forward_pde_aad(
         "time_steps": int(time_nodes.size - 1),
         "base_time_steps": config.time_steps,
         "exposure_times": list(config.exposure_times),
+        "exposure_profile": exposure_profile,
         "counterparty_survival": list(config.counterparty_survival),
         "own_survival": list(config.own_survival),
         "NPV": float(metrics["NPV"].detach()),

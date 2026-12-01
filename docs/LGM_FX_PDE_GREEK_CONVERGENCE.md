@@ -148,16 +148,18 @@ is $7.19 (0.10%); Monte Carlo sampling error remains part of that comparison.
 The source average has now been checked against date-by-date analytic call and
 put exposures for a second moneyness and both trade directions. Synthetic
 schedule-based AAD-versus-bump checks also cover CVA, DVA, FCA, and FBA. The
-fresh ORE case below checks XVA and NPV parity. The PDE does not yet return an
-unconditional EPE/ENE profile, so the next code task is to expose that profile
-for a direct date-by-date comparison with ORE. Then repeat on cases with
-stochastic rate volatility and Hagan mapping. The 5% threshold remains
-provisional until model risk approves a production tolerance.
+fresh ORE cases check XVA, NPV, and date-matched EPE/ENE profiles for both
+trade directions under the two-rate Hagan model. A 100,000-path run and five
+independent Mersenne Twister seeds show that low-path CVA variation is material.
+Next, repeat the 100,000-path pseudorandom run with independent seeds or use
+randomized quasi-random replicates to estimate ORE sampling uncertainty. The
+5% threshold remains provisional until model risk approves a production
+tolerance.
 
-The follow-up implementation is uncommitted. The targeted
-`tests/test_lgm_fx_pde.py` module passes all 12 tests. AAD-versus-bump is
-confirmed for the corrected ORE fixture at the default grid and for the
-synthetic credit/funding schedule checks below.
+The source and volatility fixes were committed as `3c8a932a5`; date-profile
+reporting and validation are the follow-up. The targeted PDE test module passes
+all 14 tests, and AAD-versus-bump is confirmed for the ORE and synthetic
+schedule cases below.
 
 ## Second trade: analytic exposure profile
 
@@ -179,9 +181,10 @@ both at spot 1.30, on a 151-point FX grid with 800 time steps.
 | Short base, put-like | 1.00 | $574,075 | $574,140 | 0.011% |
 
 The largest absolute relative error is 0.167%, within the script's 1% check.
-This supports the cell-average source for both signs in the deterministic-rate
-case. It does not test stochastic rate factors or replace a date-by-date ORE
-comparison. Reproduce it with:
+The direct `exposure_profile` EPE has a largest relative error of 0.0213% on the
+same analytic cases. This supports both the source integration and profile
+expectation for both signs in the deterministic-rate case. It does not test
+stochastic rate factors. Reproduce it with:
 
 ```bash
 PYTHONPATH=src python3 check_lgm_fx_pde_source_analytic.py \
@@ -217,10 +220,70 @@ At the default grid, isolated PDE CVA contributions at the five active ORE
 exposure dates are $0.63, $9.32, $30.61, and $57.27 (the initial date has no
 default event). Reconstructing date contributions from ORE's rounded EPE,
 survival, and domestic discount factors gives $0.37, $7.95, $28.67, and $55.37.
-These figures are useful for locating the gap, but they are not a direct
-EPE/ENE profile comparison: the PDE currently reports only time-zero XVA.
-ORE's XVA report is based on 20,000 paths, so the remaining 1.49% refined-grid
-difference may include sampling error.
+Those contribution figures help locate the XVA gap. The PDE now also reports
+date-matched EPE/ENE, allowing a direct profile comparison:
+
+| Date | ORE EPE | Python EPE | ORE ENE | Python ENE |
+|---|---:|---:|---:|---:|
+| 2016-02-05 | $0 | $0 | $1,929,847 | $1,929,379 |
+| 2016-05-05 | $252 | $232 | $1,933,374 | $1,934,132 |
+| 2016-08-05 | $5,297 | $5,526 | $1,934,598 | $1,943,439 |
+| 2016-11-07 | $18,790 | $19,264 | $1,947,679 | $1,961,617 |
+| 2017-02-06 | $37,664 | $38,181 | $1,966,678 | $1,985,154 |
+
+Across the four positive exposure dates, EPE differences are $20 to $517; ENE
+differences range from 0.04% to 0.94%. The first EPE is small, so its relative
+difference is sensitive to ORE's finite-path estimate. The 20,000-path run's
+1.49% refined-grid CVA difference is within the observed variability across
+independent Mersenne Twister runs below.
+
+The same date-profile comparison on the original long-base trade also agrees
+closely. Its strike is 1.285 with spot 1.39461; the PDE default-grid NPV is
+within $3.52 of ORE and CVA differs by $14.56 (0.21%).
+
+| Date | ORE EPE | Python EPE | ORE ENE | Python ENE |
+|---|---:|---:|---:|---:|
+| 2016-02-05 | $1,087,633 | $1,087,151 | $0 | $0 |
+| 2016-05-05 | $1,103,091 | $1,103,886 | $12,008 | $13,901 |
+| 2016-08-05 | $1,144,681 | $1,150,001 | $57,302 | $57,719 |
+| 2016-11-07 | $1,193,297 | $1,203,090 | $104,929 | $108,257 |
+| 2017-02-06 | $1,239,925 | $1,254,212 | $152,208 | $156,719 |
+
+EPE differences range from $482 to $14,287 (at most 1.15%). ENE differences
+are under 3.2% after the first exposure date; the 15.8% at the first date is
+$1,893 on a small $12,008 ORE ENE.
+
+## ORE sampling sensitivity
+
+The short-base trade was run with 20,000 and 100,000 paths using
+`SobolBrownianBridge`, then with five 20,000-path `MersenneTwister` seeds.
+Changing the Sobol seed from 42 to 43 left its 100,000-path CVA and exposure
+reports identical. The five pseudorandom seeds varied materially:
+
+| Sequence | Paths | Seed | ORE CVA |
+|---|---:|---:|---:|
+| SobolBrownianBridge | 20,000 | 42 | $93.05 |
+| SobolBrownianBridge | 100,000 | 42 | $93.38 |
+| SobolBrownianBridge | 100,000 | 43 | $93.38 |
+| MersenneTwister | 20,000 | 42 | $89.85 |
+| MersenneTwister | 20,000 | 43 | $96.92 |
+| MersenneTwister | 20,000 | 44 | $92.61 |
+| MersenneTwister | 20,000 | 45 | $101.85 |
+| MersenneTwister | 20,000 | 46 | $97.65 |
+
+The five Mersenne Twister results have mean $95.78, sample standard deviation
+$4.66, and observed range $89.85–$101.85. This is a small exploratory sample,
+not a confidence interval. The refined PDE CVA of $94.43 is $1.34 below that
+mean and $1.05 above the 100,000-path Sobol estimate. A further 100,000-path
+Mersenne Twister run (seed 42) reports CVA $94.52. That is $0.09 (0.09%) above
+the refined PDE result. The default-grid PDE CVA is still $3.31 higher than
+that ORE estimate, so the grid refinement materially improves parity. The
+100,000-path pseudorandom result is a single seed and does not provide its own
+sampling error estimate; the $1.14 difference between the two 100,000-path
+sequences also shows that the Sobol result should not be treated as a seed
+independent reference here. The ORE report/profile and the comparison with the
+refined PDE CVA are saved in
+`parity_artifacts/lgm_fx_pde_second_forward_mt100k_seed42.json`.
 
 ## Credit and funding AAD checks
 
@@ -244,6 +307,7 @@ PYTHONPATH=src python3 check_lgm_fx_pde_xva_aad.py \
   --output parity_artifacts/lgm_fx_pde_xva_aad.json
 ```
 
-The full follow-up remains uncommitted. Both new validation scripts pass at
-their default settings. The targeted PDE module passes all 13 tests, including
-the domestic-currency NPV selection regression.
+The volatility mapping, source averaging, and second-trade checks were
+committed as `3c8a932a5`. The exposure-profile follow-up is covered by the
+analytic profile check, ORE date-profile comparisons, both XVA/AAD validation
+scripts, and all 14 targeted PDE tests.

@@ -60,6 +60,13 @@ the first element corresponding to the first supplied bucket value. Discount
 curve and survival sensitivities omit their fixed first node (`DF(0)=1` and
 `Q(0)=1`).
 
+When `exposure_times` are supplied, results also include an `exposure_profile`
+with unconditional domestic-currency EPE and ENE at those dates. The solver
+integrates the forward Gaussian state distribution over its backward value
+surface, using exact normal integration across the piecewise-linear FX grid
+and Gaussian quadrature over the two rate factors. Profiles are valuation
+outputs; AAD sensitivities are currently reported for NPV and XVA metrics.
+
 ## Run and compare with ORE
 
 From the Engine checkout:
@@ -71,7 +78,8 @@ PYTHONPATH=src python3.13 demo_lgm_fx_pde_ore.py
 Add `--bump-check` to compare selected AAD sensitivities with central
 revaluations. `--case PATH` selects another supported ORE case. For example,
 `--grid-domestic 25 --grid-foreign 25 --grid-fx 81 --time-steps 700` runs a
-refined grid. Run the refinement report with:
+refined grid. The ORE demo includes date-matched EPE/ENE comparisons when its
+exposure report is available. Run the refinement report with:
 
 ```bash
 PYTHONPATH=src python3.13 check_lgm_fx_pde_convergence.py \

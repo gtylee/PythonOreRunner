@@ -9,7 +9,10 @@ from pathlib import Path
 from time import perf_counter
 
 from pythonore.compute.lgm_fx_pde import price_lgm_fx_forward_pde_aad
-from pythonore.compute.lgm_fx_pde_ore import load_lgm_fx_pde_ore_case
+from pythonore.compute.lgm_fx_pde_ore import (
+    compare_lgm_fx_pde_exposure_profiles,
+    load_lgm_fx_pde_ore_case,
+)
 
 
 def _bump_check(config, base_result, name: str, bump: float, index: int) -> dict[str, float]:
@@ -83,6 +86,10 @@ def main() -> None:
         "explicit_stability_number": result["explicit_stability_number"],
         "explicit_stability_limit": result["explicit_stability_limit"],
         "time_steps": result["time_steps"],
+        "exposure_profile": result["exposure_profile"],
+        "exposure_profile_comparison": compare_lgm_fx_pde_exposure_profiles(
+            result["exposure_profile"], reference
+        ),
         "model_parameter_source": reference["model_parameter_source"],
         "python": {
             key: result[key] for key in ("NPV", "CVA", "DVA", "FCA", "FBA", "FVA", "XVA")
