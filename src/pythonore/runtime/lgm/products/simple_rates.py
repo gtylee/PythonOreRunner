@@ -92,7 +92,14 @@ def price_trade_fra_paths(
         forward = (p_t_start_fwd / np.maximum(p_t_end_fwd, 1.0e-12) - 1.0) / accrual
         settlement = position * notional * accrual * (forward - strike) / np.maximum(1.0 + accrual * forward, 1.0e-12)
         vals[i, :] = settlement * p_t_start_disc
-    return vals, True
+    vals = adapter._convert_path_grid_to_reporting_ccy(
+        vals,
+        local_ccy=spec.ccy,
+        report_ccy=inputs.model_ccy,
+        inputs=inputs,
+        shared_fx_sim=ctx.shared_fx_sim,
+    )
+    return vals, False
 
 
 __all__ = ["price_trade_cashflow_paths", "price_trade_fra_paths"]

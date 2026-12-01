@@ -53,7 +53,6 @@ def price_trade_capfloor_paths(
     if cached_vals is not None:
         ctx.last_trade_backend = "capfloor-cache"
         ctx.last_trade_backend_detail = "economic-definition"
-        _anchor_market_t0(adapter, spec, ctx, cached_vals)
         return cached_vals, False
 
     ctx.last_trade_backend = "capfloor-market-vol"
@@ -64,6 +63,7 @@ def price_trade_capfloor_paths(
         market_vals = None
     if market_vals is not None:
         _anchor_market_t0(adapter, spec, ctx, market_vals)
+        market_vals = _to_reporting_currency(adapter, spec, ctx, market_vals)
         ctx.capfloor_value_cache[capfloor_cache_key] = market_vals
         return market_vals, False
 
@@ -84,6 +84,7 @@ def price_trade_capfloor_paths(
             fixing_index=index_name,
         )
         _anchor_market_t0(adapter, spec, ctx, vals)
+        vals = _to_reporting_currency(adapter, spec, ctx, vals)
         ctx.capfloor_value_cache[capfloor_cache_key] = vals
         return vals, False
 
@@ -146,8 +147,19 @@ def price_trade_capfloor_paths(
         return_numpy=True,
     )
     _anchor_market_t0(adapter, spec, ctx, vals)
+    vals = _to_reporting_currency(adapter, spec, ctx, vals)
     ctx.capfloor_value_cache[capfloor_cache_key] = vals
     return vals, False
+
+
+def _to_reporting_currency(adapter: Any, spec: _TradeSpec, ctx: _PricingContext, values: np.ndarray) -> np.ndarray:
+    return adapter._convert_path_grid_to_reporting_ccy(
+        values,
+        local_ccy=spec.ccy,
+        report_ccy=ctx.inputs.model_ccy,
+        inputs=ctx.inputs,
+        shared_fx_sim=ctx.shared_fx_sim,
+    )
 
 
 def _anchor_market_t0(adapter: Any, spec: _TradeSpec, ctx: _PricingContext, values: np.ndarray) -> None:

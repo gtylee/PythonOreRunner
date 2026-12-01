@@ -180,6 +180,13 @@ def price_trade_swaption_paths(
             x_paths=ctx.x_paths,
             signed_swap=float(definition.exercise_sign) * np.asarray(signed_swap, dtype=float),
         )
+        vals = adapter._convert_path_grid_to_reporting_ccy(
+            vals,
+            local_ccy=spec.ccy,
+            report_ccy=ctx.inputs.model_ccy,
+            inputs=ctx.inputs,
+            shared_fx_sim=ctx.shared_fx_sim,
+        )
         premium_vals = price_swaption_premium_paths(adapter, spec, ctx)
         if premium_vals is not None:
             vals = vals - premium_sign * premium_vals
@@ -193,6 +200,13 @@ def price_trade_swaption_paths(
         bermudan=definition,
         times=ctx.inputs.times,
         x_paths=ctx.x_paths,
+    )
+    vals = adapter._convert_path_grid_to_reporting_ccy(
+        vals,
+        local_ccy=spec.ccy,
+        report_ccy=ctx.inputs.model_ccy,
+        inputs=ctx.inputs,
+        shared_fx_sim=ctx.shared_fx_sim,
     )
     premium_vals = price_swaption_premium_paths(adapter, spec, ctx)
     if premium_vals is not None:

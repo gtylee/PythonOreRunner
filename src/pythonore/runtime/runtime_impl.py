@@ -1079,10 +1079,28 @@ class PythonLgmAdapter:
         npv_by_trade: Dict[str, np.ndarray] = {}
         fallback_trades: List[Trade] = []
         unsupported: List[Trade] = list(inputs.unsupported)
+        native_trade_specs = list(inputs.trade_specs)
+        if self.fallback_to_swig and unsupported:
+            fallback_netting_sets = {trade.netting_set for trade in unsupported}
+            fallback_trade_ids = {trade.trade_id for trade in unsupported}
+            routed_specs = [
+                spec
+                for spec in inputs.trade_specs
+                if spec.trade.netting_set in fallback_netting_sets
+            ]
+            unsupported.extend(
+                spec.trade for spec in routed_specs if spec.trade.trade_id not in fallback_trade_ids
+            )
+            native_trade_specs = [
+                spec
+                for spec in inputs.trade_specs
+                if spec.trade.netting_set not in fallback_netting_sets
+            ]
+        fallback_trade_ids_at_start = {trade.trade_id for trade in unsupported}
         reporter.log(
             "support classification: "
-            f"native={len(inputs.trade_specs)} "
-            f"requires_swig={len(inputs.unsupported)}"
+            f"native={len(native_trade_specs)} "
+            f"requires_swig={len(unsupported)}"
         )
         irs_backend = self._resolve_irs_pricing_backend(inputs)
         if irs_backend is None:
@@ -1139,6 +1157,7 @@ class PythonLgmAdapter:
         valuation_idx, obs_idx, obs_closeout_idx, obs_dates = self._validated_grid_indices(inputs)
         df_base = inputs.discount_curves[snapshot.config.base_currency.upper()]
         obs_df_vec = np.asarray([df_base(float(t)) for t in inputs.times], dtype=float)[obs_idx]
+        base_numeraire_paths: np.ndarray | None = None
         pfe_quantile = _pfe_quantile(snapshot)
         use_flow_amounts_t0 = str(snapshot.config.params.get("python.use_ore_flow_amounts_t0", "N")).strip().upper() in {"Y", "YES", "TRUE", "1"}
         store_npv_cube_paths = str(snapshot.config.params.get("python.store_npv_cube_paths", "N")).strip().upper() in {"Y", "YES", "TRUE", "1"}
@@ -1148,7 +1167,7 @@ class PythonLgmAdapter:
         xva_deflated_by_ns: Dict[str, bool] = {}
         npv_cube_payload: Dict[str, Dict[str, object]] = {}
         exposure_profiles_by_trade: Dict[str, Dict[str, object]] = {}
-        reporter.start("native pricing", len(inputs.trade_specs))
+        reporter.start("native pricing", len(native_trade_specs))
         irs_curve_cache: Dict[tuple[str, str], Dict[str, object]] = {}
         torch_curve_cache: Dict[tuple[str, str], object] = {}
         torch_rate_leg_value_cache: Dict[tuple[object, ...], np.ndarray] = {}
@@ -1172,7 +1191,7 @@ class PythonLgmAdapter:
             irs_curve_cache=irs_curve_cache,
         )
 
-        for trade_idx, spec in enumerate(inputs.trade_specs, start=1):
+        for trade_idx, spec in enumerate(native_trade_specs, start=1):
             vals, xva_deflated = self._price_trade_paths(spec, pricing_ctx)
             if vals is None:
                 unsupported.append(spec.trade)
@@ -1254,10 +1273,9 @@ class PythonLgmAdapter:
                     )
                     curve_state = irs_curve_cache.get(curve_key)
                     if curve_state is None:
-                        p_disc = inputs.discount_curves[spec.ccy]
                         vals_xva = self._irs_utils.deflate_lgm_npv_paths(
                             model=model,
-                            p0_disc=p_disc,
+                            p0_disc=df_base,
                             times=inputs.times,
                             x_paths=x_paths,
                             npv_paths=vals,
@@ -1272,16 +1290,30 @@ class PythonLgmAdapter:
                             return_numpy=True,
                         )
                 else:
-                    p_disc = inputs.discount_curves[spec.ccy]
                     vals_xva = self._irs_utils.deflate_lgm_npv_paths(
                         model=model,
-                        p0_disc=p_disc,
+                        p0_disc=df_base,
                         times=inputs.times,
                         x_paths=x_paths,
                         npv_paths=vals,
                     )
             else:
-                vals_xva = vals
+                # All native trade NPVs are in the reporting currency at this
+                # point. Convert each one to the same base-currency LGM
+                # numeraire before netting, so a mixed product set cannot
+                # switch discounting conventions based on its membership.
+                if base_numeraire_paths is None:
+                    base_numeraire_paths = np.stack(
+                        [
+                            np.asarray(
+                                model.numeraire_lgm(float(t), x_paths[i, :], df_base),
+                                dtype=float,
+                            )
+                            for i, t in enumerate(inputs.times)
+                        ],
+                        axis=0,
+                    )
+                vals_xva = vals / base_numeraire_paths
             vals_xva_val = vals_xva[obs_idx, :]
             if spec.kind == "FXForward":
                 vals_xva_obs = self._fx_forward_closeout_paths(
@@ -1330,10 +1362,36 @@ class PythonLgmAdapter:
             ns = spec.trade.netting_set
             ns_valuation_paths[ns] = ns_valuation_paths.get(ns, np.zeros_like(vals_xva_val)) + vals_xva_val
             ns_closeout_paths[ns] = ns_closeout_paths.get(ns, np.zeros_like(vals_xva_obs)) + vals_xva_obs
-            xva_deflated_by_ns[ns] = xva_deflated_by_ns.get(ns, True) and xva_deflated
+            # Every path added to this netting set is now in the common base
+            # numeraire, including products that do not have a product-specific
+            # deflator.
+            xva_deflated_by_ns[ns] = True
             reporter.update(trade_idx, f"{spec.trade.trade_id} [{spec.kind}]")
 
         reporter.finish("native trade pricing complete")
+
+        if self.fallback_to_swig:
+            late_fallback_trades = [
+                trade for trade in unsupported
+                if trade.trade_id not in fallback_trade_ids_at_start
+            ]
+            late_fallback_netting_sets = {trade.netting_set for trade in late_fallback_trades}
+            split_late_netting_sets = sorted(
+                netting_set
+                for netting_set in late_fallback_netting_sets
+                if any(
+                    spec.trade.netting_set == netting_set
+                    and spec.trade.trade_id in npv_by_trade
+                    for spec in native_trade_specs
+                )
+            )
+            if split_late_netting_sets:
+                raise EngineRunError(
+                    "A trade became unsupported during native pricing after another trade in its "
+                    "netting set had already been valued. The affected netting set(s) cannot be "
+                    "split between Python and ORE SWIG: "
+                    + ", ".join(split_late_netting_sets)
+                )
 
         fallback_result: XVAResult | None = None
         if unsupported:
@@ -5406,6 +5464,13 @@ class PythonLgmAdapter:
                 dtype=float,
             )
         vals[:, :] = profile[:, None]
+        vals = self._convert_path_grid_to_reporting_ccy(
+            vals,
+            local_ccy=spec.ccy,
+            report_ccy=ctx.inputs.model_ccy,
+            inputs=ctx.inputs,
+            shared_fx_sim=ctx.shared_fx_sim,
+        )
         return vals, False
 
     def _price_trade_inflation_capfloor_paths(self, spec: _TradeSpec, ctx: _PricingContext) -> tuple[np.ndarray | None, bool]:
@@ -5446,6 +5511,13 @@ class PythonLgmAdapter:
         )
         vals = np.zeros((ctx.n_times, ctx.n_paths), dtype=float)
         vals[:, :] = profile[:, None]
+        vals = self._convert_path_grid_to_reporting_ccy(
+            vals,
+            local_ccy=spec.ccy,
+            report_ccy=ctx.inputs.model_ccy,
+            inputs=ctx.inputs,
+            shared_fx_sim=ctx.shared_fx_sim,
+        )
         return vals, False
 
     def _resolve_index_curve(
@@ -6677,6 +6749,7 @@ class PythonLgmAdapter:
         exposure_profiles_by_netting_set: Dict[str, Dict[str, object]] = {}
         pfe_quantile = _pfe_quantile(snapshot)
         use_flow_amounts_t0 = str(snapshot.config.params.get("python.use_ore_flow_amounts_t0", "N")).strip().upper() in {"Y", "YES", "TRUE", "1"}
+        base_numeraire_paths: np.ndarray | None = None
 
         if not ns_valuation_paths_precomputed or not ns_closeout_paths_precomputed:
             for spec in inputs.trade_specs:
@@ -6692,19 +6765,18 @@ class PythonLgmAdapter:
                         pv_total += float(np.mean(v[valuation_idx[0], :]))
                 else:
                     pv_total += float(np.mean(v[valuation_idx[0], :]))
-                if spec.kind == "IRS":
-                    p_disc = inputs.discount_curves[spec.ccy]
-                    v_xva = self._irs_utils.deflate_lgm_npv_paths(
-                        model=model,
-                        p0_disc=p_disc,
-                        times=times,
-                        x_paths=x_paths,
-                        npv_paths=v,
+                if base_numeraire_paths is None:
+                    base_numeraire_paths = np.stack(
+                        [
+                            np.asarray(
+                                model.numeraire_lgm(float(t), x_paths[i, :], df_base),
+                                dtype=float,
+                            )
+                            for i, t in enumerate(times)
+                        ],
+                        axis=0,
                     )
-                    xva_deflated = True
-                else:
-                    v_xva = v
-                    xva_deflated = False
+                v_xva = v / base_numeraire_paths
                 ns = spec.trade.netting_set
                 v_xva_val = v_xva[obs_idx, :]
                 if spec.kind == "FXForward":
@@ -6730,7 +6802,7 @@ class PythonLgmAdapter:
                 )
                 ns_valuation_paths[ns] = ns_valuation_paths.get(ns, np.zeros_like(v_xva_val)) + v_xva_val
                 ns_closeout_paths[ns] = ns_closeout_paths.get(ns, np.zeros_like(v_xva_obs)) + v_xva_obs
-                xva_deflated_by_ns[ns] = xva_deflated_by_ns.get(ns, True) and xva_deflated
+                xva_deflated_by_ns[ns] = True
                 exposure_profiles_by_trade[spec.trade.trade_id] = trade_profile
 
         amc_lsmc_enabled = str(snapshot.config.params.get("python.amc_lsmc", "N")).strip().upper() in {
@@ -6943,12 +7015,13 @@ class PythonLgmAdapter:
                 fca_total += float(np.sum(surv_joint * epe_vec[1:] * dcf_borrow))
                 fba_total += float(np.sum(surv_joint * ene_vec[1:] * dcf_lend))
             else:
-                # Fallback spread-only approximation when explicit funding curves are absent.
-                fba_total += float(np.sum(obs_df_vec * ene_vec * dt * lend_spread))
-                fca_total += float(np.sum(obs_df_vec * epe_vec * dt * borrow_spread))
+                # Exposures are already in the base numeraire, so the spread-only
+                # approximation must not apply a second discount factor.
+                fba_total += float(np.sum(ene_vec * dt * lend_spread))
+                fca_total += float(np.sum(epe_vec * dt * borrow_spread))
             # Use a liability-side IM funding proxy with negative sign to align
             # with ORE report convention direction.
-            mva_total += float(-np.sum(obs_df_vec * ene_vec * dt * 0.00012))
+            mva_total += float(-np.sum(ene_vec * dt * 0.00012))
             exposure_cube_payload[ns] = {
                 "times": obs_times.tolist(),
                 "closeout_times": obs_closeout_times.tolist(),

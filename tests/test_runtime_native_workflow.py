@@ -31,6 +31,7 @@ from pythonore.domain.dataclasses import (
 )
 from pythonore.io.loader import XVALoader
 from pythonore.runtime.exceptions import EngineRunError
+from pythonore.runtime.results import XVAResult
 from pythonore.runtime.runtime import (
     DeterministicToyAdapter,
     PythonLgmAdapter,
@@ -1528,6 +1529,55 @@ def test_python_lgm_adapter_swig_unavailable_error_is_explicit():
             raise AssertionError("Expected EngineRunError")
 
 
+def test_hybrid_fallback_routes_entire_netting_set_to_swig():
+    snapshot = _make_snapshot(include_unsupported=True)
+    unrelated_native_trade = replace(
+        snapshot.portfolio.trades[0],
+        trade_id="IRS_OTHER_NETTING_SET",
+        netting_set="NS_OTHER",
+    )
+    snapshot = replace(
+        snapshot,
+        portfolio=Portfolio(trades=(*snapshot.portfolio.trades, unrelated_native_trade)),
+        netting=NettingConfig(),
+        collateral=CollateralConfig(),
+        config=replace(snapshot.config, analytics=("CVA",), num_paths=16),
+    )
+    mapped = XVAEngine(adapter=DeterministicToyAdapter()).create_session(snapshot).state.mapped_inputs
+    swig_calls = []
+
+    class RecordingSwigAdapter:
+        def run(self, partial_snapshot, *, mapped, run_id):
+            swig_calls.append(
+                {
+                    "trade_ids": tuple(trade.trade_id for trade in partial_snapshot.portfolio.trades),
+                    "run_id": run_id,
+                }
+            )
+            return XVAResult(
+                run_id=run_id,
+                pv_total=123.0,
+                xva_total=10.0,
+                xva_by_metric={"CVA": 10.0},
+                exposure_by_netting_set={"NS_EUR": 321.0},
+            )
+
+    adapter = PythonLgmAdapter(fallback_to_swig=True)
+    with patch("pythonore.runtime.runtime.ORESwigAdapter", RecordingSwigAdapter):
+        result = adapter.run(snapshot, mapped=mapped, run_id="whole-netting-set-fallback")
+
+    assert len(swig_calls) == 1
+    assert set(swig_calls[0]["trade_ids"]) == {
+        "IRS_DEMO_1",
+        "FXFWD_DEMO_1",
+        "UNSUPPORTED_1",
+    }
+    assert "IRS_OTHER_NETTING_SET" not in swig_calls[0]["trade_ids"]
+    assert result.metadata["coverage"]["python_trades"] == 1
+    assert result.metadata["coverage"]["fallback_trades"] == 3
+    assert result.exposure_by_netting_set["NS_EUR"] == pytest.approx(321.0)
+
+
 def test_native_runtime_keeps_fixed_ore_grid_without_trade_date_augmentation():
     snapshot = _make_snapshot(
         params={},
@@ -1626,6 +1676,62 @@ def test_native_runtime_filters_past_cashflow_payments():
     )
     result = XVAEngine.python_lgm_default(fallback_to_swig=False).create_session(snapshot).run(return_cubes=False)
     assert abs(float(result.pv_total)) <= 1.0e-12
+
+
+def test_zero_cashflow_does_not_change_netted_cva_or_one_bp_sensitivity():
+    snapshot = _make_snapshot()
+    irs_trade = snapshot.portfolio.trades[0]
+    zero_cashflow = Trade(
+        trade_id="CF_ZERO",
+        counterparty="CP_A",
+        netting_set="NS_EUR",
+        trade_type="Cashflow",
+        product=GenericProduct(
+            payload={
+                "trade_type": "Cashflow",
+                "xml": _cashflow_trade_xml(payment_date="2027-03-08", amount=0.0),
+            }
+        ),
+    )
+    base_config = replace(
+        snapshot.config,
+        analytics=("CVA",),
+        num_paths=64,
+        params={"python.lgm_rng_mode": "numpy"},
+    )
+    common = replace(
+        snapshot,
+        netting=NettingConfig(),
+        collateral=CollateralConfig(),
+        config=base_config,
+    )
+    swap_only = replace(common, portfolio=Portfolio(trades=(irs_trade,)))
+    swap_and_zero = replace(common, portfolio=Portfolio(trades=(irs_trade, zero_cashflow)))
+    engine = XVAEngine.python_lgm_default(fallback_to_swig=False)
+
+    def cva(case: XVASnapshot, shift: float = 0.0) -> float:
+        params = dict(case.config.params)
+        if shift:
+            params["python.curve_node_shocks"] = {
+                "discount": {"EUR": {"node_times": [5.0], "node_shifts": [shift]}}
+            }
+        bumped = replace(case, config=replace(case.config, params=params))
+        result = engine.create_session(bumped).run(return_cubes=False)
+        return float(result.xva_by_metric["CVA"])
+
+    swap_cva = cva(swap_only)
+    swap_up_cva = cva(swap_only, 1.0e-4)
+    swap_down_cva = cva(swap_only, -1.0e-4)
+    mixed_cva = cva(swap_and_zero)
+    mixed_up_cva = cva(swap_and_zero, 1.0e-4)
+    mixed_down_cva = cva(swap_and_zero, -1.0e-4)
+
+    assert mixed_cva == pytest.approx(swap_cva, abs=1.0e-10)
+    assert mixed_up_cva == pytest.approx(swap_up_cva, abs=1.0e-10)
+    assert mixed_down_cva == pytest.approx(swap_down_cva, abs=1.0e-10)
+    swap_sensitivity = (swap_up_cva - swap_down_cva) / 2.0
+    mixed_sensitivity = (mixed_up_cva - mixed_down_cva) / 2.0
+    assert mixed_sensitivity == pytest.approx(swap_sensitivity, abs=1.0e-10)
 
 
 def test_generic_cashflow_state_returns_empty_live_flows_for_fully_past_payment():
