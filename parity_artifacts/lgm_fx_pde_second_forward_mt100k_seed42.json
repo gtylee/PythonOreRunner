@@ -572,68 +572,58 @@
   "exposure_profile_comparison": [
     {
       "date": "2016-02-05",
-      "ene_abs_diff": -467.60492039704695,
-      "ene_rel_diff": -0.00024230155053589584,
-      "epe_abs_diff": 0.0,
-      "epe_rel_diff": 0.0,
       "matched_ore_date": true,
       "ore_ene": 1929847.0,
       "ore_epe": 0.0,
       "python_ene": 1929379.395079603,
       "python_epe": 0.0,
-      "time": 0.0
+      "time": 0.0,
+      "comparison_available": false,
+      "comparison_reason": "not comparable: ORE LGM measure differs from Python domestic bank-account measure"
     },
     {
       "date": "2016-05-05",
-      "ene_abs_diff": 2199.996421958087,
-      "ene_rel_diff": 0.0011387545845081954,
-      "epe_abs_diff": 5.983267809994118,
-      "epe_rel_diff": 0.0264746363274076,
       "matched_ore_date": true,
       "ore_ene": 1931932.0,
       "ore_epe": 226.0,
       "python_ene": 1934131.996421958,
       "python_epe": 231.98326780999412,
-      "time": 0.2459016393442623
+      "time": 0.2459016393442623,
+      "comparison_available": false,
+      "comparison_reason": "not comparable: ORE LGM measure differs from Python domestic bank-account measure"
     },
     {
       "date": "2016-08-05",
-      "ene_abs_diff": 8006.3439329711255,
-      "ene_rel_diff": 0.004136719758819409,
-      "epe_abs_diff": -27.11201847290795,
-      "epe_rel_diff": -0.004882409233370781,
       "matched_ore_date": true,
       "ore_ene": 1935433.0,
       "ore_epe": 5553.0,
       "python_ene": 1943439.3439329711,
       "python_epe": 5525.887981527092,
-      "time": 0.4972677595628415
+      "time": 0.4972677595628415,
+      "comparison_available": false,
+      "comparison_reason": "not comparable: ORE LGM measure differs from Python domestic bank-account measure"
     },
     {
       "date": "2016-11-07",
-      "ene_abs_diff": 12034.662331997883,
-      "ene_rel_diff": 0.006172944934861874,
-      "epe_abs_diff": 138.79227116837137,
-      "epe_rel_diff": 0.007257112217954059,
       "matched_ore_date": true,
       "ore_ene": 1949582.0,
       "ore_epe": 19125.0,
       "python_ene": 1961616.6623319979,
       "python_epe": 19263.79227116837,
-      "time": 0.7540983606557377
+      "time": 0.7540983606557377,
+      "comparison_available": false,
+      "comparison_reason": "not comparable: ORE LGM measure differs from Python domestic bank-account measure"
     },
     {
       "date": "2017-02-06",
-      "ene_abs_diff": 16178.03428543033,
-      "ene_rel_diff": 0.008216471041511086,
-      "epe_abs_diff": 109.76328298295266,
-      "epe_rel_diff": 0.0028831205637612004,
       "matched_ore_date": true,
       "ore_ene": 1968976.0,
       "ore_epe": 38071.0,
       "python_ene": 1985154.0342854303,
       "python_epe": 38180.76328298295,
-      "time": 1.003001721685755
+      "time": 1.003001721685755,
+      "comparison_available": false,
+      "comparison_reason": "not comparable: ORE LGM measure differs from Python domestic bank-account measure"
     }
   ],
   "grid": [
@@ -674,5 +664,8 @@
     "FVA": 0.0,
     "NPV": 1.9193779608806562e-06
   },
-  "time_steps": 463
+  "time_steps": 463,
+  "exposure_profile_comparison_status": "not comparable: ORE LGM measure differs from Python domestic bank-account measure",
+  "ore_simulation_measure": "LGM",
+  "python_exposure_measure": "domestic risk-neutral (bank-account)"
 }

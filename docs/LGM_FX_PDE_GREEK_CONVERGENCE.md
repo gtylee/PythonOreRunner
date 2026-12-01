@@ -148,17 +148,18 @@ is $7.19 (0.10%); Monte Carlo sampling error remains part of that comparison.
 The source average has been checked against date-by-date analytic call and put
 exposures for both trade directions. Synthetic schedule-based AAD-versus-bump
 checks cover CVA, DVA, FCA, and FBA. Four independent 100,000-path ORE seeds
-place the refined PDE CVA inside a preliminary 95% t interval. The ORE/PDE
-profile convention mismatch is now identified and corrected when raw cube and
-scenario-numeraire data are available. The remaining checks are the small
-May 2016 ENE residual outside the four-seed interval and the deterministic
-time-zero FX quote difference. After those are understood, broaden the
-supported product set. The 5% Greek threshold remains provisional until model
-risk approves a production tolerance.
+place the refined PDE CVA inside a preliminary 95% t interval. Pathwise
+numeraire reinstatement fixes the unit convention but not the simulation
+measure: the fixture uses ORE's `LGM` measure while the PDE uses the domestic
+bank-account measure. The next parity task is to simulate or transform one
+profile into the other's measure and validate that conversion. The deterministic
+time-zero FX quote difference also remains to be explained. After these checks,
+broaden the supported product set. The 5% Greek threshold remains provisional
+until model risk approves a production tolerance.
 
 The source and volatility fixes were committed as `3c8a932a5`; date-profile
 reporting and validation were committed as `41db0ef04`. The targeted PDE test
-module now passes all 16 tests, and AAD-versus-bump is confirmed for the ORE and
+module now passes all 20 tests, and AAD-versus-bump is confirmed for the ORE and
 synthetic schedule cases below.
 
 ## Second trade: analytic exposure profile
@@ -269,29 +270,18 @@ support CVA parity at this grid, but are still a preliminary uncertainty
 estimate.
 
 The four 100,000-path runs were also reconstructed path by path. For each
-future cube row, the adapter matches its scenario sample, multiplies the stored
-`NPV * FX / numeraire` by that path's domestic numeraire, then aggregates the
-positive and negative parts. The cube's ORE FX conversion is preserved. The
-following table compares those date-currency exposure estimates with the
-refined PDE (`43 x 43 x 241`, 1,300 base / 1,313 actual time steps):
-
-| Date | ORE EPE mean (SD) | PDE EPE (difference) | ORE ENE mean (SD) | PDE ENE (difference) |
-|---|---:|---:|---:|---:|
-| 2016-02-05 | $0 (0) | $0 ($0) | $1,929,847 (0) | $1,929,383 (-$464) |
-| 2016-05-05 | $235 (18) | $233 (-$3) | $1,938,012 (1,931) | $1,933,543 (-$4,469) |
-| 2016-08-05 | $5,498 (177) | $5,535 (+$37) | $1,944,659 (3,529) | $1,942,858 (-$1,801) |
-| 2016-11-07 | $19,053 (274) | $19,287 (+$234) | $1,965,087 (4,807) | $1,961,049 (-$4,038) |
-| 2017-02-06 | $38,376 (100) | $38,217 (-$159) | $1,988,955 (4,200) | $1,984,598 (-$4,357) |
-
-All positive-date EPE estimates and ENE estimates after May are inside the
-four-seed 95% t intervals. The May PDE ENE is about $1,397 below the lower end
-of its interval (0.23% of the mean), so that short-dated residual remains to be
-investigated. At time zero, the ORE cube ENE is deterministic and exceeds the
-PDE by $464. The ORE cube converts with `SimMarket::fxRate`; its separate
-`NPV(Base)` report uses spot FX. The implied cube FX is 1.39494523 versus spot
-1.39461018, explaining the opening-date difference. The detailed four-seed
-profiles, confidence intervals, and refined PDE output are saved in
-`parity_artifacts/lgm_fx_pde_second_forward_mt100k_multi_seed.json`.
+future cube row, the adapter selects raw-cube depth zero, matches its scenario
+sample, multiplies the stored `NPV * FX / numeraire` by that path's domestic
+numeraire, then aggregates positive and negative parts. The cube's ORE FX
+conversion is preserved. This restores currency units but leaves the profile
+expectation under the configured ORE `LGM` simulation measure. The PDE profile
+uses the domestic bank-account measure, so the previously reported pointwise
+EPE/ENE differences and the May ENE residual are not valid parity results and
+are withdrawn. The four-seed ORE statistics remain useful for estimating ORE's
+sampling variability; they do not establish exposure-profile agreement with
+the PDE. The detailed ORE profiles and PDE output remain in
+`parity_artifacts/lgm_fx_pde_second_forward_mt100k_multi_seed.json` for
+measure-aligned follow-up work.
 
 ## Credit and funding AAD checks
 

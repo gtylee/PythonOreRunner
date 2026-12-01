@@ -72,9 +72,14 @@ ORE's published exposure reports average cube values after conversion by
 date-currency profile. When ORE's raw cube and aggregation scenario data are
 available, the adapter multiplies each path by its matching simulated
 domestic numeraire before computing EPE and ENE. This restores the
-date-currency convention while retaining ORE's FX conversion. If path data are
-missing, the adapter reports the ORE profile values without calculating
-cross-model profile differences. At time zero, ORE's cube uses `SimMarket::fxRate`
+date-currency convention while retaining ORE's FX conversion, but the profile
+expectation remains under the measure in `Input/simulation.xml`. The PDE profile
+uses the domestic bank-account measure. Therefore a pathwise reinstated profile
+is directly comparable only when ORE uses `BA`; with `LGM`, the adapter reports
+reinstated ORE exposures as diagnostics and suppresses profile differences
+until a measure conversion is validated. If path data are missing, the adapter
+reports the ORE profile values without calculating cross-model profile differences.
+At time zero, ORE's cube uses `SimMarket::fxRate`
 while the NPV report uses spot FX, so a small opening-date conversion gap can
 remain even when the domestic-currency NPVs otherwise agree.
 
@@ -89,8 +94,8 @@ PYTHONPATH=src python3.13 demo_lgm_fx_pde_ore.py
 Add `--bump-check` to compare selected AAD sensitivities with central
 revaluations. `--case PATH` selects another supported ORE case. For example,
 `--grid-domestic 25 --grid-foreign 25 --grid-fx 81 --time-steps 700` runs a
-refined grid. The ORE demo includes date-matched EPE/ENE comparisons when its
-exposure report is available. Run the refinement report with:
+refined grid. The ORE demo includes date-matched EPE/ENE comparisons only when
+raw path data are available and the ORE and PDE measures align. Run the refinement report with:
 
 ```bash
 PYTHONPATH=src python3.13 check_lgm_fx_pde_convergence.py \

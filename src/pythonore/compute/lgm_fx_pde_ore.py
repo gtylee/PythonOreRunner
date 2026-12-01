@@ -304,6 +304,7 @@ def _load_numeraire_reinstated_exposure_profile(
         i: [0.0, 0.0, 0.0, 0.0] for i in date_indices
     }
     value_counts: dict[int, int] = {i: 0 for i in date_indices}
+    last_sample_by_date: dict[int, int] = {}
     raw_cube_sample_offset: int | None = None
     with _open_ore_csv(raw_cube_file) as stream:
         fieldnames = next(csv.reader(stream))
@@ -315,11 +316,20 @@ def _load_numeraire_reinstated_exposure_profile(
                 break
             if date_index not in value_sums or row["Id"].strip() != trade_id:
                 continue
+            if int(row.get("Depth") or 0) != 0:
+                continue
+            sample = int(row["Sample"])
+            previous_sample = last_sample_by_date.get(date_index)
+            if previous_sample is not None and sample <= previous_sample:
+                raise ValueError(
+                    "ORE raw cube samples must be unique and increasing for each "
+                    f"trade/date/depth-0 group (date index {date_index}, sample {sample})"
+                )
+            last_sample_by_date[date_index] = sample
             value = float(row["Value"])
             if date_index == 0:
                 numeraire = 1.0
             else:
-                sample = int(row["Sample"])
                 if raw_cube_sample_offset is None:
                     # ORE writes future path samples as 1..N; scenario data uses 0..N-1.
                     raw_cube_sample_offset = 1 if sample == 1 else 0
@@ -363,7 +373,10 @@ def _load_numeraire_reinstated_exposure_profile(
         "value_epe": reinstated_epe,
         "value_ene": reinstated_ene,
         "sample_counts": [value_counts.get(i, 0) for i in range(len(profile_dates))],
-        "convention": "pathwise ORE cube values multiplied by simulated domestic numeraire",
+        "convention": (
+            "pathwise ORE cube values multiplied by simulated domestic numeraire; "
+            "expectation remains under the configured ORE simulation measure"
+        ),
     }
 
 
@@ -398,6 +411,9 @@ def load_lgm_fx_pde_ore_case(
 
     spec = json.loads(product_json.read_text(encoding="utf-8")) if product_json.exists() else {}
     sim_root = ET.parse(simulation_xml).getroot()
+    ore_simulation_measure = (
+        sim_root.findtext("./CrossAssetModel/Measure") or ""
+    ).strip().upper()
     model_domestic_hint = (sim_root.findtext("./CrossAssetModel/DomesticCcy") or "").strip().upper()
     if len(model_domestic_hint) != 3:
         raise ValueError("simulation.xml must define CrossAssetModel/DomesticCcy")
@@ -608,7 +624,9 @@ def load_lgm_fx_pde_ore_case(
     own_credit = None
     surv_own: np.ndarray | None = None
     dva_name = xva_params.get("dvaName", "").strip()
-    if dva_enabled and dva_name:
+    # ORE's static funding adjustments are weighted by own survival even when
+    # DVA itself is disabled.
+    if dva_name and (dva_enabled or fva_enabled):
         own_credit = load_ore_default_curve_inputs(
             str(todaysmarket_file), str(market_data_file), cpty_name=dva_name
         )
@@ -716,7 +734,7 @@ def load_lgm_fx_pde_ore_case(
         "ore_npv": _ore_trade_npv(
             output_dir / "npv.csv", selected_trade, base_currency=model_domestic
         ),
-        "dva_name": dva_name if dva_enabled else None,
+        "dva_name": dva_name or None,
         "dva_enabled": dva_enabled,
         "cva_enabled": cva_enabled,
         "fva_enabled": fva_enabled,
@@ -736,6 +754,8 @@ def load_lgm_fx_pde_ore_case(
         "ore_profile_value_convention": (
             reinstated_profile["convention"] if reinstated_profile else "numeraire-deflated ORE report; path data unavailable"
         ),
+        "ore_simulation_measure": ore_simulation_measure or None,
+        "python_exposure_measure": "domestic risk-neutral (bank-account)",
         "model_domestic_currency": model_domestic,
         "model_parameter_source": model_source,
         "model_day_counter": model_day_counter,
@@ -753,11 +773,11 @@ def load_lgm_fx_pde_ore_case(
 def compare_lgm_fx_pde_exposure_profiles(
     python_profile: list[dict[str, float]], reference: dict[str, object]
 ) -> list[dict[str, object]]:
-    """Compare Python currency exposures with ORE values rehydrated from its cube.
+    """Compare Python currency exposures with pathwise revalued ORE exposures.
 
-    ORE's published EPE/ENE profile is in numeraire units. A direct comparison
-    with the PDE's date-currency EPE/ENE is only made when raw cube and
-    scenario-numeraire data are available for pathwise revaluation.
+    Reinstatement restores currency units but not the configured simulation
+    measure. Differences are only meaningful when raw path data are available
+    and both profiles use the domestic bank-account measure.
     """
     model_times = np.asarray(reference.get("model_times", ()), dtype=float)
     ore_report_epe = np.asarray(reference.get("ore_epe", ()), dtype=float)
@@ -777,6 +797,31 @@ def compare_lgm_fx_pde_exposure_profiles(
         and len(reinstated_epe) == model_times.size
         and len(reinstated_ene) == model_times.size
     )
+    ore_measure = str(reference.get("ore_simulation_measure") or "").strip().upper()
+    python_measure = str(
+        reference.get("python_exposure_measure") or "domestic risk-neutral (bank-account)"
+    ).strip()
+    # ORE's BA measure uses the domestic bank account. The PDE's measure has
+    # the same interpretation; the LGM measure requires a validated change of
+    # measure before profile differences have meaning.
+    python_uses_domestic_bank_account = python_measure.strip().lower() in {
+        "domestic risk-neutral (bank-account)",
+        "domestic bank-account",
+    }
+    measures_aligned = (
+        ore_measure in {"BA", "BANKACCOUNT", "BANK ACCOUNT"}
+        and python_uses_domestic_bank_account
+    )
+    if measures_aligned and has_reinstated_profile:
+        comparison_reason = None
+    elif measures_aligned:
+        comparison_reason = "ORE pathwise numeraire-reinstated profile is unavailable"
+    elif not ore_measure:
+        comparison_reason = "ORE simulation measure is unspecified"
+    else:
+        comparison_reason = (
+            f"measure mismatch: ORE {ore_measure} vs Python {python_measure}"
+        )
 
     comparison = []
     for row in python_profile:
@@ -797,21 +842,30 @@ def compare_lgm_fx_pde_exposure_profiles(
             "ore_report_ene": float(ore_report_ene[index]),
             "comparison_available": False,
             "comparison_convention": str(reference.get("ore_profile_value_convention", "")),
+            "comparison_reason": comparison_reason,
         }
         if has_reinstated_profile and reinstated_epe[index] is not None and reinstated_ene[index] is not None:
             ore_value_epe = float(reinstated_epe[index])
             ore_value_ene = float(reinstated_ene[index])
             result.update(
                 {
-                    "comparison_available": True,
                     "ore_value_epe": ore_value_epe,
                     "ore_value_ene": ore_value_ene,
-                    "epe_abs_diff": python_epe - ore_value_epe,
-                    "epe_rel_diff": (python_epe - ore_value_epe) / max(abs(ore_value_epe), 1.0),
-                    "ene_abs_diff": python_ene - ore_value_ene,
-                    "ene_rel_diff": (python_ene - ore_value_ene) / max(abs(ore_value_ene), 1.0),
                 }
             )
+            if measures_aligned:
+                result.update(
+                    {
+                        "comparison_available": True,
+                        "comparison_reason": None,
+                        "epe_abs_diff": python_epe - ore_value_epe,
+                        "epe_rel_diff": (python_epe - ore_value_epe) / max(abs(ore_value_epe), 1.0),
+                        "ene_abs_diff": python_ene - ore_value_ene,
+                        "ene_rel_diff": (python_ene - ore_value_ene) / max(abs(ore_value_ene), 1.0),
+                    }
+                )
+        elif has_reinstated_profile and measures_aligned:
+            result["comparison_reason"] = "ORE pathwise profile is unavailable at this date"
         comparison.append(result)
     return comparison
 

@@ -3993,8 +3993,10 @@ def notebook_08() -> list[dict]:
 
             The PDE integrates the forward state distribution over the backward value surface and reports unconditional
             domestic-currency EPE and ENE. This fixture has rounded ORE exposure reports but no raw path cube or
-            scenario-numeraire file. Since ORE reports are numeraire-deflated, we show the PDE profile on its own rather
-            than overlaying unlike conventions.
+            scenario-numeraire file, so its exposure comparison is unavailable. Even when raw path data exist,
+            multiplying by the simulated numeraire restores currency units but leaves the ORE expectation under
+            its configured `LGM` measure. The PDE profile uses the domestic bank-account measure, so we only show
+            the PDE profile until ORE uses `BA` or a measure conversion is validated.
             """
         ),
         code(

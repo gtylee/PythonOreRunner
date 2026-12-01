@@ -1007,6 +1007,22 @@ def price_lgm_fx_forward_pde_aad(
         t1 = float(time_nodes[step + 1])
         step_dt = t1 - t0
         time = 0.5 * (t0 + t1)
+        # In continuous-hazard mode, integrate the exact survival decrement
+        # over (t0, t1] against exposure at t1 before stepping the XVA surface
+        # back to t0. The Euler approximation below used hazard * dt and the
+        # already-propagated t0 exposure instead.
+        if config.compute_cva and not config.exposure_times:
+            cpty_default_probability = torch.exp(
+                -p["counterparty_hazard"] * t0
+            ) * (-torch.expm1(-p["counterparty_hazard"] * step_dt))
+            cva = cva + cpty_default_probability * (
+                1.0 - p["counterparty_recovery"]
+            ) * positive_exposure(value)
+        if config.compute_dva and not config.exposure_times:
+            own_default_probability = torch.exp(-p["own_hazard"] * t0) * (
+                -torch.expm1(-p["own_hazard"] * step_dt)
+            )
+            dva = dva + own_default_probability * (1.0 - p["own_recovery"]) * positive_exposure(-value)
         if t1 in profile_times:
             surface = value.detach().cpu().numpy()
             profile_values[t1] = _expected_exposure_pair(
@@ -1029,12 +1045,6 @@ def price_lgm_fx_forward_pde_aad(
         dva = _operator(torch, dva, axes, state, p, config, step_dt, time)
         fca = _operator(torch, fca, axes, state, p, config, step_dt, time)
         fba = _operator(torch, fba, axes, state, p, config, step_dt, time)
-        if config.compute_cva and not config.exposure_times:
-            cva = cva + step_dt * p["counterparty_hazard"] * (
-                1.0 - p["counterparty_recovery"]
-            ) * positive_exposure(value)
-        if config.compute_dva and not config.exposure_times:
-            dva = dva + step_dt * p["own_hazard"] * (1.0 - p["own_recovery"]) * positive_exposure(-value)
         if config.compute_fva and (not config.exposure_times or not (
             config.funding_borrow_curve_times or config.funding_lend_curve_times
         )):
@@ -1073,7 +1083,7 @@ def price_lgm_fx_forward_pde_aad(
         for time in config.exposure_times
         if float(time) in profile_values
     ]
-    sensitivities: dict[str, dict[str, float]] = {}
+    sensitivities: dict[str, dict[str, Any]] = {}
     if calculate_aad:
         metric_items = list(metrics.items())
         for index, (metric, result) in enumerate(metric_items):
@@ -1085,15 +1095,15 @@ def price_lgm_fx_forward_pde_aad(
             )
             sensitivities[metric] = {
                 name: (
-                    0.0
+                    float(torch.zeros_like(tensor).detach())
+                    if grad is None and tensor.ndim == 0
+                    else torch.zeros_like(tensor).detach().cpu().numpy().tolist()
                     if grad is None
-                    else (
-                        float(grad.detach())
-                        if grad.ndim == 0
-                        else grad.detach().cpu().numpy().tolist()
-                    )
+                    else float(grad.detach())
+                    if grad.ndim == 0
+                    else grad.detach().cpu().numpy().tolist()
                 )
-                for (name, _), grad in zip(gradient_specs, grads)
+                for (name, tensor), grad in zip(gradient_specs, grads)
             }
     base, quote = config.pair.strip().upper().replace("-", "/").split("/")
     p0_domestic = _curve_discount(config, "domestic", config.maturity)

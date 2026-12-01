@@ -1,5 +1,7 @@
 import gzip
+import shutil
 import unittest
+import xml.etree.ElementTree as ET
 from dataclasses import replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -166,6 +168,89 @@ class TestLgmFxPDE(unittest.TestCase):
         self.assertAlmostEqual(result["CVA"], 12_000.0, delta=150.0)
         self.assertLess(result["AAD"]["CVA"]["counterparty_survival"][0], 0.0)
 
+    def test_continuous_hazard_uses_exact_survival_decrement_and_aad(self):
+        config = LgmFxPDEConfig(
+            pair="EUR/USD",
+            spot=1.20,
+            strike=1.00,
+            notional_base=100.0,
+            maturity=1.0,
+            domestic_rate=0.0,
+            foreign_rate=0.0,
+            alpha_domestic=0.0,
+            alpha_foreign=0.0,
+            fx_vol=0.0,
+            counterparty_hazard=0.20,
+            own_hazard=0.0,
+            counterparty_recovery=0.40,
+            funding_spread=0.0,
+            compute_dva=False,
+            compute_fva=False,
+            grid_domestic=5,
+            grid_foreign=5,
+            grid_fx=15,
+            time_steps=40,
+            average_fx_exposure_source=False,
+        )
+        result = price_lgm_fx_forward_pde_aad(config)
+        exposure = config.notional_base * (config.spot - config.strike)
+        expected_cva = exposure * (1.0 - config.counterparty_recovery) * (
+            1.0 - np.exp(-config.counterparty_hazard * config.maturity)
+        )
+        expected_hazard_derivative = (
+            exposure
+            * (1.0 - config.counterparty_recovery)
+            * config.maturity
+            * np.exp(-config.counterparty_hazard * config.maturity)
+        )
+        self.assertAlmostEqual(result["CVA"], expected_cva, places=10)
+        self.assertAlmostEqual(
+            result["AAD"]["CVA"]["counterparty_hazard"],
+            expected_hazard_derivative,
+            places=9,
+        )
+        short_config = replace(
+            config,
+            position_sign=-1.0,
+            counterparty_hazard=0.0,
+            own_hazard=0.20,
+            compute_cva=False,
+            compute_dva=True,
+        )
+        short_result = price_lgm_fx_forward_pde_aad(short_config)
+        expected_dva = exposure * (1.0 - short_config.own_recovery) * (
+            1.0 - np.exp(-short_config.own_hazard * short_config.maturity)
+        )
+        expected_own_hazard_derivative = (
+            exposure
+            * (1.0 - short_config.own_recovery)
+            * short_config.maturity
+            * np.exp(-short_config.own_hazard * short_config.maturity)
+        )
+        self.assertAlmostEqual(short_result["DVA"], expected_dva, places=10)
+        self.assertAlmostEqual(
+            short_result["AAD"]["DVA"]["own_hazard"],
+            expected_own_hazard_derivative,
+            places=9,
+        )
+
+    def test_unused_vector_aad_preserves_shape_and_scalars_stay_scalar(self):
+        config = LgmFxPDEConfig(
+            maturity=1.0,
+            exposure_times=(0.0, 1.0),
+            counterparty_survival=(1.0, 0.97),
+            compute_dva=False,
+            compute_fva=False,
+            time_steps=40,
+            grid_domestic=5,
+            grid_foreign=5,
+            grid_fx=15,
+        )
+        result = price_lgm_fx_forward_pde_aad(config)
+        self.assertEqual(result["AAD"]["NPV"]["counterparty_survival"], [0.0])
+        self.assertIsInstance(result["AAD"]["NPV"]["counterparty_hazard"], float)
+        self.assertEqual(result["AAD"]["DVA"]["own_hazard"], 0.0)
+
     def test_funding_curve_ratios_create_fca_and_aad(self):
         config = LgmFxPDEConfig(
             pair="EUR/USD",
@@ -271,6 +356,10 @@ class TestLgmFxPDE(unittest.TestCase):
         self.assertEqual(reference["model_day_counter"], "Actual/Actual (ISDA)")
         self.assertEqual(reference["lgm_volatility_types"], {"USD": "Hagan", "GBP": "Hagan"})
         self.assertEqual(reference["lgm_reversion_types"], {"USD": "HullWhite", "GBP": "HullWhite"})
+        self.assertEqual(reference["ore_simulation_measure"], "LGM")
+        self.assertEqual(
+            reference["python_exposure_measure"], "domestic risk-neutral (bank-account)"
+        )
         self.assertTrue(config.alpha_domestic_hagan)
         self.assertTrue(config.alpha_foreign_hagan)
         self.assertAlmostEqual(config.alpha_domestic_values[0], 0.01, places=12)
@@ -310,6 +399,7 @@ class TestLgmFxPDE(unittest.TestCase):
                 "#Id,NettingSet,DateIndex,Date,Sample,Depth,Value\n"
                 "FXFWD,NS,0,2016-02-05,0,0,-100.0\n"
                 "FXFWD,NS,1,2016-05-05,1,0,-80.0\n"
+                "FXFWD,NS,1,2016-05-05,1,1,50000.0\n"
                 "FXFWD,NS,1,2016-05-05,2,0,30.0\n",
                 encoding="utf-8",
             )
@@ -358,6 +448,17 @@ class TestLgmFxPDE(unittest.TestCase):
             )
             self.assertEqual(compressed_profile, profile)
 
+            with raw_cube.open("a", encoding="utf-8") as stream:
+                stream.write("FXFWD,NS,1,2016-05-05,2,0,30.0\n")
+            with self.assertRaisesRegex(ValueError, "unique and increasing"):
+                _load_numeraire_reinstated_exposure_profile(
+                    raw_cube,
+                    scenario_data,
+                    "FXFWD",
+                    ["2016-02-05", "2016-05-05"],
+                    [0, 1],
+                )
+
     def test_exposure_comparison_does_not_mix_numeraire_and_currency_values(self):
         comparison = compare_lgm_fx_pde_exposure_profiles(
             [{"time": 0.5, "EPE": 20.0, "ENE": 100.0}],
@@ -374,6 +475,53 @@ class TestLgmFxPDE(unittest.TestCase):
         self.assertFalse(comparison[0]["comparison_available"])
         self.assertEqual(comparison[0]["ore_report_epe"], 10.0)
         self.assertNotIn("epe_abs_diff", comparison[0])
+
+    def test_pathwise_reinstatement_does_not_hide_measure_mismatch(self):
+        profile = [{"time": 0.5, "EPE": 20.0, "ENE": 100.0}]
+        reference = {
+            "model_times": [0.5],
+            "ore_dates": ["2020-07-01"],
+            "ore_epe": [10.0],
+            "ore_ene": [200.0],
+            "ore_value_epe": [18.0],
+            "ore_value_ene": [90.0],
+            "ore_profile_value_convention": "currency values reinstated pathwise",
+            "ore_simulation_measure": "LGM",
+            "python_exposure_measure": "domestic risk-neutral (bank-account)",
+        }
+        comparison = compare_lgm_fx_pde_exposure_profiles(profile, reference)
+        self.assertFalse(comparison[0]["comparison_available"])
+        self.assertEqual(comparison[0]["ore_value_epe"], 18.0)
+        self.assertIn("measure mismatch", comparison[0]["comparison_reason"])
+        self.assertNotIn("epe_abs_diff", comparison[0])
+
+        reference["ore_simulation_measure"] = "BA"
+        aligned = compare_lgm_fx_pde_exposure_profiles(profile, reference)
+        self.assertTrue(aligned[0]["comparison_available"])
+        self.assertEqual(aligned[0]["epe_abs_diff"], 2.0)
+
+    def test_own_survival_is_loaded_for_fva_when_dva_is_disabled(self):
+        case = Path(__file__).resolve().parent / "fixtures/lgm_fx_pde_ore"
+        with TemporaryDirectory() as temp_dir:
+            temp_case = Path(temp_dir) / "case"
+            shutil.copytree(case, temp_case)
+            ore_xml = temp_case / "Input/ore.xml"
+            tree = ET.parse(ore_xml)
+            xva = tree.find("./Analytics/Analytic[@type='xva']")
+            assert xva is not None
+            params = {node.get("name"): node for node in xva.findall("./Parameter")}
+            params["dva"].text = "N"
+            params["fva"].text = "Y"
+            ET.SubElement(xva, "Parameter", name="dvaName").text = "CPTY_A"
+            tree.write(ore_xml, encoding="utf-8", xml_declaration=True)
+
+            config, reference = load_lgm_fx_pde_ore_case(temp_case)
+
+        self.assertFalse(reference["dva_enabled"])
+        self.assertTrue(reference["fva_enabled"])
+        self.assertEqual(reference["dva_name"], "CPTY_A")
+        self.assertEqual(len(config.own_survival), len(config.exposure_times))
+        self.assertGreater(config.own_survival[-1], 0.0)
 
     def test_ore_case_cva_and_npv_parity(self):
         case = Path(__file__).resolve().parent / "fixtures/lgm_fx_pde_ore"
