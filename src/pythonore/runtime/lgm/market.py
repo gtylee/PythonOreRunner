@@ -436,7 +436,6 @@ def _build_zero_rate_shocked_curve(
     order = np.argsort(times)
     times = times[order]
     shifts = shifts[order]
-    log_discount_shifts = -times * shifts
 
     scalar_cache: Dict[float, float] = {}
 
@@ -448,19 +447,18 @@ def _build_zero_rate_shocked_curve(
         if tt <= 1.0e-12:
             return 1.0
         if tt <= times[0]:
-            log_discount_shift = -tt * float(shifts[0])
+            zero_rate_shift = float(shifts[0])
         elif tt >= times[-1]:
-            log_discount_shift = -tt * float(shifts[-1])
+            zero_rate_shift = float(shifts[-1])
         else:
-            log_discount_shift = float(
-                irs_utils.interpolate_linear_flat(tt, times, log_discount_shifts)
-            )
+            zero_rate_shift = float(irs_utils.interpolate_linear_flat(tt, times, shifts))
 
-        # Keep the calibrated curve intact and interpolate only the bump in
-        # log-discount space, matching the ORE LogLinear discount convention.
-        # Rebuilding the curve from shocked values at sparse sensitivity
-        # tenors would replace the original curve shape between those tenors.
-        out = float(base_curve(tt) * np.exp(log_discount_shift))
+        # Keep the calibrated curve intact and apply only the interpolated
+        # zero-rate shock. Interpolating shocked discount factors between the
+        # sparse sensitivity tenors would replace the original curve shape
+        # between those tenors, making each risk bump include an unintended
+        # curve rebuild.
+        out = float(base_curve(tt) * np.exp(-tt * zero_rate_shift))
         scalar_cache[tt] = out
         return out
 
