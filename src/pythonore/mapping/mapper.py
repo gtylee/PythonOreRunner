@@ -67,7 +67,7 @@ class InputParametersLike(Protocol):
     def setVegaSensiGrid(self, s: Any) -> None: ...
 
 
-def map_snapshot(snapshot: XVASnapshot) -> MappedInputs:
+def map_snapshot(snapshot: XVASnapshot, *, apply_python_mpor: bool = True) -> MappedInputs:
     if not snapshot.portfolio.trades:
         raise MappingError(
             "Snapshot portfolio is empty. "
@@ -121,10 +121,11 @@ def map_snapshot(snapshot: XVASnapshot) -> MappedInputs:
     xml_buffers["simulation.xml"] = _apply_num_paths_to_simulation_xml(
         xml_buffers["simulation.xml"], snapshot.config.num_paths
     )
-    resolved_mpor = _resolve_mpor_config(snapshot, xml_buffers)
-    xml_buffers["simulation.xml"] = _apply_mpor_to_simulation_xml(
-        xml_buffers["simulation.xml"], resolved_mpor
-    )
+    if apply_python_mpor:
+        resolved_mpor = _resolve_mpor_config(snapshot, xml_buffers)
+        xml_buffers["simulation.xml"] = _apply_mpor_to_simulation_xml(
+            xml_buffers["simulation.xml"], resolved_mpor
+        )
 
     return MappedInputs(
         asof=snapshot.config.asof,
@@ -137,7 +138,10 @@ def map_snapshot(snapshot: XVASnapshot) -> MappedInputs:
 
 
 def build_input_parameters(snapshot: XVASnapshot, input_parameters: InputParametersLike) -> InputParametersLike:
-    mapped = map_snapshot(snapshot)
+    # Python's LGM runtime may inject a sticky MPOR into its generated
+    # simulation grid. ORE-SWIG must receive the ORE simulation configuration
+    # as authored; even an injected zero lag changes ORE's close-out grid.
+    mapped = map_snapshot(snapshot, apply_python_mpor=False)
     input_parameters.setAsOfDate(mapped.asof)
     input_parameters.setBaseCurrency(mapped.base_currency)
     # InputParameters expects internal analytic labels, not report-facing names.

@@ -66,6 +66,7 @@ import shutil
 import subprocess
 import tempfile
 import threading
+from calendar import monthrange
 from collections import defaultdict
 from datetime import date, datetime, timedelta
 from functools import lru_cache
@@ -2813,6 +2814,278 @@ def fit_discount_curves_from_programmatic_quotes(
             "input_instruments": instruments,
         }
     return output
+
+
+def fit_projection_curve_with_discount_curve(
+    asof_date: str,
+    quotes: list[dict[str, object] | tuple[str, float]],
+    reference_discount_curve: Callable[[float], float],
+    *,
+    float_tenor: str,
+    spot_calendar: str = "TARGET",
+    spot_lag_days: int = 2,
+    fixed_calendar: str = "TARGET",
+    fixed_frequency: str = "Annual",
+    fixed_convention: str = "MF",
+    fixed_day_counter: str = "30/360",
+    floating_day_counter: str = "A360",
+    curve_day_counter: str = "A365",
+) -> dict[str, object]:
+    """Bootstrap a projection curve from deposits and swaps against a discount curve.
+
+    This covers the common ORE curveconfig pattern where a term IBOR curve is
+    calibrated from its deposit and swap quotes while swap cashflows are
+    discounted on a separate overnight curve. The curve is interpolated
+    log-linearly in discount factors, matching ORE's ``LogLinear`` curve setup.
+    """
+    anchor = _normalize_date_input(asof_date)
+    float_period = str(float_tenor).strip().upper()
+    curve_dc = _normalize_day_counter_name(curve_day_counter)
+    fixed_dc = str(fixed_day_counter).strip().upper()
+    floating_dc = str(floating_day_counter).strip().upper()
+
+    def tenor_parts(text: str) -> tuple[int, str]:
+        match = re.fullmatch(r"(\d+)([YMWD])", str(text).strip().upper())
+        if match is None:
+            raise ValueError(f"Unsupported curve tenor '{text}'")
+        return int(match.group(1)), match.group(2)
+
+    def add_months(value: date, months: int) -> date:
+        year, month0 = divmod(value.year * 12 + value.month - 1 + months, 12)
+        month = month0 + 1
+        return date(year, month, min(value.day, monthrange(year, month)[1]))
+
+    def is_business_day(value: date, calendar_name: str) -> bool:
+        name = str(calendar_name).strip().upper()
+        if value.weekday() >= 5:
+            return False
+        if name not in {"TARGET", "TARGET2"}:
+            return True
+        # TARGET holidays used by the EUR swap conventions.
+        year = value.year
+        a = year % 19
+        b = year // 100
+        c = year % 100
+        d = b // 4
+        e = b % 4
+        f = (b + 8) // 25
+        g = (b - f + 1) // 3
+        h = (19 * a + b - d - g + 15) % 30
+        i = c // 4
+        k = c % 4
+        ell = (32 + 2 * e + 2 * i - h - k) % 7
+        m = (a + 11 * h + 22 * ell) // 451
+        easter_month = (h + ell - 7 * m + 114) // 31
+        easter_day = (h + ell - 7 * m + 114) % 31 + 1
+        easter_sunday = date(year, easter_month, easter_day)
+        holidays = {
+            date(year, 1, 1),
+            date(year, 5, 1),
+            date(year, 12, 25),
+            date(year, 12, 26),
+            easter_sunday - timedelta(days=2),
+            easter_sunday + timedelta(days=1),
+        }
+        return value not in holidays
+
+    def advance_business_days(value: date, days: int, calendar_name: str) -> date:
+        result = value
+        direction = 1 if days >= 0 else -1
+        count = 0
+        while count != days:
+            result += timedelta(days=direction)
+            if is_business_day(result, calendar_name):
+                count += direction
+        return result
+
+    def adjust(value: date, convention: str, calendar_name: str) -> date:
+        token = str(convention).strip().upper().replace(" ", "")
+        if token in {"U", "UNADJUSTED", "NONE"}:
+            return value
+        if token in {"P", "PRECEDING", "MF", "MODIFIEDFOLLOWING", "MP", "MODIFIEDPRECEDING"}:
+            direction = -1 if token in {"P", "PRECEDING", "MP", "MODIFIEDPRECEDING"} else 1
+            result = value
+            while not is_business_day(result, calendar_name):
+                result += timedelta(days=direction)
+            modified = token in {"MF", "MODIFIEDFOLLOWING", "MP", "MODIFIEDPRECEDING"}
+            if modified and result.month != value.month:
+                result = value
+                direction *= -1
+                while not is_business_day(result, calendar_name):
+                    result += timedelta(days=direction)
+            return result
+        result = value
+        while not is_business_day(result, calendar_name):
+            result += timedelta(days=1)
+        return result
+
+    def add_period(value: date, period: str) -> date:
+        count, unit = tenor_parts(period)
+        if unit == "Y":
+            return add_months(value, count * 12)
+        if unit == "M":
+            return add_months(value, count)
+        if unit == "W":
+            return value + timedelta(weeks=count)
+        return value + timedelta(days=count)
+
+    def time_from_date(value: date) -> float:
+        return _year_fraction_from_day_counter(anchor, value, curve_dc)
+
+    def year_fraction(start: date, end: date, day_counter: str) -> float:
+        if day_counter in {"A360", "ACT/360", "ACTUAL/360", "ACTUAL360"}:
+            return (end - start).days / 360.0
+        if day_counter in {"A365", "A365F", "ACT/365", "ACT/365(FIXED)", "ACTUAL/365(FIXED)"}:
+            return (end - start).days / 365.0
+        if day_counter in {"30/360", "30E/360", "30E/360E", "30E/360.ISDA"}:
+            d1 = min(start.day, 30)
+            d2 = min(end.day, 30) if d1 == 30 else end.day
+            return ((end.year - start.year) * 360 + (end.month - start.month) * 30 + (d2 - d1)) / 360.0
+        raise ValueError(f"Unsupported swap day counter '{day_counter}'")
+
+    def interpolate_log_df(nodes: list[tuple[float, float]], t: float) -> float:
+        ordered = sorted(nodes)
+        if t <= ordered[0][0]:
+            return float(ordered[0][1])
+        if t >= ordered[-1][0]:
+            return float(ordered[-1][1])
+        grid = [point[0] for point in ordered]
+        right = int(np.searchsorted(grid, t, side="left"))
+        t0, df0 = ordered[right - 1]
+        t1, df1 = ordered[right]
+        weight = (t - t0) / max(t1 - t0, 1.0e-15)
+        return float(np.exp((1.0 - weight) * np.log(max(df0, 1.0e-300)) + weight * np.log(max(df1, 1.0e-300))))
+
+    instruments: list[tuple[str, list[str], float]] = []
+    for quote in _normalize_programmatic_quotes(quotes):
+        key = str(quote.get("key", "")).strip().upper()
+        try:
+            value = float(quote.get("value"))
+        except (TypeError, ValueError):
+            continue
+        parts = key.split("/")
+        if len(parts) < 5 or parts[0] not in {"MM", "IR_SWAP"} or parts[1] != "RATE":
+            continue
+        if parts[0] == "IR_SWAP" and (len(parts) < 6 or parts[4] != float_period):
+            continue
+        instruments.append((parts[0], parts, value))
+
+    deposits = sorted(
+        (item for item in instruments if item[0] == "MM" and item[1][-1] == float_period),
+        key=lambda item: _safe_tenor_years(item[1][-1]) or 0.0,
+    )
+    swaps = sorted(
+        (item for item in instruments if item[0] == "IR_SWAP"),
+        key=lambda item: _safe_tenor_years(item[1][-1]) or 0.0,
+    )
+    if not deposits or not swaps:
+        raise ValueError("Reference-discounted curve bootstrap needs a matching deposit and swap quotes")
+
+    quote_spot_lag = next((int(item[1][3][:-1]) for item in deposits + swaps if item[1][3].endswith("D") and item[1][3][:-1].isdigit()), int(spot_lag_days))
+    spot = advance_business_days(anchor, quote_spot_lag, spot_calendar)
+    nodes: list[tuple[float, float]] = [(0.0, 1.0)]
+
+    def qdf(value: date, candidate: tuple[date, float] | None = None) -> float:
+        trial = list(nodes)
+        if candidate is not None:
+            trial.append((time_from_date(candidate[0]), float(candidate[1])))
+        return interpolate_log_df(trial, time_from_date(value))
+
+    for _, parts, quote_value in deposits:
+        deposit_start = advance_business_days(anchor, int(parts[3][:-1]), spot_calendar) if parts[3].endswith("D") and parts[3][:-1].isdigit() else spot
+        maturity = adjust(add_period(deposit_start, parts[-1]), fixed_convention, fixed_calendar)
+        accrual = year_fraction(deposit_start, maturity, floating_dc)
+        start_df = float(reference_discount_curve(time_from_date(deposit_start)))
+        end_df = start_df / max(1.0 + quote_value * accrual, 1.0e-12)
+        nodes.append((time_from_date(maturity), end_df))
+
+    def schedule(start: date, end: date, period: str, calendar_name: str) -> list[date]:
+        result: list[date] = []
+        current = add_period(start, period)
+        while current < end:
+            adjusted = adjust(current, fixed_convention, calendar_name)
+            if not result or adjusted > result[-1]:
+                result.append(adjusted)
+            current = add_period(current, period)
+        if not result or result[-1] != end:
+            result.append(end)
+        return result
+
+    frequency_token = str(fixed_frequency).strip().upper()
+    fixed_period = {
+        "ANNUAL": "1Y",
+        "YEARLY": "1Y",
+        "SEMIANNUAL": "6M",
+        "SEMI-ANNUAL": "6M",
+        "QUARTERLY": "3M",
+        "MONTHLY": "1M",
+    }.get(frequency_token)
+    if fixed_period is None:
+        raise ValueError(f"Unsupported fixed swap frequency '{fixed_frequency}'")
+
+    for _, parts, quote_value in swaps:
+        maturity = adjust(add_period(spot, parts[-1]), fixed_convention, fixed_calendar)
+        maturity_time = time_from_date(maturity)
+        if maturity_time <= nodes[-1][0] + 1.0e-12:
+            continue
+        fixed_dates = schedule(spot, maturity, fixed_period, fixed_calendar)
+        floating_dates = schedule(spot, maturity, float_period, fixed_calendar)
+        fixed_starts = [spot] + fixed_dates[:-1]
+        floating_starts = [spot] + floating_dates[:-1]
+        fixed_annuity = sum(
+            year_fraction(start, end, fixed_dc) * float(reference_discount_curve(time_from_date(end)))
+            for start, end in zip(fixed_starts, fixed_dates)
+        )
+
+        def par_error(log_terminal_df: float) -> float:
+            terminal_df = float(np.exp(log_terminal_df))
+            candidate = (maturity, terminal_df)
+            floating_pv = 0.0
+            for start, end in zip(floating_starts, floating_dates):
+                start_df = qdf(start, candidate)
+                end_df = qdf(end, candidate)
+                forward = (start_df / max(end_df, 1.0e-300) - 1.0) / max(
+                    year_fraction(start, end, floating_dc), 1.0e-15
+                )
+                floating_pv += forward * year_fraction(start, end, floating_dc) * float(
+                    reference_discount_curve(time_from_date(end))
+                )
+            return quote_value * fixed_annuity - floating_pv
+
+        center = float(np.log(max(float(reference_discount_curve(maturity_time)), 1.0e-12)))
+        lower, upper = center - 2.0, center + 2.0
+        f_lower, f_upper = par_error(lower), par_error(upper)
+        for _ in range(12):
+            if f_lower * f_upper <= 0.0:
+                break
+            lower -= 2.0
+            upper += 2.0
+            f_lower, f_upper = par_error(lower), par_error(upper)
+        if f_lower * f_upper > 0.0:
+            raise ValueError(f"Could not bracket swap bootstrap root at {parts[-1]}")
+        for _ in range(90):
+            middle = 0.5 * (lower + upper)
+            f_middle = par_error(middle)
+            if f_lower * f_middle <= 0.0:
+                upper, f_upper = middle, f_middle
+            else:
+                lower, f_lower = middle, f_middle
+        nodes.append((maturity_time, float(np.exp(0.5 * (lower + upper)))))
+
+    nodes.sort()
+    times = np.asarray([point[0] for point in nodes], dtype=float)
+    dfs = np.asarray([point[1] for point in nodes], dtype=float)
+    zeros = np.zeros_like(times)
+    positive = times > 0.0
+    zeros[positive] = -np.log(dfs[positive]) / times[positive]
+    return {
+        "times": times.tolist(),
+        "dfs": dfs.tolist(),
+        "zero_rates": zeros.tolist(),
+        "calendar_dates": list(_calendar_dates_from_times(asof_date, times, curve_dc)),
+        "curve_method": "reference_discounted_swap_bootstrap_v1",
+        "instrument_count": len(deposits) + len(swaps),
+    }
 
 
 def quote_dicts_from_pairs(

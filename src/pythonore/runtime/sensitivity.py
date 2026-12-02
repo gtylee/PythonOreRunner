@@ -52,6 +52,7 @@ class SensitivityComparisonEntry:
     ore_delta: float
     delta_diff: float
     delta_rel_diff: float
+    netting_set_ids: Tuple[str, ...] = ()
 
 
 SensitivityProgressCallback = Callable[[int, int, str], None]
@@ -123,7 +124,7 @@ class OreSnapshotPythonLgmSensitivityComparator:
         native_snapshot = self.engine.prepare_sensitivity_snapshot(
             snapshot,
             curve_fit_mode="ore_fit",
-            use_ore_output_curves=False,
+            use_ore_output_curves=_snapshot_uses_ore_output_curves(snapshot),
             freeze_float_spreads=_portfolio_has_irs_trades(snapshot),
         )
         frozen_float_spreads = native_snapshot.config.params.get("python.frozen_float_spreads")
@@ -161,13 +162,13 @@ class OreSnapshotPythonLgmSensitivityComparator:
                 up_snapshot = self.engine.prepare_sensitivity_snapshot(
                     self._bump_snapshot_quotes(native_snapshot, quote_entries, up_values),
                     curve_fit_mode="ore_fit",
-                    use_ore_output_curves=False,
+                    use_ore_output_curves=_snapshot_uses_ore_output_curves(native_snapshot),
                     frozen_float_spreads=frozen_float_spreads,
                 )
                 down_snapshot = self.engine.prepare_sensitivity_snapshot(
                     self._bump_snapshot_quotes(native_snapshot, quote_entries, down_values),
                     curve_fit_mode="ore_fit",
-                    use_ore_output_curves=False,
+                    use_ore_output_curves=_snapshot_uses_ore_output_curves(native_snapshot),
                     frozen_float_spreads=frozen_float_spreads,
                 )
                 raw_label = _quote_label([q for _, q in quote_entries])
@@ -216,7 +217,7 @@ class OreSnapshotPythonLgmSensitivityComparator:
             return []
 
         with open(csv_path, "r", encoding="utf-8") as handle:
-            reader = csv.DictReader(handle)
+            reader = csv.DictReader(line.lstrip("#") for line in handle if line.strip())
             rows = list(reader)
 
         entries: List[ORESensitivityEntry] = []
@@ -242,6 +243,54 @@ class OreSnapshotPythonLgmSensitivityComparator:
                     trade_id=trade_id,
                 )
             )
+        # ORE's zero-sensitivity report may omit the netting-set aggregate for
+        # multi-trade netting sets. The full XVA sensitivity report retains
+        # Base/Up/Down rows at netting-set scope, so reconstruct the same
+        # forward-bump change used by the zero-sensitivity report from those
+        # rows. Do not sum trade rows: those can be standalone trade results
+        # and are not a portfolio/netting-set sensitivity.
+        known = {(entry.netting_set_id, entry.normalized_factor) for entry in entries}
+        for report_path in sorted(output_dir.glob("XVA_SENSITIVITY_xva_*.csv")):
+            with open(report_path, "r", encoding="utf-8") as handle:
+                report_rows = list(csv.DictReader(line.lstrip("#") for line in handle if line.strip()))
+            base_by_netting_set: Dict[str, float] = {}
+            bumps: Dict[Tuple[str, str], Dict[str, dict]] = {}
+            for row in report_rows:
+                if (row.get("TradeId") or "").strip():
+                    continue
+                ns = (row.get("NettingSetId") or "").strip()
+                if netting_set_id is not None and ns != netting_set_id:
+                    continue
+                row_type = (row.get("Type") or "").strip().lower()
+                if row_type == "base":
+                    base_by_netting_set[ns] = _float_or_zero(row.get(metric.upper()))
+                    continue
+                factor = (row.get("Factor_1") or "").strip()
+                if not factor or (row.get("Factor_2") or "").strip():
+                    continue
+                normalized = normalize_ore_factor(factor)
+                if normalized is None:
+                    continue
+                bumps.setdefault((ns, normalized), {})[row_type] = row
+            for (ns, normalized), sides in bumps.items():
+                if (ns, normalized) in known or "up" not in sides or ns not in base_by_netting_set:
+                    continue
+                up = sides["up"]
+                shift = _float_or_zero(up.get("ShiftSize_1"))
+                if shift == 0.0:
+                    continue
+                entries.append(
+                    ORESensitivityEntry(
+                        factor=str(up.get("Factor_1") or "").strip(),
+                        normalized_factor=normalized,
+                        shift_size=shift,
+                        base_xva=base_by_netting_set[ns],
+                        delta=_float_or_zero(up.get(metric.upper())) - base_by_netting_set[ns],
+                        netting_set_id=ns,
+                        trade_id="",
+                    )
+                )
+                known.add((ns, normalized))
         return entries
 
     def compare(
@@ -275,6 +324,8 @@ class OreSnapshotPythonLgmSensitivityComparator:
                     factor_shifts.setdefault(entry.normalized_factor, entry.shift_size)
                 if entry.normalized_factor.startswith("hazard:"):
                     bump_modes.setdefault(entry.normalized_factor, "survival_probability")
+                elif entry.factor.startswith("FXSpot/"):
+                    bump_modes.setdefault(entry.normalized_factor, "inverse_fx_spot")
                 factor_labels.setdefault(entry.normalized_factor, entry.factor)
         else:
             (
@@ -298,8 +349,23 @@ class OreSnapshotPythonLgmSensitivityComparator:
             notes.append(
                 f"Pruned {int(pruned_count)} native sensitivity factors that are outside the portfolio currencies/index families."
             )
+        python_snapshot = snapshot
+        if netting_set_id is not None:
+            selected_trades = tuple(
+                trade for trade in snapshot.portfolio.trades
+                if trade.netting_set == netting_set_id
+            )
+            if not selected_trades:
+                raise EngineRunError(
+                    f"No portfolio trades belong to netting set '{netting_set_id}'"
+                )
+            python_snapshot = replace(
+                snapshot,
+                portfolio=replace(snapshot.portfolio, trades=selected_trades),
+            )
+
         python_entries = self.compute_python_sensitivities(
-            snapshot,
+            python_snapshot,
             metric=metric,
             factor_shifts=factor_shifts,
             bump_modes=bump_modes,
@@ -329,13 +395,44 @@ class OreSnapshotPythonLgmSensitivityComparator:
             )
         python_supported = [e for e in python_entries if e.normalized_factor not in unsupported_factors]
         ore_supported = [e for e in ore_entries if e.normalized_factor not in unsupported_factors]
-        python_map = {entry.normalized_factor: entry for entry in python_supported}
-        ore_map = {entry.normalized_factor: entry for entry in ore_supported}
+        # Python sensitivities are portfolio scoped here. ORE can emit one
+        # zero-sensitivity row per netting set, so keying the ORE side by the
+        # factor alone silently discarded all but the last netting set. Sum
+        # the signed netting-set deltas to compare like-for-like. If ORE also
+        # emits a portfolio row (empty NettingSetId), prefer it to avoid
+        # counting the portfolio total twice.
+        python_by_factor: Dict[str, List[PythonSensitivityEntry]] = {}
+        for entry in python_supported:
+            python_by_factor.setdefault(entry.normalized_factor, []).append(entry)
+        ore_rows_by_factor: Dict[str, List[ORESensitivityEntry]] = {}
+        for entry in ore_supported:
+            ore_rows_by_factor.setdefault(entry.normalized_factor, []).append(entry)
+
+        python_map = {
+            factor: entries[0]
+            for factor, entries in python_by_factor.items()
+        }
+        ore_map: Dict[str, tuple[ORESensitivityEntry, Tuple[str, ...]]] = {}
+        for factor, entries in ore_rows_by_factor.items():
+            portfolio_rows = [entry for entry in entries if not entry.netting_set_id]
+            selected = portfolio_rows if portfolio_rows else entries
+            netting_set_ids = tuple(sorted({entry.netting_set_id for entry in selected if entry.netting_set_id}))
+            # Keep metadata from the first row, but replace its delta with the
+            # portfolio sum. The rows are already filtered to a single factor
+            # (which includes the curve tenor in its normalized key).
+            representative = selected[0]
+            aggregate = replace(
+                representative,
+                delta=float(sum(entry.delta for entry in selected)),
+                base_xva=float(sum(entry.base_xva for entry in selected)) if not portfolio_rows else representative.base_xva,
+                netting_set_id="" if portfolio_rows else ",".join(netting_set_ids),
+            )
+            ore_map[factor] = aggregate, netting_set_ids
 
         comparisons: List[SensitivityComparisonEntry] = []
         for normalized_factor in sorted(set(python_map).intersection(ore_map)):
             py = python_map[normalized_factor]
-            ore = ore_map[normalized_factor]
+            ore, netting_set_ids = ore_map[normalized_factor]
             rel = 0.0 if ore.delta == 0.0 else (py.delta - ore.delta) / abs(ore.delta)
             comparisons.append(
                 SensitivityComparisonEntry(
@@ -347,6 +444,7 @@ class OreSnapshotPythonLgmSensitivityComparator:
                     ore_delta=ore.delta,
                     delta_diff=py.delta - ore.delta,
                     delta_rel_diff=rel,
+                    netting_set_ids=netting_set_ids,
                 )
             )
 
@@ -391,7 +489,7 @@ class OreSnapshotPythonLgmSensitivityComparator:
         native_snapshot = self.engine.prepare_sensitivity_snapshot(
             snapshot,
             curve_fit_mode="ore_fit",
-            use_ore_output_curves=False,
+            use_ore_output_curves=_snapshot_uses_ore_output_curves(snapshot),
             freeze_float_spreads=_portfolio_has_irs_trades(snapshot),
         )
         frozen_float_spreads = native_snapshot.config.params.get("python.frozen_float_spreads")
@@ -438,13 +536,13 @@ class OreSnapshotPythonLgmSensitivityComparator:
                 up_snapshot = self.engine.prepare_sensitivity_snapshot(
                     self._bump_snapshot_quotes(native_snapshot, quote_entries, up_values),
                     curve_fit_mode="ore_fit",
-                    use_ore_output_curves=False,
+                    use_ore_output_curves=_snapshot_uses_ore_output_curves(native_snapshot),
                     frozen_float_spreads=frozen_float_spreads,
                 )
                 down_snapshot = self.engine.prepare_sensitivity_snapshot(
                     self._bump_snapshot_quotes(native_snapshot, quote_entries, down_values),
                     curve_fit_mode="ore_fit",
-                    use_ore_output_curves=False,
+                    use_ore_output_curves=_snapshot_uses_ore_output_curves(native_snapshot),
                     frozen_float_spreads=frozen_float_spreads,
                 )
                 raw_label = _quote_label([q for _, q in quote_entries])
@@ -819,7 +917,7 @@ class OreSnapshotPythonLgmSensitivityComparator:
             snapshot,
             curve_node_shocks=curve_node_shocks,
             curve_fit_mode="ore_fit",
-            use_ore_output_curves=False,
+            use_ore_output_curves=_snapshot_uses_ore_output_curves(snapshot),
             frozen_float_spreads=frozen_float_spreads,
         )
 
@@ -876,7 +974,7 @@ class OreSnapshotPythonLgmSensitivityComparator:
         return self.engine.prepare_sensitivity_snapshot(
             replace(snapshot, config=replace(snapshot.config, params=params)),
             curve_fit_mode="ore_fit",
-            use_ore_output_curves=False,
+            use_ore_output_curves=_snapshot_uses_ore_output_curves(snapshot),
             frozen_float_spreads=snapshot.config.params.get("python.frozen_float_spreads"),
         )
 
@@ -888,6 +986,22 @@ class OreSnapshotPythonLgmSensitivityComparator:
         bump_mode: str,
     ) -> Tuple[List[float], List[float]]:
         base_values = [float(q.value) for q in quotes]
+        if bump_mode == "inverse_fx_spot":
+            # ORE labels this spot in inverse units to the raw market quote
+            # (e.g. FXSpot/USDEUR vs FX/RATE/EUR/USD). Apply the ORE shift in
+            # inverse-spot units, then convert back to the raw quote units.
+            up_values, down_values = [], []
+            for raw_spot in base_values:
+                if raw_spot == 0.0:
+                    up_values.append(raw_spot)
+                    down_values.append(raw_spot)
+                    continue
+                inverse_spot = 1.0 / raw_spot
+                up_inverse = inverse_spot + shift_size
+                down_inverse = inverse_spot - shift_size
+                up_values.append(1.0 / up_inverse if up_inverse != 0.0 else raw_spot)
+                down_values.append(1.0 / down_inverse if down_inverse != 0.0 else raw_spot)
+            return up_values, down_values
         if bump_mode != "survival_probability":
             return (
                 [base_value + shift_size for base_value in base_values],
@@ -905,6 +1019,8 @@ class OreSnapshotPythonLgmSensitivityComparator:
 
 def normalize_raw_quote_key(raw_key: str) -> Optional[str]:
     parts = str(raw_key).strip().upper().split("/")
+    if len(parts) >= 4 and parts[0] == "FX" and parts[1] == "RATE":
+        return f"fx:{parts[2]}{parts[3]}"
     if len(parts) >= 3 and parts[0] == "FX":
         return f"fx:{parts[1]}{parts[2]}"
     if len(parts) >= 4 and parts[0] == "ZERO" and parts[1] == "RATE":
@@ -945,8 +1061,16 @@ def normalize_ore_factor(factor: str) -> Optional[str]:
     if head == "SurvivalProbability" and len(parts) >= 4:
         return f"hazard:{parts[1].upper()}:{parts[-1].upper()}"
     if head == "FXSpot" and len(parts) >= 2:
-        return f"fx:{parts[1].upper()}"
+        pair = parts[1].upper()
+        if len(pair) == 6:
+            pair = f"{pair[3:]}{pair[:3]}"
+        return f"fx:{pair}"
     return None
+
+
+def _snapshot_uses_ore_output_curves(snapshot: XVASnapshot) -> bool:
+    value = str(snapshot.config.params.get("python.use_ore_output_curves", "N")).strip().upper()
+    return value in {"Y", "YES", "TRUE", "1"}
 
 
 def _normalized_factor_to_ore_factor(normalized_factor: str) -> str:
@@ -1386,14 +1510,17 @@ def _parse_tenor_to_years(tenor: str) -> Optional[float]:
     s = str(tenor).strip().upper()
     if not s:
         return None
-    if s.endswith("Y"):
-        return float(s[:-1])
-    if s.endswith("M"):
-        return float(s[:-1]) / 12.0
-    if s.endswith("W"):
-        return float(s[:-1]) * 7.0 / 365.25
-    if s.endswith("D"):
-        return float(s[:-1]) / 365.25
+    try:
+        if s.endswith("Y"):
+            return float(s[:-1])
+        if s.endswith("M"):
+            return float(s[:-1]) / 12.0
+        if s.endswith("W"):
+            return float(s[:-1]) * 7.0 / 365.25
+        if s.endswith("D"):
+            return float(s[:-1]) / 365.25
+    except ValueError:
+        return None
     return None
 
 

@@ -129,6 +129,11 @@ from pythonore.runtime.results import CubeAccessor, XVAResult, xva_total_from_me
 from pythonore.repo_paths import find_engine_repo_root
 
 
+# Keep the pre-split runtime import path working for callers that used this
+# helper before the LGM trade parsing code moved into ``runtime.lgm.inputs``.
+_build_irs_legs_from_trade = lgm_inputs._build_irs_legs_from_trade
+
+
 def _normalize_forward_tenor_family(tenor: str) -> str:
     token = str(tenor or "").strip().upper()
     if token in {"", "0D", "1D", "ON", "O/N", "ESTR", "ESTER", "EONIA", "SOFR", "SONIA", "SARON", "TONAR"}:
@@ -2566,6 +2571,22 @@ class PythonLgmAdapter:
                     curve = forward_curves_by_tenor.get(index_ccy, {}).get(str(tenor).upper())
                     if curve is not None:
                         forward_curves_by_name.setdefault(index_name.upper(), curve)
+                # A vanilla IRS already carries its index tenor in the product
+                # data (for example EUR-EURIBOR-6M). Some ORE conventions files
+                # define the matching <Swap> convention but omit a <SwapIndex>
+                # alias, so the generic market-overlay builder above cannot
+                # create this name mapping from conventions alone.
+                for spec in trade_specs:
+                    if spec.kind != "IRS" or not isinstance(spec.legs, dict):
+                        continue
+                    ccy = str(spec.ccy).upper()
+                    index_name = str(spec.legs.get("float_index", "")).strip().upper()
+                    tenor = _normalize_forward_tenor_family(
+                        str(spec.legs.get("float_index_tenor", "")).strip().upper()
+                    )
+                    curve = forward_curves_by_tenor.get(ccy, {}).get(tenor)
+                    if index_name and curve is not None:
+                        forward_curves_by_name.setdefault(index_name, curve)
                 for ccy, names in needed_forward_names.items():
                     for index_name in sorted(names):
                         family = _forward_index_family(index_name, swap_index_forward_tenors)
@@ -3072,7 +3093,28 @@ class PythonLgmAdapter:
                     ccy_set.update(_rate_leg_currencies(spec.legs, spec.ccy))
             ore_xml_text = snapshot.config.xml_buffers.get("ore.xml", "")
             ore_root = self._ore_root_from_xml(ore_xml_text)
+            curveconfig_xml = snapshot.config.xml_buffers.get("curveconfig.xml", "")
+            try:
+                curveconfig_root = ET.fromstring(curveconfig_xml) if curveconfig_xml else None
+            except ET.ParseError:
+                curveconfig_root = None
             tm_root = self._todaysmarket_root_from_xml(snapshot.config.xml_buffers.get("todaysmarket.xml", ""))
+            xva_params = {
+                node.attrib.get("name", ""): (node.text or "").strip()
+                for node in (ore_root.findall("./Analytics/Analytic[@type='xva']/Parameter") if ore_root is not None else [])
+            }
+            runtime = snapshot.config.runtime
+            xva_config = runtime.xva_analytic if runtime is not None else None
+            borrow_curve_name = str(
+                xva_config.fva_borrowing_curve
+                if xva_config is not None and xva_config.fva_borrowing_curve
+                else xva_params.get("fvaBorrowingCurve", "")
+            ).strip()
+            lend_curve_name = str(
+                xva_config.fva_lending_curve
+                if xva_config is not None and xva_config.fva_lending_curve
+                else xva_params.get("fvaLendingCurve", "")
+            ).strip()
             pricing_config_id = (
                 (ore_root.findtext("./Markets/Parameter[@name='pricing']") if ore_root is not None else None)
                 or "default"
@@ -3113,10 +3155,155 @@ class PythonLgmAdapter:
                 tuple(sorted(ccy_set)),
                 tuple((ccy, tuple(sorted(tenors))) for ccy, tenors in sorted(needed_tenors.items())),
                 tuple((ccy, tuple(sorted(names))) for ccy, names in sorted(needed_forward_names.items())),
+                borrow_curve_name.upper(),
+                lend_curve_name.upper(),
+                curveconfig_xml,
             )
             cached_bundle = self._curve_fit_cache.get(cache_key)
             if cached_bundle is not None:
                 return cached_bundle
+
+            curve_nodes_by_id = {
+                (node.findtext("./CurveId") or "").strip().upper(): node
+                for node in (curveconfig_root.findall("./YieldCurves/YieldCurve") if curveconfig_root is not None else [])
+                if (node.findtext("./CurveId") or "").strip()
+            }
+            quote_by_key = {
+                str(quote["key"]).strip().upper(): quote
+                for quote in quote_dicts
+            }
+            try:
+                conventions_root = ET.fromstring(snapshot.config.xml_buffers.get("conventions.xml", ""))
+            except ET.ParseError:
+                conventions_root = None
+            configured_curve_cache: Dict[tuple[str, str], Dict[str, Any] | None] = {}
+
+            def selected_curve_id(config_id: str, currency: str) -> str:
+                try:
+                    section_id = self._ore_snapshot_mod._resolve_todaysmarket_section_id(
+                        tm_root, config_id, "DiscountingCurvesId", "DiscountingCurves"
+                    )
+                    section = tm_root.find(f"./DiscountingCurves[@id='{section_id}']") if section_id else None
+                    handle = (
+                        section.findtext(f"./DiscountingCurve[@currency='{currency.upper()}']")
+                        if section is not None
+                        else None
+                    )
+                    return str(handle or "").strip().split("/")[-1].upper()
+                except Exception:
+                    return ""
+
+            def selected_index_curve_id(config_id: str, index_name: str) -> str:
+                try:
+                    section_id = self._ore_snapshot_mod._resolve_todaysmarket_section_id(
+                        tm_root, config_id, "IndexForwardingCurvesId", "IndexForwardingCurves"
+                    )
+                    section = tm_root.find(f"./IndexForwardingCurves[@id='{section_id}']") if section_id else None
+                    handle = (
+                        section.findtext(f"./Index[@name='{index_name}']")
+                        if section is not None
+                        else None
+                    )
+                    return str(handle or "").strip().split("/")[-1].upper()
+                except Exception:
+                    return ""
+
+            def fit_configured_curve(curve_id: str, ccy: str) -> Dict[str, Any] | None:
+                # The configured reference-discounted bootstrap below currently
+                # implements TARGET EUR swap conventions. Other calendars need
+                # their own holiday and index conventions before using it.
+                if str(ccy).strip().upper() != "EUR":
+                    return None
+                normalized_id = str(curve_id or "").strip().upper()
+                key = (str(ccy).strip().upper(), normalized_id)
+                if not normalized_id or normalized_id not in curve_nodes_by_id:
+                    return None
+                if key in configured_curve_cache:
+                    return configured_curve_cache[key]
+                # Prevent a malformed reference loop from recurring forever.
+                configured_curve_cache[key] = None
+                curve_node = curve_nodes_by_id[normalized_id]
+                configured_keys = {
+                    (quote_node.text or "").strip().upper()
+                    for quote_node in curve_node.findall(".//Quotes/Quote")
+                    if (quote_node.text or "").strip()
+                }
+                curve_quotes = [quote_by_key[name] for name in sorted(configured_keys) if name in quote_by_key]
+                if len(curve_quotes) < 2:
+                    return None
+
+                payload: Dict[str, Any] | None = None
+                reference_id = (curve_node.findtext("./DiscountCurve") or "").strip().upper()
+                reference_fit = fit_configured_curve(reference_id, ccy) if reference_id else None
+                swap_segment = next(
+                    (
+                        segment
+                        for segment in curve_node.findall("./Segments/Simple")
+                        if (segment.findtext("./Type") or "").strip().upper() == "SWAP"
+                    ),
+                    None,
+                )
+                if reference_fit is not None and swap_segment is not None and conventions_root is not None:
+                    convention_id = (swap_segment.findtext("./Conventions") or "").strip()
+                    convention = next(
+                        (
+                            item
+                            for item in conventions_root.findall("./Swap")
+                            if (item.findtext("./Id") or "").strip() == convention_id
+                        ),
+                        None,
+                    )
+                    swap_quote_key = next(
+                        (
+                            (item.text or "").strip().upper()
+                            for item in swap_segment.findall(".//Quotes/Quote")
+                            if (item.text or "").strip().upper().startswith("IR_SWAP/RATE/")
+                        ),
+                        "",
+                    )
+                    quote_parts = swap_quote_key.split("/")
+                    if convention is not None and len(quote_parts) >= 6:
+                        fixed_day_counter = convention.findtext("./FixedDayCounter") or "30/360"
+                        floating_day_counter = (
+                            "A360"
+                            if str(ccy).upper() in {"EUR", "USD", "CHF", "JPY", "CAD"}
+                            else "A365"
+                        )
+                        try:
+                            payload = self._ore_snapshot_mod.fit_projection_curve_with_discount_curve(
+                                snapshot.config.asof,
+                                curve_quotes,
+                                reference_fit["curve"],
+                                float_tenor=quote_parts[-2],
+                                spot_calendar=convention.findtext("./FixedCalendar") or "TARGET",
+                                fixed_calendar=convention.findtext("./FixedCalendar") or "TARGET",
+                                fixed_frequency=convention.findtext("./FixedFrequency") or "Annual",
+                                fixed_convention=convention.findtext("./FixedConvention") or "MF",
+                                fixed_day_counter=fixed_day_counter,
+                                floating_day_counter=floating_day_counter,
+                                curve_day_counter=curve_node.findtext("./YieldCurveDayCounter") or "A365",
+                            )
+                        except (TypeError, ValueError):
+                            payload = None
+
+                if payload is None:
+                    try:
+                        payload = self._ore_snapshot_mod.fit_discount_curves_from_programmatic_quotes(
+                            snapshot.config.asof,
+                            curve_quotes,
+                            fit_method="bootstrap_mm_irs_v1",
+                        ).get(str(ccy).upper())
+                    except Exception:
+                        payload = None
+                if not payload:
+                    return None
+                curve = self._ore_snapshot_mod.build_discount_curve_from_discount_pairs(
+                    list(zip(payload["times"], payload["dfs"]))
+                )
+                result = {"curve": curve, "payload": payload}
+                configured_curve_cache[key] = result
+                return result
+
             discount_family_fallbacks = {
                 ccy: (sorted(tenors)[0] if len(tenors) == 1 else "")
                 for ccy, tenors in needed_tenors.items()
@@ -3131,6 +3318,14 @@ class PythonLgmAdapter:
                     or xva_discount_meta.get(ccy, {}).get("source_column")
                     or ""
                 ).strip()
+                curve_id = selected_curve_id(pricing_config_id, ccy) or selected_curve_id(sim_config_id, ccy)
+                configured_fit = fit_configured_curve(curve_id, ccy)
+                if configured_fit is not None:
+                    payload = configured_fit["payload"]
+                    discount_curve_dates[ccy] = tuple(str(d) for d in payload.get("calendar_dates", ()))
+                    discount_curve_dfs[ccy] = tuple(float(df) for df in payload["dfs"])
+                    discount_curves[ccy] = configured_fit["curve"]
+                    continue
                 discount_quotes = [
                     q
                     for q in quote_dicts
@@ -3150,7 +3345,14 @@ class PythonLgmAdapter:
                 ).get(ccy)
                 if not payload:
                     continue
-                discount_curve_dates[ccy] = tuple(str(d) for d in payload["dates"])
+                # Programmatic quote fitting returns ``calendar_dates``;
+                # ``dates`` is used by the ORE CSV loader but is not part of
+                # the fit payload.  Asking for the latter silently discarded
+                # the whole fitted bundle and forced the market-overlay
+                # fallback, even when the raw quotes were sufficient to fit
+                # the curve.
+                fitted_dates = payload.get("calendar_dates", payload.get("dates", ()))
+                discount_curve_dates[ccy] = tuple(str(d) for d in fitted_dates)
                 discount_curve_dfs[ccy] = tuple(float(df) for df in payload["dfs"])
                 discount_curves[ccy] = self._ore_snapshot_mod.build_discount_curve_from_discount_pairs(
                     list(zip(payload["times"], payload["dfs"]))
@@ -3165,6 +3367,35 @@ class PythonLgmAdapter:
                 tenor_curves: Dict[str, Callable[[float], float]] = {}
                 for tenor in sorted(tenors):
                     normalized_tenor = _normalize_forward_tenor_family(tenor)
+                    candidate_index_names = {
+                        str(spec.legs.get("float_index", "")).strip().upper()
+                        for spec in trade_specs
+                        if (
+                            spec.kind == "IRS"
+                            and spec.ccy == ccy
+                            and spec.legs is not None
+                            and _normalize_forward_tenor_family(
+                                str(spec.legs.get("float_index_tenor", "")).upper()
+                            ) == normalized_tenor
+                        )
+                    }
+                    default_index_name = _default_index_for_ccy_tenor(ccy, normalized_tenor)
+                    if default_index_name:
+                        candidate_index_names.add(str(default_index_name).strip().upper())
+                    configured_forward = None
+                    configured_index_names = []
+                    for index_name in sorted(name for name in candidate_index_names if name):
+                        curve_id = selected_index_curve_id(sim_config_id, index_name)
+                        configured_fit = fit_configured_curve(curve_id, ccy)
+                        if configured_fit is None:
+                            continue
+                        configured_forward = configured_fit["curve"]
+                        configured_index_names.append(index_name)
+                    if configured_forward is not None:
+                        tenor_curves[normalized_tenor] = configured_forward
+                        for index_name in configured_index_names:
+                            forward_curves_by_name[index_name] = configured_forward
+                        continue
                     tenor_quotes = [
                     q for q in quote_dicts if lgm_market._quote_matches_forward_curve(str(q["key"]), ccy, tenor)
                     ]
@@ -3197,6 +3428,12 @@ class PythonLgmAdapter:
                     family = _forward_index_family(index_name, swap_index_forward_tenors)
                     if not family:
                         continue
+                    configured_fit = fit_configured_curve(
+                        selected_index_curve_id(sim_config_id, index_name), ccy
+                    )
+                    if configured_fit is not None:
+                        forward_curves_by_name[index_name] = configured_fit["curve"]
+                        continue
                     index_quotes = [
                         q
                         for q in quote_dicts
@@ -3225,7 +3462,133 @@ class PythonLgmAdapter:
                 forward_curves.setdefault(ccy, discount_curves.get(ccy))
                 forward_curves_by_tenor.setdefault(ccy, {})
 
+            def fit_named_funding_curve(curve_name: str) -> Callable[[float], float] | None:
+                if not curve_name:
+                    return None
+                ccy = snapshot.config.base_currency.upper()
+                quotes_by_key = {
+                    str(quote["key"]).strip().upper(): quote
+                    for quote in quote_dicts
+                }
+
+                def fit_direct_curve() -> Callable[[float], float] | None:
+                    quote_prefix = f"ZERO/RATE/{ccy}/{curve_name.upper()}/"
+                    segment = None
+                    if curveconfig_root is not None:
+                        curve_node = next(
+                            (
+                                node
+                                for node in curveconfig_root.findall("./YieldCurves/YieldCurve")
+                                if (node.findtext("./CurveId") or "").strip().upper() == curve_name.upper()
+                            ),
+                            None,
+                        )
+                        segment = curve_node.find("./Segments/Direct") if curve_node is not None else None
+                    configured_keys = {
+                        (node.text or "").strip().upper()
+                        for node in (segment.findall(".//Quotes/Quote") if segment is not None else [])
+                        if (node.text or "").strip()
+                    }
+                    direct_quotes = [
+                        quote
+                        for key, quote in quotes_by_key.items()
+                        if key.startswith(quote_prefix) and (not configured_keys or key in configured_keys)
+                    ]
+                    if not direct_quotes:
+                        return None
+                    try:
+                        payload = self._ore_snapshot_mod.fit_discount_curves_from_programmatic_quotes(
+                            snapshot.config.asof,
+                            direct_quotes,
+                            instrument_types=("ZERO",),
+                            fit_method="bootstrap_mm_irs_v1",
+                        ).get(ccy)
+                    except Exception:
+                        return None
+                    if not payload:
+                        return None
+                    return self._ore_snapshot_mod.build_discount_curve_from_discount_pairs(
+                        list(zip(payload["times"], payload["dfs"]))
+                    )
+
+                curve_node = next(
+                    (
+                        node
+                        for node in (curveconfig_root.findall("./YieldCurves/YieldCurve") if curveconfig_root is not None else [])
+                        if (node.findtext("./CurveId") or "").strip().upper() == curve_name.upper()
+                    ),
+                    None,
+                )
+                spread_segment = curve_node.find("./Segments/ZeroSpread") if curve_node is not None else None
+                if spread_segment is None:
+                    return fit_direct_curve()
+
+                reference_name = (spread_segment.findtext("./ReferenceCurve") or "").strip().upper()
+                reference_node = next(
+                    (
+                        node
+                        for node in (curveconfig_root.findall("./YieldCurves/YieldCurve") if curveconfig_root is not None else [])
+                        if (node.findtext("./CurveId") or "").strip().upper() == reference_name
+                    ),
+                    None,
+                )
+                reference_keys = {
+                    (node.text or "").strip().upper()
+                    for node in (reference_node.findall(".//Quotes/Quote") if reference_node is not None else [])
+                    if (node.text or "").strip()
+                }
+                reference_quotes = [quotes_by_key[key] for key in sorted(reference_keys) if key in quotes_by_key]
+                if len(reference_quotes) < 2:
+                    return None
+                try:
+                    reference_payloads = self._ore_snapshot_mod.fit_discount_curves_from_programmatic_quotes(
+                        snapshot.config.asof,
+                        reference_quotes,
+                        fit_method="bootstrap_mm_irs_v1",
+                    )
+                except Exception:
+                    return None
+                reference_payload = reference_payloads.get(ccy)
+                if not reference_payload:
+                    reference_payload = next(iter(reference_payloads.values()), None)
+                if not reference_payload:
+                    return None
+                reference_curve = self._ore_snapshot_mod.build_discount_curve_from_discount_pairs(
+                    list(zip(reference_payload["times"], reference_payload["dfs"]))
+                )
+
+                spread_points = []
+                for node in spread_segment.findall(".//Quotes/Quote"):
+                    key = (node.text or "").strip().upper()
+                    quote = quotes_by_key.get(key)
+                    if quote is None:
+                        continue
+                    tenor = key.split("/")[-1]
+                    years = _parse_ore_tenor_to_years(tenor)
+                    if years > 0.0:
+                        spread_points.append((years, float(quote["value"])))
+                spread_points.sort()
+                if not spread_points:
+                    return None
+                if len(spread_points) == 1:
+                    spread_points = [(0.0, spread_points[0][1]), (max(spread_points[0][0], 1.0), spread_points[0][1])]
+                elif spread_points[0][0] > 0.0:
+                    spread_points.insert(0, (0.0, spread_points[0][1]))
+                spread_curve = self._irs_utils.build_discount_curve_from_zero_rate_pairs(spread_points)
+                return lambda t, base=reference_curve, spread=spread_curve: float(base(float(t))) * float(spread(float(t)))
+
+            # The raw-quote curve fit also needs the named funding curves used
+            # by ORE's FBA/FCA calculation.  Without these, the runtime falls
+            # back to a hazard-based spread proxy, which can dominate FCA and
+            # makes raw-quote XVA incomparable to ORE's configured curves.
+            funding_borrow_curve = fit_named_funding_curve(borrow_curve_name)
+            funding_lend_curve = fit_named_funding_curve(lend_curve_name)
+
             base_curve = discount_curves.get(snapshot.config.base_currency.upper())
+            xva_curve_fit = fit_configured_curve(
+                selected_curve_id(sim_config_id, snapshot.config.base_currency.upper()),
+                snapshot.config.base_currency.upper(),
+            )
             result = _CurveBundle(
                 discount_curves=discount_curves,
                 discount_curve_dates=discount_curve_dates,
@@ -3233,9 +3596,9 @@ class PythonLgmAdapter:
                 forward_curves=forward_curves,
                 forward_curves_by_tenor=forward_curves_by_tenor,
                 forward_curves_by_name=forward_curves_by_name,
-                xva_discount_curve=base_curve,
-                funding_borrow_curve=None,
-                funding_lend_curve=None,
+                xva_discount_curve=(xva_curve_fit["curve"] if xva_curve_fit is not None else base_curve),
+                funding_borrow_curve=funding_borrow_curve,
+                funding_lend_curve=funding_lend_curve,
             )
             self._curve_fit_cache[cache_key] = result
             if len(self._curve_fit_cache) > 16:
@@ -6748,6 +7111,9 @@ class PythonLgmAdapter:
         exposure_profiles_by_trade: Dict[str, Dict[str, object]] = dict(exposure_profiles_by_trade_precomputed or {})
         exposure_profiles_by_netting_set: Dict[str, Dict[str, object]] = {}
         pfe_quantile = _pfe_quantile(snapshot)
+        store_exposure_paths = str(
+            snapshot.config.params.get("python.store_npv_cube_paths", "N")
+        ).strip().upper() in {"Y", "YES", "TRUE", "1"}
         use_flow_amounts_t0 = str(snapshot.config.params.get("python.use_ore_flow_amounts_t0", "N")).strip().upper() in {"Y", "YES", "TRUE", "1"}
         base_numeraire_paths: np.ndarray | None = None
 
@@ -7035,6 +7401,16 @@ class PythonLgmAdapter:
                 "time_weighted_basel_epe": exposure_profiles_by_netting_set.get(ns, {}).get("time_weighted_basel_epe", []),
                 "time_weighted_basel_eepe": exposure_profiles_by_netting_set.get(ns, {}).get("time_weighted_basel_eepe", []),
             }
+            if store_exposure_paths:
+                # Keep pathwise netted exposure only on explicit diagnostic
+                # requests. This enables paired Monte Carlo comparisons with
+                # ORE raw/net cubes without imposing the memory cost on normal
+                # production runs.
+                exposure_cube_payload[ns]["valuation_paths"] = valuation_paths_net.tolist()
+                exposure_cube_payload[ns]["closeout_paths"] = closeout_paths_net.tolist()
+                exposure_cube_payload[ns]["paths_are_numeraire_deflated"] = bool(
+                    xva_deflated_by_ns.get(ns, False)
+                )
 
         if "CVA" in metric_set:
             xva_by_metric["CVA"] = cva_total

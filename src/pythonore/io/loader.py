@@ -142,7 +142,17 @@ class XVALoader:
         else:
             fixings = ()
 
-        portfolio = _parse_portfolio(portfolio_path)
+        xml_buffers = _load_known_xml_buffers(ore_path, setup, analytics, input_path)
+        model_day_counter = "A365F"
+        simulation_root = ET.fromstring(xml_buffers.get("simulation.xml", "<Simulation/>"))
+        model_day_counter = (simulation_root.findtext("./DayCounter") or model_day_counter).strip()
+
+        portfolio = _parse_portfolio(
+            portfolio_path,
+            asof_date=_normalize_date(asof),
+            conventions_xml=xml_buffers.get("conventions.xml", ""),
+            model_day_counter=model_day_counter,
+        )
         netting = _parse_netting(netting_path)
         collateral = _parse_collateral(_resolve_ref("collateralbalances.xml", ore_path, input_path), required=False)
 
@@ -170,8 +180,6 @@ class XVALoader:
         if "CVA" in metric_list and "DVA" not in metric_list and calc_type == "symmetric" and dva_name:
             metric_list.append("DVA")
         metrics = tuple(metric_list) or ("CVA",)
-
-        xml_buffers = _load_known_xml_buffers(ore_path, setup, analytics, input_path)
 
         sim_xml = xml_buffers.get("simulation.xml") or ""
         parsed_samples = _first_samples_count_from_simulation_xml(sim_xml)
@@ -494,7 +502,13 @@ def _load_fixings_csv_cached(path_text: str) -> Tuple[FixingPoint, ...]:
     return tuple(out)
 
 
-def _parse_portfolio(path: Path) -> Portfolio:
+def _parse_portfolio(
+    path: Path,
+    asof_date: Optional[str] = None,
+    *,
+    conventions_xml: str = "",
+    model_day_counter: str = "A365F",
+) -> Portfolio:
     tree = ET.parse(path)
     root = tree.getroot()
     trades: List[Trade] = []
@@ -504,7 +518,13 @@ def _parse_portfolio(path: Path) -> Portfolio:
         cpty = _text(t, "./Envelope/CounterParty") or "UNKNOWN"
         ns = _text(t, "./Envelope/NettingSetId") or cpty
 
-        product = _parse_product_from_trade_xml(t, trade_type)
+        product = _parse_product_from_trade_xml(
+            t,
+            trade_type,
+            asof_date=asof_date,
+            conventions_xml=conventions_xml,
+            model_day_counter=model_day_counter,
+        )
         additional: Dict[str, str] = {}
         for af in t.findall("./Envelope/AdditionalFields/*"):
             additional[af.tag] = (af.text or "").strip()
@@ -533,7 +553,171 @@ def _parse_portfolio(path: Path) -> Portfolio:
     return Portfolio(trades=tuple(trades), source_meta=SourceMeta(origin="file", path=str(path)))
 
 
-def _parse_product_from_trade_xml(trade: ET.Element, trade_type: str):
+def _fx_forward_payment_date(
+    trade: ET.Element,
+    value_date: Optional[str],
+    bought_ccy: str,
+    sold_ccy: str,
+    conventions_xml: str,
+) -> Optional[str]:
+    """Resolve the FX-forward payment date using ORE's pair calendar convention."""
+    if not value_date:
+        return value_date
+
+    data = trade.find("./FxForwardData")
+    settlement_data = data.find("./SettlementData") if data is not None else None
+    if settlement_data is None:
+        settlement_data = ET.Element("SettlementData")
+    explicit_date = (settlement_data.findtext("./Date") or "").strip()
+    if explicit_date:
+        return _normalize_date(explicit_date)
+
+    settlement = ((data.findtext("./Settlement") if data is not None else None) or "Physical").strip().upper()
+    fx_index = (settlement_data.findtext("./FXIndex") or "").strip()
+    if settlement == "CASH" and not fx_index:
+        # ORE retains the contractual value date for a cash trade without a fixing index.
+        return _normalize_date(value_date)
+
+    convention_node = None
+    if conventions_xml.strip():
+        try:
+            root = ET.fromstring(conventions_xml)
+            fx_nodes = root.findall("./FX")
+            pair = f"{bought_ccy.upper()}-{sold_ccy.upper()}"
+            inverse_pair = f"{sold_ccy.upper()}-{bought_ccy.upper()}"
+            wanted_ids = []
+            if fx_index:
+                wanted_ids.append(fx_index.upper())
+            wanted_ids.extend((f"FX-GENERIC-{bought_ccy.upper()}-{sold_ccy.upper()}",
+                               f"FX-GENERIC-{sold_ccy.upper()}-{bought_ccy.upper()}",
+                               f"{pair}-FX-CONVENTIONS", f"{inverse_pair}-FX-CONVENTIONS"))
+            by_id = {(node.findtext("./Id") or "").strip().upper(): node for node in fx_nodes}
+            convention_node = next((by_id[key] for key in wanted_ids if key in by_id), None)
+            if convention_node is None:
+                for node in fx_nodes:
+                    source = (node.findtext("./SourceCurrency") or "").strip().upper()
+                    target = (node.findtext("./TargetCurrency") or "").strip().upper()
+                    node_id = (node.findtext("./Id") or "").strip().upper()
+                    # Prefer a named pair convention, as ORE's getFxConvention() does,
+                    # before its market-data index conventions.
+                    if {source, target} == {bought_ccy.upper(), sold_ccy.upper()} and node_id.endswith("-FX-CONVENTIONS"):
+                        convention_node = node
+                        break
+        except ET.ParseError:
+            convention_node = None
+
+    try:
+        import QuantLib as ql
+    except Exception:
+        # Keep loader use possible without QuantLib. Weekend following is the only
+        # safe fallback; full holiday and lag rules require the ORE-compatible calendar.
+        day = _to_dt(value_date).date()
+        while day.weekday() >= 5:
+            from datetime import timedelta
+            day += timedelta(days=1)
+        return day.isoformat()
+
+    spot_days = 2
+    advance_calendar = f"{bought_ccy},{sold_ccy}"
+    if convention_node is not None:
+        try:
+            spot_days = int((convention_node.findtext("./SpotDays") or "2").strip())
+        except ValueError:
+            spot_days = 2
+        advance_calendar = (convention_node.findtext("./AdvanceCalendar") or advance_calendar).strip()
+
+    rules = settlement_data.find("./Rules")
+    payment_lag = (rules.findtext("./PaymentLag") or "").strip() if rules is not None else ""
+    payment_calendar = (rules.findtext("./PaymentCalendar") or "").strip() if rules is not None else ""
+    payment_convention = (rules.findtext("./PaymentConvention") or "").strip() if rules is not None else ""
+    lag_text = payment_lag or f"{spot_days}D"
+    calendar_text = payment_calendar or advance_calendar
+    bdc_text = payment_convention or "Following"
+
+    def calendar_for_name(name: str):
+        key = name.strip().upper()
+        if key in {"TARGET", "TGT", "EUTA", "EUR"}:
+            return ql.TARGET()
+        if key in {"US", "USD", "US-SET", "USNY", "UNITEDSTATES"}:
+            return ql.UnitedStates(ql.UnitedStates.Settlement)
+        if key in {"UK", "GB", "GBP", "GBLO", "UNITEDKINGDOM"}:
+            return ql.UnitedKingdom(ql.UnitedKingdom.Settlement)
+        if key in {"DE", "DEU", "FRA", "GERMANY"}:
+            return ql.Germany(ql.Germany.Settlement)
+        if key in {"JP", "JPN", "JPY", "JAPAN"}:
+            return ql.Japan()
+        if key in {"CH", "CHF", "SWITZERLAND"}:
+            return ql.Switzerland()
+        if key in {"CA", "CAN", "CAD", "CANADA"}:
+            return ql.Canada()
+        if key in {"AU", "AUS", "AUD", "AUSTRALIA"}:
+            return ql.Australia()
+        if key in {"NULLCALENDAR", "NULL"}:
+            return ql.NullCalendar()
+        if key == "WEEKENDSONLY":
+            return ql.WeekendsOnly()
+        calendar_type = getattr(ql, name.strip(), None)
+        if calendar_type is None:
+            raise ValueError(f"unsupported ORE calendar '{name}'")
+        return calendar_type()
+
+    calendar_names = [part.strip() for part in re.split(r"[,()]", calendar_text) if part.strip()]
+    rule = ql.JoinBusinessDays if "JoinBusinessDays" in calendar_text else ql.JoinHolidays
+    calendar_names = [name for name in calendar_names if name not in {"JoinHolidays", "JoinBusinessDays"}]
+    if not calendar_names:
+        calendar_names = ["TARGET"]
+    calendar = calendar_for_name(calendar_names[0])
+    for name in calendar_names[1:]:
+        calendar = ql.JointCalendar(calendar, calendar_for_name(name), rule)
+
+    lag_match = re.fullmatch(r"\s*(\d+)\s*([DWMY])?\s*", lag_text.upper())
+    if lag_match is None:
+        raise ValidationError(f"Unsupported FX-forward payment lag '{lag_text}'.")
+    amount = int(lag_match.group(1))
+    unit = {"D": ql.Days, "W": ql.Weeks, "M": ql.Months, "Y": ql.Years}.get(lag_match.group(2) or "D", ql.Days)
+    bdc = {
+        "F": ql.Following,
+        "FOLLOWING": ql.Following,
+        "MF": ql.ModifiedFollowing,
+        "MODIFIEDFOLLOWING": ql.ModifiedFollowing,
+        "P": ql.Preceding,
+        "PRECEDING": ql.Preceding,
+        "U": ql.Unadjusted,
+        "UNADJUSTED": ql.Unadjusted,
+    }.get(bdc_text.replace(" ", "").upper(), ql.Following)
+    start = _to_dt(value_date).date()
+    ql_start = ql.Date(start.day, start.month, start.year)
+    ql_payment = calendar.advance(ql_start, amount, unit, bdc)
+    return f"{int(ql_payment.year()):04d}-{int(ql_payment.month()):02d}-{int(ql_payment.dayOfMonth()):02d}"
+
+
+def _maturity_years_for_day_counter(start: Optional[str], end: Optional[str], day_counter: str) -> float:
+    if end is None:
+        return 1.0
+    if start is None:
+        today = datetime.now(timezone.utc).replace(tzinfo=None)
+        return max(((_to_dt(end) - today).days) / 365.0, 0.0)
+    normalized = str(day_counter or "A365F").strip().upper().replace(" ", "")
+    if normalized in {"A360", "ACTUAL/360", "ACT/360"}:
+        return max((_to_dt(end) - _to_dt(start)).days / 360.0, 0.0)
+    from pythonore.io.ore_snapshot import _year_fraction_from_day_counter
+    try:
+        return max(float(_year_fraction_from_day_counter(start, end, day_counter)), 0.0)
+    except ValueError:
+        # A365 is the ORE simulation default and is normalized to Actual/365 Fixed.
+        if normalized in {"A365", "A365F", "ACTUAL/365(FIXED)", "ACT/365(FIXED)"}:
+            return max((_to_dt(end) - _to_dt(start)).days / 365.0, 0.0)
+        raise
+
+
+def _parse_product_from_trade_xml(
+    trade: ET.Element,
+    trade_type: str,
+    *,
+    asof_date: Optional[str] = None,
+    conventions_xml: str = "",
+    model_day_counter: str = "A365F",
+):
     if trade_type == "Swap":
         fixed_leg = None
         float_leg = None
@@ -668,14 +852,17 @@ def _parse_product_from_trade_xml(trade: ET.Element, trade_type: str):
         sold_amt = float(_text(trade, ".//FxForwardData/SoldAmount") or 0.0)
         pair = f"{bought_ccy}{sold_ccy}"
         strike = sold_amt / bought_amt if bought_amt else 1.0
-        maturity = _maturity_years(None, _text(trade, ".//FxForwardData/ValueDate"))
+        value_date = _text(trade, ".//FxForwardData/ValueDate")
+        payment_date = _fx_forward_payment_date(trade, value_date, bought_ccy, sold_ccy, conventions_xml)
+        maturity = _maturity_years_for_day_counter(asof_date, payment_date, model_day_counter)
         return FXForward(
             pair=pair,
             notional=abs(bought_amt),
             strike=strike,
-            maturity_years=max(maturity, 1.0),
+            maturity_years=max(maturity, 1.0 / 365.25),
             buy_base=True,
             value_date=_normalize_date(_text(trade, ".//FxForwardData/ValueDate") or "") if _text(trade, ".//FxForwardData/ValueDate") else None,
+            payment_date=_normalize_date(payment_date) if payment_date else None,
         )
 
     if trade_type == "CapFloor":

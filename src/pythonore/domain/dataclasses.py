@@ -152,6 +152,7 @@ class FXForward(Product):
     maturity_years: float
     buy_base: bool = True
     value_date: Optional[str] = None
+    payment_date: Optional[str] = None
     product_type: ProductType = field(init=False, default="FXForward")
 
     def __post_init__(self) -> None:
@@ -163,6 +164,8 @@ class FXForward(Product):
             raise ValueError("FXForward.maturity_years must be > 0")
         if self.value_date is not None:
             _validate_date_like(self.value_date, "FXForward.value_date")
+        if self.payment_date is not None:
+            _validate_date_like(self.payment_date, "FXForward.payment_date")
 
 
 @dataclass(frozen=True)
@@ -839,7 +842,13 @@ def _parse_product(data: Dict[str, Any]) -> ProductSpec:
             }
         )
     if t == "FXForward":
-        return FXForward(**{k: data[k] for k in ("pair", "notional", "strike", "maturity_years", "buy_base", "value_date") if k in data})
+        return FXForward(
+            **{
+                k: data[k]
+                for k in ("pair", "notional", "strike", "maturity_years", "buy_base", "value_date", "payment_date")
+                if k in data
+            }
+        )
     if t == "EuropeanOption":
         return EuropeanOption(**{k: data[k] for k in ("underlying", "kind", "strike", "notional", "maturity_years") if k in data})
     if t == "EquityOption":
