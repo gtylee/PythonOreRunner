@@ -269,6 +269,7 @@ def _write_markdown_summary(path: Path, summary: dict[str, object]) -> None:
     lines.append("- `ore_output` uses ORE-built market curves to isolate pricing and exposure differences.")
     lines.append("- Both curve modes compare signed XVA sensitivities by factor and tenor; `raw_quotes` also exposes curve-build differences.")
     lines.append("- EPE/ENE points are aligned by model time within three days; missing dates fail coverage.")
+    lines.append("- At t0, EPE/ENE use the Python netting-set NPV; later points use MPOR closeout exposures.")
     lines.append("- XVA passes require each pathwise estimator to reproduce its report within its Monte Carlo band, then compare the paired difference.")
     lines.append("")
     lines.append("## Results")
@@ -563,7 +564,14 @@ def _align_profile_dates(py_dates, py_times, ore_profile, tolerance_days: float 
     return matches, unmatched_python, sorted(unmatched_ore)
 
 
-def _compare_netting_profiles(result, output_dir: Path, abs_tol: float, rel_tol: float):
+def _compare_netting_profiles(
+    result,
+    output_dir: Path,
+    abs_tol: float,
+    rel_tol: float,
+    *,
+    t0_npv_by_netting_set: dict[str, float] | None = None,
+):
     ore_profiles = _read_ore_netting_profiles(output_dir)
     pointwise = []
     coverage = {}
@@ -592,7 +600,23 @@ def _compare_netting_profiles(result, output_dir: Path, abs_tol: float, rel_tol:
             ore_row = ore_profile[match["ore_date"]]
             if ore_row is None or index >= len(py_epe) or index >= len(py_ene):
                 continue
-            for metric, py_value in (("epe", float(py_epe[index])), ("ene", float(py_ene[index]))):
+            python_basis = "closeout_profile"
+            python_epe = float(py_epe[index])
+            python_ene = float(py_ene[index])
+            if (
+                t0_npv_by_netting_set is not None
+                and netting_set in t0_npv_by_netting_set
+                and abs(float(match["python_time"] or 0.0)) <= 1.0e-12
+                and abs(float(ore_row["time"])) <= 1.0e-12
+            ):
+                # ORE reports the current netting-set PV at t0. The first
+                # simulated closeout point is t0 + MPOR, so comparing it with
+                # ORE's t0 row mixes two different exposure dates.
+                t0_npv = float(t0_npv_by_netting_set[netting_set])
+                python_epe = max(t0_npv, 0.0)
+                python_ene = max(-t0_npv, 0.0)
+                python_basis = "t0_netting_set_npv"
+            for metric, py_value in (("epe", python_epe), ("ene", python_ene)):
                 ore_value = float(ore_row[metric])
                 diff = py_value - ore_value
                 tolerance = float(abs_tol) + float(rel_tol) * abs(ore_value)
@@ -606,6 +630,7 @@ def _compare_netting_profiles(result, output_dir: Path, abs_tol: float, rel_tol:
                     "metric": metric.upper(),
                     "ore": ore_value,
                     "python": py_value,
+                    "python_basis": python_basis,
                     "signed_diff": diff,
                     "abs_diff": abs(diff),
                     "tolerance": tolerance,
@@ -853,12 +878,21 @@ def _run_native_ore_case(
         trade_id: float(payload.get("npv_mean", [0.0])[0])
         for trade_id, payload in result.cubes.get("npv_cube").payload.items()
     } if result.cubes.get("npv_cube") else {}
+    py_npv_by_netting_set: dict[str, float] = {}
+    for trade in snap.portfolio.trades:
+        trade_id = str(trade.trade_id)
+        netting_set = str(trade.netting_set or "").strip()
+        if trade_id in py_npv_by_trade and netting_set:
+            py_npv_by_netting_set[netting_set] = (
+                py_npv_by_netting_set.get(netting_set, 0.0) + py_npv_by_trade[trade_id]
+            )
     ore_pv = float(ore_npv["total"])
     profile_comparison = _compare_netting_profiles(
         result,
         output_dir,
         abs_tol=profile_abs_tol,
         rel_tol=profile_rel_tol,
+        t0_npv_by_netting_set=py_npv_by_netting_set,
     )
     paired_xva = _paired_xva_uncertainty(snap, result, adapter, output_dir)
     sensitivity_results = {}
