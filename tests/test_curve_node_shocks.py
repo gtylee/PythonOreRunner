@@ -28,6 +28,6 @@ def test_zero_rate_shock_interpolates_the_bump_without_rebuilding_base_curve():
         _nonlinear_discount_curve, [1.0, 5.0], [shift, 0.0]
     )
 
-    # At 3Y the zero-rate shock is halfway between the 1Y and 5Y buckets.
-    expected = _nonlinear_discount_curve(3.0) * math.exp(-3.0 * shift * 0.5)
+    # The 3Y log-discount shock is halfway between -1Y * 1bp and 5Y * 0bp.
+    expected = _nonlinear_discount_curve(3.0) * math.exp(-shift * 0.5)
     assert shocked(3.0) == pytest.approx(expected, rel=0.0, abs=1.0e-14)
