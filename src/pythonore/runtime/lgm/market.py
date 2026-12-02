@@ -437,14 +437,6 @@ def _build_zero_rate_shocked_curve(
     times = times[order]
     shifts = shifts[order]
 
-    shocked_node_logs = np.log(
-        np.clip(
-            np.asarray([float(base_curve(float(t))) for t in times], dtype=float)
-            * np.exp(-times * shifts),
-            1.0e-18,
-            None,
-        )
-    )
     scalar_cache: Dict[float, float] = {}
 
     def shocked_curve(t: float) -> float:
@@ -455,18 +447,18 @@ def _build_zero_rate_shocked_curve(
         if tt <= 1.0e-12:
             return 1.0
         if tt <= times[0]:
-            base_df = float(base_curve(tt))
-            out = float(base_df * np.exp(-shifts[0] * tt))
-            scalar_cache[tt] = out
-            return out
-        if tt >= times[-1]:
-            base_df = float(base_curve(tt))
-            out = float(base_df * np.exp(-shifts[-1] * tt))
-            scalar_cache[tt] = out
-            return out
+            zero_rate_shift = float(shifts[0])
+        elif tt >= times[-1]:
+            zero_rate_shift = float(shifts[-1])
+        else:
+            zero_rate_shift = float(irs_utils.interpolate_linear_flat(tt, times, shifts))
 
-        shocked_log_df = float(irs_utils.interpolate_linear_flat(tt, times, shocked_node_logs))
-        out = float(np.exp(shocked_log_df))
+        # Keep the calibrated curve intact and apply only the interpolated
+        # zero-rate shock. Interpolating shocked discount factors between the
+        # sparse sensitivity tenors would replace the original curve shape
+        # between those tenors, making each risk bump include an unintended
+        # curve rebuild.
+        out = float(base_curve(tt) * np.exp(-tt * zero_rate_shift))
         scalar_cache[tt] = out
         return out
 

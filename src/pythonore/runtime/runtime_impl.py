@@ -8354,54 +8354,7 @@ def _build_zero_rate_shocked_curve(
     node_times: Sequence[float],
     node_shifts: Sequence[float],
 ) -> Callable[[float], float]:
-    from pythonore.compute import irs_xva_utils as irs_utils
-
-    times = np.asarray([float(x) for x in node_times], dtype=float)
-    shifts = np.asarray([float(x) for x in node_shifts], dtype=float)
-    if times.size == 0 or times.size != shifts.size:
-        return base_curve
-    order = np.argsort(times)
-    times = times[order]
-    shifts = shifts[order]
-
-    shocked_node_logs = np.log(
-        np.clip(
-            np.asarray([float(base_curve(float(t))) for t in times], dtype=float)
-            * np.exp(-times * shifts),
-            1.0e-18,
-            None,
-        )
-    )
-    scalar_cache: Dict[float, float] = {}
-
-    def shocked_curve(t: float) -> float:
-        tt = max(float(t), 0.0)
-        cached = scalar_cache.get(tt)
-        if cached is not None:
-            return cached
-        if tt <= 1.0e-12:
-            return 1.0
-
-        # ORE curve configs in the benchmark cases use Discount + LogLinear.
-        # Apply the node shocks at the bucket tenors, then interpolate the
-        # shocked discount factors in log-discount space between nodes.
-        if tt <= times[0]:
-            base_df = float(base_curve(tt))
-            out = float(base_df * np.exp(-shifts[0] * tt))
-            scalar_cache[tt] = out
-            return out
-        if tt >= times[-1]:
-            base_df = float(base_curve(tt))
-            out = float(base_df * np.exp(-shifts[-1] * tt))
-            scalar_cache[tt] = out
-            return out
-
-        shocked_log_df = float(irs_utils.interpolate_linear_flat(tt, times, shocked_node_logs))
-        out = float(np.exp(shocked_log_df))
-        scalar_cache[tt] = out
-        return out
-
-    return shocked_curve
+    return lgm_market._build_zero_rate_shocked_curve(base_curve, node_times, node_shifts)
 
 
 def _apply_curve_node_shocks(
