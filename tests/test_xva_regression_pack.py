@@ -4,7 +4,7 @@ import csv
 from pathlib import Path
 from types import SimpleNamespace
 
-from run_xva_regression_pack import _compare_netting_profiles
+from run_xva_regression_pack import _compare_netting_profiles, _xva_uncertainty_summary
 
 
 def test_netting_profile_comparison_uses_t0_npv_before_mpor_closeout(tmp_path: Path):
@@ -45,3 +45,26 @@ def test_netting_profile_comparison_uses_t0_npv_before_mpor_closeout(tmp_path: P
         "closeout_profile",
     ]
     assert all(point["pass"] for point in points)
+
+
+def test_xva_uncertainty_keeps_direct_paths_paired_when_correlation_is_strong():
+    ore_paths = [1.0, 2.0, 3.0, 4.0]
+    python_paths = [1.1, 1.9, 3.2, 3.8]
+
+    result = _xva_uncertainty_summary(ore_paths, python_paths, pairing_requested=True)
+
+    assert result["uncertainty_method"] == "paired"
+    assert result["paired_paths"] == 4
+    assert result["pathwise_sample_correlation"] > 0.9
+
+
+def test_xva_uncertainty_downgrades_unmatched_paths_to_independent_error():
+    ore_paths = [1.0, 2.0, 3.0, 4.0]
+    python_paths = [4.0, 1.0, 4.0, 1.0]
+
+    result = _xva_uncertainty_summary(ore_paths, python_paths, pairing_requested=True)
+
+    assert result["uncertainty_method"] == "unpaired"
+    assert result["paired_paths"] == 0
+    assert result["pathwise_sample_correlation"] < 0.5
+    assert result["unpaired_difference_standard_error"] != result["paired_difference_standard_error"]

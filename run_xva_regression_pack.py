@@ -31,6 +31,7 @@ from pythonore.workflows.ore_snapshot_cli import _simulate_with_fixing_grid
 from native_xva_interface import XVALoader, XVAEngine, PythonLgmAdapter
 from pythonore.mapping.mapper import map_snapshot
 from pythonore.runtime.sensitivity import OreSnapshotPythonLgmSensitivityComparator
+from pythonore.runtime.exceptions import EngineRunError
 from py_ore_tools.irs_xva_utils import (
     compute_realized_float_coupons,
     compute_xva_from_exposure_profile,
@@ -262,7 +263,7 @@ def _write_markdown_summary(path: Path, summary: dict[str, object]) -> None:
         f"- Exposure profile: `€{thresholds.get('profile_abs_tol', 0.0):g} + "
         f"{thresholds.get('profile_rel_tol', 0.0):.2%}`"
     )
-    lines.append(f"- XVA paired 95% band: `€{thresholds.get('xva_abs_tol', 0.0):g}` currency floor")
+    lines.append(f"- XVA 95% band: `€{thresholds.get('xva_abs_tol', 0.0):g}` currency floor")
     lines.append("")
     lines.append("## Comparison method")
     lines.append("")
@@ -270,12 +271,14 @@ def _write_markdown_summary(path: Path, summary: dict[str, object]) -> None:
     lines.append("- Both curve modes compare signed XVA sensitivities by factor and tenor; `raw_quotes` also exposes curve-build differences.")
     lines.append("- EPE/ENE points are aligned by model time within three days; missing dates fail coverage.")
     lines.append("- At t0, EPE/ENE use the Python netting-set NPV; later points use MPOR closeout exposures.")
-    lines.append("- XVA passes require each pathwise estimator to reproduce its report within its Monte Carlo band, then compare the paired difference.")
+    lines.append("- Base-currency IR-only ORE cases use direct Sobol paths when supported; other books keep the bridge/FX generator.")
+    lines.append("- XVA uncertainty is labeled paired only when direct-path XVA contributions have at least 0.5 sample correlation; otherwise the report uses independent standard errors.")
+    lines.append("- XVA passes require pathwise estimates to reproduce their reports within their Monte Carlo bands, then compare the estimate difference using the labeled uncertainty method.")
     lines.append("")
     lines.append("## Results")
     lines.append("")
-    lines.append("| Case | Curves | Total NPV abs diff | Trade NPV pass / max diff | Dated EPE/ENE | Signed risk | CVA | DVA | FBA | FCA | Pass |")
-    lines.append("|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---|")
+    lines.append("| Case | Curves | RNG | XVA uncertainty | Total NPV abs diff | Trade NPV pass / max diff | Dated EPE/ENE | Signed risk | CVA | DVA | FBA | FCA | Pass |")
+    lines.append("|---|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---|")
     for row in rows:
         profile_points = int(row.get("netting_profile_points", 0) or 0)
         profile_pass = int(row.get("netting_profile_points_pass", 0) or 0)
@@ -286,12 +289,19 @@ def _write_markdown_summary(path: Path, summary: dict[str, object]) -> None:
         trade_pass = sum(bool(item.get("pass")) for item in trade_rows)
         trade_max_diff = max((float(item.get("abs_diff", 0.0)) for item in trade_rows), default=0.0)
         trade_text = f"{trade_pass}/{len(trade_rows)}; €{trade_max_diff:,.2f} max"
+        uncertainty_modes = sorted({
+            str(item.get("uncertainty_method"))
+            for item in dict(row.get("paired_xva_uncertainty", {})).values()
+            if item.get("uncertainty_method")
+        })
+        uncertainty_text = ", ".join(uncertainty_modes) if uncertainty_modes else "n/a"
         metric_text = {
             metric: f"{_fmt_pct(row.get(f'{metric}_rel_diff'))} {'✓' if row.get(f'pass_{metric}') else '✗'}"
             for metric in ("cva", "dva", "fba", "fca")
         }
         lines.append(
             f"| `{row['case']}` | `{row.get('curve_source', 'raw_quotes')}` | "
+            f"`{row.get('python_lgm_rng_mode', 'n/a')}` | {uncertainty_text} | "
             f"€{float(row.get('t0_npv_abs_diff', 0.0) or 0.0):,.2f} | {trade_text} | "
             f"{profile_pass}/{profile_points} | {risk_text} | {metric_text['cva']} | "
             f"{metric_text['dva']} | {metric_text['fba']} | {metric_text['fca']} | "
@@ -669,8 +679,57 @@ def _read_ore_netcube_paths(output_dir: Path, netting_set: str) -> dict[str, np.
     }
 
 
-def _paired_xva_uncertainty(snapshot, result, adapter, output_dir: Path) -> dict[str, dict[str, object]]:
-    """Estimate paired-path uncertainty from ORE netcube and Python exposure paths."""
+def _xva_uncertainty_summary(
+    ore_path_values: np.ndarray,
+    python_path_values: np.ndarray,
+    *,
+    pairing_requested: bool,
+) -> dict[str, object]:
+    """Summarize paired or independent pathwise uncertainty for one XVA metric."""
+    ore_values = np.asarray(ore_path_values, dtype=float).reshape(-1)
+    python_values = np.asarray(python_path_values, dtype=float).reshape(-1)
+    if ore_values.size != python_values.size or ore_values.size == 0:
+        raise ValueError("ORE and Python XVA path arrays must be non-empty and have equal length")
+
+    n = int(ore_values.size)
+    ore_se = float(np.std(ore_values, ddof=1) / np.sqrt(n)) if n > 1 else 0.0
+    python_se = float(np.std(python_values, ddof=1) / np.sqrt(n)) if n > 1 else 0.0
+    difference = python_values - ore_values
+    paired_se = float(np.std(difference, ddof=1) / np.sqrt(n)) if n > 1 else 0.0
+    correlation: float | None = None
+    if n > 1 and float(np.std(ore_values)) > 0.0 and float(np.std(python_values)) > 0.0:
+        correlation = float(np.corrcoef(ore_values, python_values)[0, 1])
+        if not np.isfinite(correlation):
+            correlation = None
+
+    # The current deterministic Sobol bridge run does not preserve ORE sample
+    # order. Do not present its path-index difference as a paired estimate.
+    # Direct ORE Sobol paths are only accepted as paired when their realized
+    # metric contributions also show material positive pathwise correlation.
+    paired = bool(pairing_requested and correlation is not None and correlation >= 0.5)
+    method = "paired" if paired else "unpaired"
+    return {
+        "uncertainty_method": method,
+        "pathwise_sample_correlation": correlation,
+        "paired_paths": n if paired else 0,
+        "paired_difference_mean": float(np.mean(difference)),
+        "paired_difference_standard_error": paired_se,
+        "paired_difference_95ci": [
+            float(np.mean(difference) - 1.96 * paired_se),
+            float(np.mean(difference) + 1.96 * paired_se),
+        ],
+        "unpaired_difference_standard_error": float(np.hypot(ore_se, python_se)),
+        "ore_pathwise_estimate": float(np.mean(ore_values)),
+        "ore_pathwise_standard_error": ore_se,
+        "python_pathwise_estimate": float(np.mean(python_values)),
+        "python_pathwise_standard_error": python_se,
+    }
+
+
+def _paired_xva_uncertainty(
+    snapshot, result, adapter, output_dir: Path, *, pairing_requested: bool
+) -> dict[str, dict[str, object]]:
+    """Estimate pathwise XVA uncertainty, retaining pairing only when verified."""
     if not result.cubes.get("exposure_cube"):
         return {}
     exposure_cube = result.cubes["exposure_cube"].payload
@@ -819,19 +878,9 @@ def _paired_xva_uncertainty(snapshot, result, adapter, output_dir: Path) -> dict
             continue
         ore_paths = sum((pair[0] for pair in arrays), np.zeros_like(arrays[0][0]))
         py_paths = sum((pair[1] for pair in arrays), np.zeros_like(arrays[0][1]))
-        difference = py_paths - ore_paths
-        n = int(difference.size)
-        se = float(np.std(difference, ddof=1) / np.sqrt(n)) if n > 1 else 0.0
-        out[metric] = {
-            "paired_paths": n,
-            "paired_difference_mean": float(np.mean(difference)),
-            "paired_difference_standard_error": se,
-            "paired_difference_95ci": [float(np.mean(difference) - 1.96 * se), float(np.mean(difference) + 1.96 * se)],
-            "ore_pathwise_estimate": float(np.mean(ore_paths)),
-            "ore_pathwise_standard_error": float(np.std(ore_paths, ddof=1) / np.sqrt(n)) if n > 1 else 0.0,
-            "python_pathwise_estimate": float(np.mean(py_paths)),
-            "python_pathwise_standard_error": float(np.std(py_paths, ddof=1) / np.sqrt(n)) if n > 1 else 0.0,
-        }
+        out[metric] = _xva_uncertainty_summary(
+            ore_paths, py_paths, pairing_requested=pairing_requested
+        )
     return out
 
 
@@ -850,6 +899,16 @@ def _run_native_ore_case(
     snap = XVALoader.from_files(str(input_dir), ore_file=ore_xml_path.name)
     output_dir = (input_dir.parent / snap.config.params.get("outputPath", "Output")).resolve()
     requested_metrics = tuple(snap.config.analytics)
+    adapter = PythonLgmAdapter(fallback_to_swig=False)
+    rng_mode = "ore_sobol_direct"
+    rng_fallback_reason = None
+    adapter._ensure_py_lgm_imports()
+    try:
+        direct_inputs = adapter._extract_inputs(snap, map_snapshot(snap))
+        PythonLgmAdapter._validate_ore_sobol_direct_scope(snap, direct_inputs)
+    except EngineRunError as exc:
+        rng_mode = "ore_sobol_bridge"
+        rng_fallback_reason = str(exc)
     snap = replace(
         snap,
         config=replace(
@@ -858,14 +917,13 @@ def _run_native_ore_case(
             num_paths=paths,
             params={
                 **snap.config.params,
-                "python.lgm_rng_mode": "ore_sobol_bridge",
+                "python.lgm_rng_mode": rng_mode,
                 "python.curve_fit_mode": "ore_fit",
                 "python.use_ore_output_curves": "Y" if curve_source == "ore_output" else "N",
                 "python.store_npv_cube_paths": "Y",
             },
         ),
     )
-    adapter = PythonLgmAdapter(fallback_to_swig=False)
     result = XVAEngine(adapter=adapter).create_session(snap).run(return_cubes=True)
     ore_xva = _read_ore_xva_row(output_dir)
     ore_npv = _read_ore_npv_summary(output_dir)
@@ -894,7 +952,9 @@ def _run_native_ore_case(
         rel_tol=profile_rel_tol,
         t0_npv_by_netting_set=py_npv_by_netting_set,
     )
-    paired_xva = _paired_xva_uncertainty(snap, result, adapter, output_dir)
+    paired_xva = _paired_xva_uncertainty(
+        snap, result, adapter, output_dir, pairing_requested=(rng_mode == "ore_sobol_direct")
+    )
     sensitivity_results = {}
     risk_comparison = []
     unmatched_risk_factors = []
@@ -945,6 +1005,8 @@ def _run_native_ore_case(
         "domestic_ccy": snap.config.base_currency,
         "paths": paths,
         "seed": seed,
+        "python_lgm_rng_mode": rng_mode,
+        "rng_fallback_reason": rng_fallback_reason,
         "ore_cva": float(ore_xva.get("CVA", 0.0)),
         "py_cva": float(result.xva_by_metric.get("CVA", 0.0)),
         "cva_rel_diff": _safe_rel(float(result.xva_by_metric.get("CVA", 0.0)), float(ore_xva.get("CVA", 0.0))),
@@ -1106,16 +1168,31 @@ def main() -> None:
                             paired["python_report_alignment_limit"] = python_alignment_limit
                             paired["ore_report_aligned"] = ore_pathwise_gap <= ore_alignment_limit
                             paired["python_report_aligned"] = python_pathwise_gap <= python_alignment_limit
-                            paired["paired_uncertainty_valid"] = bool(
+                            reports_aligned = bool(
                                 paired["ore_report_aligned"] and paired["python_report_aligned"]
+                            )
+                            paired["paired_uncertainty_valid"] = bool(
+                                paired.get("uncertainty_method") == "paired" and reports_aligned
+                            )
+                            paired["unpaired_uncertainty_valid"] = bool(
+                                paired.get("uncertainty_method") == "unpaired" and reports_aligned
                             )
                         else:
                             paired = None
-                        row[f"pass_{metric}"] = bool(
-                            paired is not None
-                            and paired.get("paired_uncertainty_valid", False)
-                            and xva_diff <= 1.96 * float(paired["paired_difference_standard_error"]) + args.xva_abs_tol
-                        )
+                        if paired is None:
+                            row[f"pass_{metric}"] = False
+                        elif paired.get("uncertainty_method") == "paired":
+                            row[f"pass_{metric}"] = bool(
+                                paired.get("paired_uncertainty_valid", False)
+                                and xva_diff <= 1.96 * float(paired["paired_difference_standard_error"])
+                                + args.xva_abs_tol
+                            )
+                        else:
+                            row[f"pass_{metric}"] = bool(
+                                paired.get("unpaired_uncertainty_valid", False)
+                                and xva_diff <= 1.96 * float(paired["unpaired_difference_standard_error"])
+                                + args.xva_abs_tol
+                            )
                     else:
                         row[f"pass_{metric}"] = bool(float(row.get(f"{metric}_rel_diff", 0.0) or 0.0) <= threshold)
                 row["pass_all"] = bool(
