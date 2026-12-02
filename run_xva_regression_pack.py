@@ -272,16 +272,19 @@ def _write_markdown_summary(path: Path, summary: dict[str, object]) -> None:
     lines.append("- EPE/ENE points are aligned by model time within three days; missing dates fail coverage.")
     lines.append("- At t0, EPE/ENE use the Python netting-set NPV; later points use MPOR closeout exposures.")
     lines.append("- Base-currency IR-only ORE cases use direct Sobol paths when supported; other books keep the bridge/FX generator.")
+    lines.append("- Exposure points include per-date pathwise uncertainty diagnostics; hard pass flags continue to use the configured currency tolerance.")
     lines.append("- XVA uncertainty is labeled paired only when direct-path XVA contributions have at least 0.5 sample correlation; otherwise the report uses independent standard errors.")
     lines.append("- XVA passes require pathwise estimates to reproduce their reports within their Monte Carlo bands, then compare the estimate difference using the labeled uncertainty method.")
     lines.append("")
     lines.append("## Results")
     lines.append("")
-    lines.append("| Case | Curves | RNG | XVA uncertainty | Total NPV abs diff | Trade NPV pass / max diff | Dated EPE/ENE | Signed risk | CVA | DVA | FBA | FCA | Pass |")
+    lines.append("| Case | Curves | RNG | XVA uncertainty | Total NPV abs diff | Trade NPV pass / max diff | EPE/ENE tolerance; MC-consistent | Signed risk | CVA | DVA | FBA | FCA | Pass |")
     lines.append("|---|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---|")
     for row in rows:
         profile_points = int(row.get("netting_profile_points", 0) or 0)
         profile_pass = int(row.get("netting_profile_points_pass", 0) or 0)
+        profile_mc_consistent = int(row.get("netting_profile_mc_consistent_points", 0) or 0)
+        profile_mc_diagnostics = int(row.get("netting_profile_mc_diagnostic_points", 0) or 0)
         risk_rows = list(row.get("risk_comparison", []))
         risk_pass = sum(bool(item.get("pass")) for item in risk_rows)
         risk_text = f"{risk_pass}/{len(risk_rows)}" if risk_rows else "n/a"
@@ -303,7 +306,8 @@ def _write_markdown_summary(path: Path, summary: dict[str, object]) -> None:
             f"| `{row['case']}` | `{row.get('curve_source', 'raw_quotes')}` | "
             f"`{row.get('python_lgm_rng_mode', 'n/a')}` | {uncertainty_text} | "
             f"€{float(row.get('t0_npv_abs_diff', 0.0) or 0.0):,.2f} | {trade_text} | "
-            f"{profile_pass}/{profile_points} | {risk_text} | {metric_text['cva']} | "
+            f"{profile_pass}/{profile_points}; {profile_mc_consistent}/{profile_mc_diagnostics} MC-consistent | "
+            f"{risk_text} | {metric_text['cva']} | "
             f"{metric_text['dva']} | {metric_text['fba']} | {metric_text['fca']} | "
             f"{'Yes' if row.get('pass_all') else 'No'} |"
         )
@@ -581,11 +585,14 @@ def _compare_netting_profiles(
     rel_tol: float,
     *,
     t0_npv_by_netting_set: dict[str, float] | None = None,
+    pairing_requested: bool = False,
 ):
     ore_profiles = _read_ore_netting_profiles(output_dir)
     pointwise = []
     coverage = {}
     py_profiles = result.exposure_profiles_by_netting_set
+    exposure_cube = getattr(result, "cubes", {}).get("exposure_cube")
+    py_exposure_payload = exposure_cube.payload if exposure_cube is not None else {}
     for netting_set in sorted(set(py_profiles) | set(ore_profiles)):
         py_profile = py_profiles.get(netting_set, {})
         py_dates = [str(value) for value in py_profile.get("dates", [])]
@@ -593,6 +600,10 @@ def _compare_netting_profiles(
         py_epe = py_profile.get("closeout_epe", [])
         py_ene = py_profile.get("closeout_ene", [])
         ore_profile = ore_profiles.get(netting_set, {})
+        ore_paths_by_date = _read_ore_netcube_paths(output_dir, netting_set)
+        py_paths = np.asarray(
+            py_exposure_payload.get(netting_set, {}).get("closeout_paths", []), dtype=float
+        )
         py_date_set = set(py_dates)
         ore_date_set = set(ore_profile)
         matches, unmatched_python, unmatched_ore = _align_profile_dates(py_dates, py_times, ore_profile)
@@ -630,7 +641,7 @@ def _compare_netting_profiles(
                 ore_value = float(ore_row[metric])
                 diff = py_value - ore_value
                 tolerance = float(abs_tol) + float(rel_tol) * abs(ore_value)
-                pointwise.append({
+                point = {
                     "netting_set_id": netting_set,
                     "date": match["ore_date"],
                     "ore_date": match["ore_date"],
@@ -645,7 +656,47 @@ def _compare_netting_profiles(
                     "abs_diff": abs(diff),
                     "tolerance": tolerance,
                     "pass": abs(diff) <= tolerance,
-                })
+                    "mc_consistent": None,
+                }
+                ore_path_values = ore_paths_by_date.get(str(match["ore_date"]))
+                if (
+                    python_basis == "closeout_profile"
+                    and py_paths.ndim == 2
+                    and index < py_paths.shape[0]
+                    and ore_path_values is not None
+                    and ore_path_values.size == py_paths.shape[1]
+                ):
+                    ore_exposure = (
+                        np.maximum(ore_path_values, 0.0)
+                        if metric == "epe"
+                        else np.maximum(-ore_path_values, 0.0)
+                    )
+                    python_exposure = (
+                        np.maximum(py_paths[index], 0.0)
+                        if metric == "epe"
+                        else np.maximum(-py_paths[index], 0.0)
+                    )
+                    uncertainty = _xva_uncertainty_summary(
+                        ore_exposure,
+                        python_exposure,
+                        pairing_requested=pairing_requested,
+                    )
+                    difference_se = (
+                        float(uncertainty["paired_difference_standard_error"])
+                        if uncertainty["uncertainty_method"] == "paired"
+                        else float(uncertainty["unpaired_difference_standard_error"])
+                    )
+                    point.update({
+                        "uncertainty_method": uncertainty["uncertainty_method"],
+                        "pathwise_sample_correlation": uncertainty["pathwise_sample_correlation"],
+                        "mc_difference_standard_error": difference_se,
+                        "mc_difference_95ci": [
+                            float(diff - 1.96 * difference_se),
+                            float(diff + 1.96 * difference_se),
+                        ],
+                        "mc_consistent": abs(diff) <= tolerance + 1.96 * difference_se,
+                    })
+                pointwise.append(point)
     return {
         "points": pointwise,
         "coverage_by_netting_set": coverage,
@@ -951,6 +1002,7 @@ def _run_native_ore_case(
         abs_tol=profile_abs_tol,
         rel_tol=profile_rel_tol,
         t0_npv_by_netting_set=py_npv_by_netting_set,
+        pairing_requested=(rng_mode == "ore_sobol_direct"),
     )
     paired_xva = _paired_xva_uncertainty(
         snap, result, adapter, output_dir, pairing_requested=(rng_mode == "ore_sobol_direct")
@@ -1036,6 +1088,12 @@ def _run_native_ore_case(
         "netting_profile_values_complete": len(profile_comparison["points"]) == int(profile_comparison["expected_point_count"]),
         "netting_profile_points": len(profile_comparison["points"]),
         "netting_profile_points_pass": sum(bool(point["pass"]) for point in profile_comparison["points"]),
+        "netting_profile_mc_consistent_points": sum(
+            bool(point.get("mc_consistent")) for point in profile_comparison["points"]
+        ),
+        "netting_profile_mc_diagnostic_points": sum(
+            point.get("mc_consistent") is not None for point in profile_comparison["points"]
+        ),
         "risk_comparison": risk_comparison,
         "risk_comparison_count": len(risk_comparison),
         "risk_metric_active": True,
