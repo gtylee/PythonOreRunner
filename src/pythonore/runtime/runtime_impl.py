@@ -3209,12 +3209,17 @@ class PythonLgmAdapter:
                     return ""
 
             def fit_configured_curve(curve_id: str, ccy: str) -> Dict[str, Any] | None:
-                # The configured reference-discounted bootstrap below currently
-                # implements TARGET EUR swap conventions. Other calendars need
-                # their own holiday and index conventions before using it.
-                if str(ccy).strip().upper() != "EUR":
-                    return None
+                # Configured multi-curve bootstrapping is currently implemented
+                # for EURIBOR and USD LIBOR. Keep USD support limited to the
+                # overnight discount and 3M projection curves whose QuantLib
+                # conventions are explicitly mapped below.
+                normalized_ccy = str(ccy).strip().upper()
                 normalized_id = str(curve_id or "").strip().upper()
+                if normalized_ccy == "USD":
+                    if normalized_id not in {"USD1D", "USD3M"}:
+                        return None
+                elif normalized_ccy != "EUR":
+                    return None
                 key = (str(ccy).strip().upper(), normalized_id)
                 if not normalized_id or normalized_id not in curve_nodes_by_id:
                     return None
@@ -3235,6 +3240,14 @@ class PythonLgmAdapter:
                 payload: Dict[str, Any] | None = None
                 reference_id = (curve_node.findtext("./DiscountCurve") or "").strip().upper()
                 reference_fit = fit_configured_curve(reference_id, ccy) if reference_id else None
+                ois_segment = next(
+                    (
+                        segment
+                        for segment in curve_node.findall("./Segments/Simple")
+                        if (segment.findtext("./Type") or "").strip().upper() == "OIS"
+                    ),
+                    None,
+                )
                 swap_segment = next(
                     (
                         segment
@@ -3243,48 +3256,80 @@ class PythonLgmAdapter:
                     ),
                     None,
                 )
+                if (
+                    normalized_ccy in {"EUR", "USD"}
+                    and ois_segment is not None
+                    and any("/1D/" in str(quote.get("key", "")).upper() for quote in curve_quotes)
+                ):
+                    try:
+                        payload = self._ore_snapshot_mod.fit_discount_curves_from_programmatic_quotes(
+                            snapshot.config.asof,
+                            curve_quotes,
+                            fit_method="ql_helper_eur_v1",
+                        ).get(str(ccy).upper())
+                    except Exception:
+                        payload = None
                 if reference_fit is not None and swap_segment is not None and conventions_root is not None:
-                    convention_id = (swap_segment.findtext("./Conventions") or "").strip()
-                    convention = next(
-                        (
-                            item
-                            for item in conventions_root.findall("./Swap")
-                            if (item.findtext("./Id") or "").strip() == convention_id
-                        ),
-                        None,
-                    )
-                    swap_quote_key = next(
-                        (
-                            (item.text or "").strip().upper()
-                            for item in swap_segment.findall(".//Quotes/Quote")
-                            if (item.text or "").strip().upper().startswith("IR_SWAP/RATE/")
-                        ),
-                        "",
-                    )
-                    quote_parts = swap_quote_key.split("/")
-                    if convention is not None and len(quote_parts) >= 6:
-                        fixed_day_counter = convention.findtext("./FixedDayCounter") or "30/360"
-                        floating_day_counter = (
-                            "A360"
-                            if str(ccy).upper() in {"EUR", "USD", "CHF", "JPY", "CAD"}
-                            else "A365"
+                    if payload is None:
+                        convention_id = (swap_segment.findtext("./Conventions") or "").strip()
+                        convention = next(
+                            (
+                                item
+                                for item in conventions_root.findall("./Swap")
+                                if (item.findtext("./Id") or "").strip() == convention_id
+                            ),
+                            None,
                         )
-                        try:
-                            payload = self._ore_snapshot_mod.fit_projection_curve_with_discount_curve(
-                                snapshot.config.asof,
-                                curve_quotes,
-                                reference_fit["curve"],
-                                float_tenor=quote_parts[-2],
-                                spot_calendar=convention.findtext("./FixedCalendar") or "TARGET",
-                                fixed_calendar=convention.findtext("./FixedCalendar") or "TARGET",
-                                fixed_frequency=convention.findtext("./FixedFrequency") or "Annual",
-                                fixed_convention=convention.findtext("./FixedConvention") or "MF",
-                                fixed_day_counter=fixed_day_counter,
-                                floating_day_counter=floating_day_counter,
-                                curve_day_counter=curve_node.findtext("./YieldCurveDayCounter") or "A365",
-                            )
-                        except (TypeError, ValueError):
-                            payload = None
+                        swap_quote_key = next(
+                            (
+                                (item.text or "").strip().upper()
+                                for item in swap_segment.findall(".//Quotes/Quote")
+                                if (item.text or "").strip().upper().startswith("IR_SWAP/RATE/")
+                            ),
+                            "",
+                        )
+                        quote_parts = swap_quote_key.split("/")
+                        if convention is not None and len(quote_parts) >= 6:
+                            fixed_day_counter = convention.findtext("./FixedDayCounter") or "30/360"
+                            fixed_calendar = convention.findtext("./FixedCalendar") or "TARGET"
+                            fixed_frequency = convention.findtext("./FixedFrequency") or "Annual"
+                            fixed_convention = convention.findtext("./FixedConvention") or "MF"
+                            curve_day_counter = curve_node.findtext("./YieldCurveDayCounter") or "A365"
+                            try:
+                                if normalized_ccy == "USD":
+                                    index_name = convention.findtext("./Index") or ""
+                                    payload = self._ore_snapshot_mod.fit_projection_curve_with_quantlib_discount_curve(
+                                        snapshot.config.asof,
+                                        curve_quotes,
+                                        reference_fit["payload"],
+                                        index_name=index_name,
+                                        fixed_calendar=fixed_calendar,
+                                        fixed_frequency=fixed_frequency,
+                                        fixed_convention=fixed_convention,
+                                        fixed_day_counter=fixed_day_counter,
+                                        curve_day_counter=curve_day_counter,
+                                    )
+                                else:
+                                    floating_day_counter = (
+                                        "A360"
+                                        if normalized_ccy in {"EUR", "USD", "CHF", "JPY", "CAD"}
+                                        else "A365"
+                                    )
+                                    payload = self._ore_snapshot_mod.fit_projection_curve_with_discount_curve(
+                                        snapshot.config.asof,
+                                        curve_quotes,
+                                        reference_fit["curve"],
+                                        float_tenor=quote_parts[-2],
+                                        spot_calendar=fixed_calendar,
+                                        fixed_calendar=fixed_calendar,
+                                        fixed_frequency=fixed_frequency,
+                                        fixed_convention=fixed_convention,
+                                        fixed_day_counter=fixed_day_counter,
+                                        floating_day_counter=floating_day_counter,
+                                        curve_day_counter=curve_day_counter,
+                                    )
+                            except (TypeError, ValueError, RuntimeError):
+                                payload = None
 
                 if payload is None:
                     try:
@@ -3532,30 +3577,34 @@ class PythonLgmAdapter:
                     ),
                     None,
                 )
-                reference_keys = {
-                    (node.text or "").strip().upper()
-                    for node in (reference_node.findall(".//Quotes/Quote") if reference_node is not None else [])
-                    if (node.text or "").strip()
-                }
-                reference_quotes = [quotes_by_key[key] for key in sorted(reference_keys) if key in quotes_by_key]
-                if len(reference_quotes) < 2:
-                    return None
-                try:
-                    reference_payloads = self._ore_snapshot_mod.fit_discount_curves_from_programmatic_quotes(
-                        snapshot.config.asof,
-                        reference_quotes,
-                        fit_method="bootstrap_mm_irs_v1",
+                reference_fit = fit_configured_curve(reference_name, ccy) if reference_name else None
+                if reference_fit is not None:
+                    reference_curve = reference_fit["curve"]
+                else:
+                    reference_keys = {
+                        (node.text or "").strip().upper()
+                        for node in (reference_node.findall(".//Quotes/Quote") if reference_node is not None else [])
+                        if (node.text or "").strip()
+                    }
+                    reference_quotes = [quotes_by_key[key] for key in sorted(reference_keys) if key in quotes_by_key]
+                    if len(reference_quotes) < 2:
+                        return None
+                    try:
+                        reference_payloads = self._ore_snapshot_mod.fit_discount_curves_from_programmatic_quotes(
+                            snapshot.config.asof,
+                            reference_quotes,
+                            fit_method="bootstrap_mm_irs_v1",
+                        )
+                    except Exception:
+                        return None
+                    reference_payload = reference_payloads.get(ccy)
+                    if not reference_payload:
+                        reference_payload = next(iter(reference_payloads.values()), None)
+                    if not reference_payload:
+                        return None
+                    reference_curve = self._ore_snapshot_mod.build_discount_curve_from_discount_pairs(
+                        list(zip(reference_payload["times"], reference_payload["dfs"]))
                     )
-                except Exception:
-                    return None
-                reference_payload = reference_payloads.get(ccy)
-                if not reference_payload:
-                    reference_payload = next(iter(reference_payloads.values()), None)
-                if not reference_payload:
-                    return None
-                reference_curve = self._ore_snapshot_mod.build_discount_curve_from_discount_pairs(
-                    list(zip(reference_payload["times"], reference_payload["dfs"]))
-                )
 
                 spread_points = []
                 for node in spread_segment.findall(".//Quotes/Quote"):

@@ -4639,14 +4639,14 @@ def _fit_quantlib_helper_eur_nodes(
     parts = first_key.split("/")
     if len(parts) >= 3:
         ccy = parts[2]
-    if ccy != "EUR":
-        raise ValueError("fit_method='ql_helper_eur_v1' currently supports EUR only")
+    if ccy not in {"EUR", "USD"}:
+        raise ValueError("fit_method='ql_helper_eur_v1' currently supports EUR and USD OIS curves")
 
     year, month, day = (int(x) for x in asof_date.split("-"))
     ref = ql.Date(day, month, year)
     ql.Settings.instance().evaluationDate = ref
 
-    cal = ql.TARGET()
+    cal = ql.TARGET() if ccy == "EUR" else ql.FedFunds().fixingCalendar()
     fixed_dc = ql.Thirty360(ql.Thirty360.BondBasis)
     zero_dc = ql.Actual365Fixed()
     index_3m = ql.Euribor3M()
@@ -4676,7 +4676,7 @@ def _fit_quantlib_helper_eur_nodes(
 
     has_ois = any("/1D/" in str(ins.get("quote_key", "")).upper() for ins in irs)
     if has_ois:
-        overnight = ql.Eonia()
+        overnight = ql.Eonia() if ccy == "EUR" else ql.FedFunds()
         # Only use the overnight deposit pillar to anchor the very front end.
         for ins in mm:
             key = str(ins.get("quote_key", "")).upper()
@@ -4702,16 +4702,36 @@ def _fit_quantlib_helper_eur_nodes(
             if "/1D/" not in key:
                 continue
             tenor = key.split("/")[-1]
-            helpers.append(
-                ql.OISRateHelper(
-                    2,
-                    _period(tenor),
-                    _quote(ins),
-                    overnight,
+            if ccy == "EUR":
+                helpers.append(
+                    ql.OISRateHelper(
+                        2,
+                        _period(tenor),
+                        _quote(ins),
+                        overnight,
+                    )
                 )
-            )
+            else:
+                helpers.append(
+                    ql.OISRateHelper(
+                        2,
+                        _period(tenor),
+                        _quote(ins),
+                        overnight,
+                        paymentLag=2,
+                        paymentCalendar=cal,
+                        paymentConvention=ql.Following,
+                        paymentFrequency=ql.Annual,
+                        fixedPaymentFrequency=ql.Annual,
+                        fixedCalendar=cal,
+                        lockoutDays=1,
+                        rule=ql.DateGeneration.Backward,
+                    )
+                )
         curve = ql.PiecewiseLogLinearDiscount(ref, helpers, zero_dc)
     else:
+        if ccy != "EUR":
+            raise ValueError("fit_method='ql_helper_eur_v1' supports USD only for overnight OIS curves")
         for ins in sorted(mm, key=lambda x: float(x["maturity"])):
             key = str(ins.get("quote_key", "")).upper()
             parts = key.split("/")
@@ -4787,6 +4807,175 @@ def _fit_quantlib_helper_eur_nodes(
         times.append(t)
         zeros.append(float(curve.zeroRate(d, zero_dc, ql.Continuous).rate()))
     return times, zeros
+
+
+def fit_projection_curve_with_quantlib_discount_curve(
+    asof_date: str,
+    quotes: list[Dict[str, object] | tuple[str, float]],
+    reference_curve_payload: Dict[str, object],
+    *,
+    index_name: str,
+    fixed_calendar: str,
+    fixed_frequency: str,
+    fixed_convention: str,
+    fixed_day_counter: str,
+    curve_day_counter: str = "A365",
+) -> Dict[str, object]:
+    """Fit an IBOR curve with QuantLib helpers and an external discount curve.
+
+    This is used for configured multi-curve setups such as USD LIBOR 3M, where
+    the projection curve is calibrated from deposits, FRAs and swaps while the
+    fixed and floating cashflows are discounted on a separate overnight curve.
+    """
+    try:
+        import QuantLib as ql
+    except Exception as exc:  # pragma: no cover - depends on optional bindings
+        raise RuntimeError("QuantLib is required for configured multi-curve fitting") from exc
+
+    normalized_quotes = _normalize_programmatic_quotes(quotes)
+    if not normalized_quotes:
+        raise ValueError("Multi-curve fitting requires market quotes")
+    quote_parts = [str(q.get("key", "")).strip().upper().split("/") for q in normalized_quotes]
+    currency = next((parts[2] for parts in quote_parts if len(parts) >= 3), "")
+    index_text = str(index_name).strip().upper()
+    tenor = index_text.rsplit("-", 1)[-1]
+    if currency != "USD" or not index_text.startswith("USD-LIBOR-"):
+        raise ValueError("QuantLib multi-curve fitting currently supports USD LIBOR indices")
+
+    year, month, day = (int(value) for value in str(asof_date).split("-"))
+    reference_date = ql.Date(day, month, year)
+    ql.Settings.instance().evaluationDate = reference_date
+    projection_handle = ql.RelinkableYieldTermStructureHandle()
+    index = ql.USDLibor(ql.Period(tenor), projection_handle)
+
+    dates = [reference_date]
+    calendar_dates = [str(value) for value in reference_curve_payload.get("calendar_dates", [])]
+    reference_times = [float(value) for value in reference_curve_payload.get("times", [])]
+    reference_dfs = [float(value) for value in reference_curve_payload.get("dfs", [])]
+    if not reference_dfs:
+        raise ValueError("Reference discount curve payload has no discount factors")
+    if len(calendar_dates) == len(reference_dfs):
+        dates = [
+            ql.Date(int(value[8:10]), int(value[5:7]), int(value[:4]))
+            for value in calendar_dates
+        ]
+    elif len(reference_times) == len(reference_dfs):
+        dates = [reference_date + int(round(float(time) * 365.0)) for time in reference_times]
+    else:
+        raise ValueError("Reference discount curve payload has inconsistent nodes")
+    if dates[0] != reference_date:
+        dates.insert(0, reference_date)
+        reference_dfs.insert(0, 1.0)
+
+    reference_day_counter = _ql_day_counter_from_name(curve_day_counter)
+    reference_curve = ql.DiscountCurve(
+        dates,
+        reference_dfs,
+        reference_day_counter,
+        ql.NullCalendar(),
+        ql.LogLinear(),
+    )
+    reference_curve.enableExtrapolation()
+    discount_handle = ql.YieldTermStructureHandle(reference_curve)
+
+    calendar_names = [part.strip().upper() for part in re.split(r"[,()]", str(fixed_calendar)) if part.strip()]
+
+    def calendar_for_name(name: str):
+        if name in {"US", "UNITEDSTATES"}:
+            return ql.UnitedStates(ql.UnitedStates.Settlement)
+        if name in {"UK", "UNITEDKINGDOM"}:
+            return ql.UnitedKingdom(ql.UnitedKingdom.Settlement)
+        return _ql_calendar_from_name(name)
+
+    if not calendar_names:
+        calendar_names = ["US", "UK"]
+    calendar = calendar_for_name(calendar_names[0])
+    for name in calendar_names[1:]:
+        calendar = ql.JointCalendar(calendar, calendar_for_name(name), ql.JoinHolidays)
+
+    frequency_map = {
+        "ANNUAL": ql.Annual,
+        "YEARLY": ql.Annual,
+        "SEMIANNUAL": ql.Semiannual,
+        "SEMI-ANNUAL": ql.Semiannual,
+        "QUARTERLY": ql.Quarterly,
+        "MONTHLY": ql.Monthly,
+    }
+    frequency = frequency_map.get(str(fixed_frequency).strip().upper())
+    if frequency is None:
+        raise ValueError(f"Unsupported fixed swap frequency '{fixed_frequency}'")
+    bdc = _ql_bdc_from_name(fixed_convention)
+    fixed_dc = _ql_day_counter_from_name(fixed_day_counter)
+
+    helpers: list[ql.RateHelper] = []
+    for quote, parts in zip(normalized_quotes, quote_parts):
+        if len(parts) < 4 or parts[0] not in {"MM", "FRA", "IR_SWAP"}:
+            continue
+        quote_handle = ql.QuoteHandle(ql.SimpleQuote(float(quote["value"])))
+        if parts[0] == "MM" and parts[1] == "RATE":
+            helpers.append(
+                ql.DepositRateHelper(
+                    quote_handle,
+                    ql.Period(parts[-1]),
+                    index.fixingDays(),
+                    index.fixingCalendar(),
+                    index.businessDayConvention(),
+                    index.endOfMonth(),
+                    index.dayCounter(),
+                )
+            )
+        elif parts[0] == "FRA" and parts[1] == "RATE" and len(parts) >= 5:
+            helpers.append(ql.FraRateHelper(quote_handle, ql.Period(parts[3]), index))
+        elif parts[0] == "IR_SWAP" and parts[1] == "RATE" and len(parts) >= 6 and parts[4] == tenor:
+            helpers.append(
+                ql.SwapRateHelper(
+                    quote_handle,
+                    ql.Period(parts[-1]),
+                    calendar,
+                    frequency,
+                    bdc,
+                    fixed_dc,
+                    index,
+                    ql.QuoteHandle(),
+                    ql.Period(0, ql.Days),
+                    discount_handle,
+                )
+            )
+    if not helpers:
+        raise ValueError(f"No configured deposit, FRA or swap helpers found for {index_text}")
+
+    projection_curve = ql.PiecewiseLogLinearDiscount(
+        reference_date,
+        helpers,
+        _ql_day_counter_from_name(curve_day_counter),
+    )
+    projection_handle.linkTo(projection_curve)
+    projection_curve.enableExtrapolation()
+
+    times = [0.0]
+    dfs = [1.0]
+    zero_rates = [0.0]
+    fitted_dates = [reference_date.ISO()]
+    seen = {0.0}
+    curve_dc = _ql_day_counter_from_name(curve_day_counter)
+    for fitted_date in projection_curve.dates()[1:]:
+        time = float(projection_curve.timeFromReference(fitted_date))
+        if time <= 1.0e-12 or any(abs(time - value) < 1.0e-10 for value in seen):
+            continue
+        seen.add(time)
+        times.append(time)
+        dfs.append(float(projection_curve.discount(fitted_date)))
+        zero_rates.append(float(projection_curve.zeroRate(fitted_date, curve_dc, ql.Continuous).rate()))
+        fitted_dates.append(fitted_date.ISO())
+
+    return {
+        "times": times,
+        "dfs": dfs,
+        "zero_rates": zero_rates,
+        "calendar_dates": fitted_dates,
+        "curve_method": "quantlib_reference_discounted_projection_v1",
+        "instrument_count": len(helpers),
+    }
 
 
 def _xva_row_to_metrics(row: dict[str, str]) -> dict[str, float]:
