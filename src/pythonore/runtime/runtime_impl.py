@@ -8371,49 +8371,14 @@ def _apply_curve_node_shocks(
     Dict[str, Callable[[float], float]],
     Optional[Callable[[float], float]],
 ]:
-    specs = snapshot.config.params.get("python.curve_node_shocks")
-    if not isinstance(specs, dict):
-        return discount_curves, forward_curves, forward_curves_by_tenor, forward_curves_by_name, xva_discount_curve
-
-    discount_specs = specs.get("discount", {}) if isinstance(specs.get("discount", {}), dict) else {}
-    forward_specs = specs.get("forward", {}) if isinstance(specs.get("forward", {}), dict) else {}
-
-    discount_curves = dict(discount_curves)
-    forward_curves = dict(forward_curves)
-    forward_curves_by_tenor = {ccy: dict(v) for ccy, v in forward_curves_by_tenor.items()}
-    forward_curves_by_name = dict(forward_curves_by_name)
-
-    for ccy, cfg in discount_specs.items():
-        if ccy not in discount_curves or not isinstance(cfg, dict):
-            continue
-        node_times = cfg.get("node_times", ())
-        node_shifts = cfg.get("node_shifts", ())
-        bumped = _build_zero_rate_shocked_curve(discount_curves[ccy], node_times, node_shifts)
-        discount_curves[ccy] = bumped
-        if snapshot.config.base_currency.upper() == str(ccy).upper() and xva_discount_curve is not None:
-            xva_discount_curve = bumped
-
-    for ccy, tenor_map in forward_specs.items():
-        if not isinstance(tenor_map, dict):
-            continue
-        tenor_curves = dict(forward_curves_by_tenor.get(ccy, {}))
-        for tenor, cfg in tenor_map.items():
-            if tenor not in tenor_curves or not isinstance(cfg, dict):
-                continue
-            node_times = cfg.get("node_times", ())
-            node_shifts = cfg.get("node_shifts", ())
-            bumped = _build_zero_rate_shocked_curve(tenor_curves[tenor], node_times, node_shifts)
-            tenor_curves[tenor] = bumped
-            for name, curve in list(forward_curves_by_name.items()):
-                if curve is forward_curves_by_tenor.get(ccy, {}).get(tenor):
-                    forward_curves_by_name[name] = bumped
-            if ccy in forward_curves:
-                preferred = "6M" if "6M" in tenor_curves else (sorted(tenor_curves)[0] if tenor_curves else "")
-                if preferred and preferred == tenor:
-                    forward_curves[ccy] = bumped
-        forward_curves_by_tenor[ccy] = tenor_curves
-
-    return discount_curves, forward_curves, forward_curves_by_tenor, forward_curves_by_name, xva_discount_curve
+    return lgm_market._apply_curve_node_shocks(
+        snapshot,
+        discount_curves,
+        forward_curves,
+        forward_curves_by_tenor,
+        forward_curves_by_name,
+        xva_discount_curve,
+    )
 
 
 def _quote_matches_discount_curve(

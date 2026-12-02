@@ -55,3 +55,57 @@ def test_fx_spot_factor_uses_market_quote_orientation_and_bump_units():
     )
     assert isclose(1.0 / up[0], 1.0 / raw_spot + inverse_shift)
     assert isclose(1.0 / down[0], 1.0 / raw_spot - inverse_shift)
+
+
+def test_ore_index_curve_factor_keeps_full_curve_identity():
+    euribor = normalize_ore_factor("IndexCurve/EUR-EURIBOR-6M/0/5Y")
+    libor = normalize_ore_factor("IndexCurve/EUR-LIBOR-6M/0/5Y")
+
+    assert euribor == "fwd:EUR:EURIBOR-6M:5Y"
+    assert libor == "fwd:EUR:LIBOR-6M:5Y"
+    assert euribor != libor
+    assert normalize_raw_quote_key("IR_SWAP/RATE/EUR/2D/EUR-EURIBOR-6M/5Y") == euribor
+
+
+def test_comparator_keeps_same_tenor_index_curves_as_separate_risks(tmp_path):
+    sensitivity_file = tmp_path / "xva_zero_sensitivity_cva.csv"
+    sensitivity_file.write_text(
+        "#NettingSetId,TradeId,IsPar,Factor_1,ShiftSize_1,Factor_2,ShiftSize_2,Currency,Base XVA,Delta,Gamma\n"
+        "NS_A,,false,IndexCurve/EUR-EURIBOR-6M/0/5Y,0.0001,,0,EUR,10,4,0\n"
+        "NS_A,,false,IndexCurve/EUR-LIBOR-6M/0/5Y,0.0001,,0,EUR,20,-3,0\n",
+        encoding="utf-8",
+    )
+    comparator = OreSnapshotPythonLgmSensitivityComparator(engine=SimpleNamespace())
+    python_entries = [
+        PythonSensitivityEntry(
+            raw_quote_key="EURIBOR 5Y",
+            normalized_factor="fwd:EUR:EURIBOR-6M:5Y",
+            ore_factor="IndexCurve/EUR-EURIBOR-6M/0/5Y",
+            shift_size=1.0e-4,
+            base_value=0.0,
+            base_metric_value=0.0,
+            bumped_up_metric_value=4.0,
+            bumped_down_metric_value=0.0,
+            delta=4.0,
+        ),
+        PythonSensitivityEntry(
+            raw_quote_key="LIBOR 5Y",
+            normalized_factor="fwd:EUR:LIBOR-6M:5Y",
+            ore_factor="IndexCurve/EUR-LIBOR-6M/0/5Y",
+            shift_size=1.0e-4,
+            base_value=0.0,
+            base_metric_value=0.0,
+            bumped_up_metric_value=-3.0,
+            bumped_down_metric_value=0.0,
+            delta=-3.0,
+        ),
+    ]
+    with patch.object(comparator, "compute_python_sensitivities", return_value=python_entries):
+        result = comparator.compare(object(), metric="CVA", output_dir=tmp_path)
+
+    assert len(result["comparisons"]) == 2
+    by_factor = {entry.normalized_factor: entry.ore_delta for entry in result["comparisons"]}
+    assert by_factor == {
+        "fwd:EUR:EURIBOR-6M:5Y": 4.0,
+        "fwd:EUR:LIBOR-6M:5Y": -3.0,
+    }

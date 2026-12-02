@@ -906,11 +906,17 @@ class OreSnapshotPythonLgmSensitivityComparator:
             curve_node_shocks["discount"] = discount
         elif kind == "forward":
             tenor = str(curve_spec.get("index_tenor", "")).upper()
-            forward = dict(curve_node_shocks.get("forward", {}))
-            ccy_map = dict(forward.get(ccy, {}))
-            ccy_map[tenor] = {"node_times": node_times, "node_shifts": node_shifts}
-            forward[ccy] = ccy_map
-            curve_node_shocks["forward"] = forward
+            index_name = str(curve_spec.get("index_name", "")).strip().upper()
+            if index_name:
+                by_name = dict(curve_node_shocks.get("forward_by_name", {}))
+                by_name[index_name] = {"node_times": node_times, "node_shifts": node_shifts}
+                curve_node_shocks["forward_by_name"] = by_name
+            else:
+                forward = dict(curve_node_shocks.get("forward", {}))
+                ccy_map = dict(forward.get(ccy, {}))
+                ccy_map[tenor] = {"node_times": node_times, "node_shifts": node_shifts}
+                forward[ccy] = ccy_map
+                curve_node_shocks["forward"] = forward
         elif kind == "credit":
             return self._bump_snapshot_credit_curve(snapshot, curve_spec, shift_size)
         return self.engine.prepare_sensitivity_snapshot(
@@ -1027,23 +1033,29 @@ def normalize_raw_quote_key(raw_key: str) -> Optional[str]:
         return f"zero:{parts[2]}:{parts[3]}"
     if len(parts) >= 5 and parts[0] == "MM" and parts[1] == "RATE":
         ccy = parts[2]
-        index_tenor = parts[4]
+        index_key = _index_factor_key(ccy, parts[4])
         tenor = parts[-1]
-        if index_tenor in ("1D", "ON", "O/N"):
+        if index_key in ("1D", "ON", "O/N"):
             return f"zero:{ccy}:{tenor}"
-        return f"fwd:{ccy}:{index_tenor}:{tenor}"
+        return f"fwd:{ccy}:{index_key}:{tenor}"
     if len(parts) >= 6 and parts[0] == "IR_SWAP" and parts[1] == "RATE":
         ccy = parts[2]
-        index_tenor = parts[4]
+        index_key = _index_factor_key(ccy, parts[4])
         tenor = parts[-1]
-        if index_tenor in ("1D", "ON", "O/N"):
+        if index_key in ("1D", "ON", "O/N"):
             return f"zero:{ccy}:{tenor}"
-        return f"fwd:{ccy}:{index_tenor}:{tenor}"
+        return f"fwd:{ccy}:{index_key}:{tenor}"
     if len(parts) >= 6 and parts[0] == "HAZARD_RATE":
         return f"hazard:{parts[2]}:{parts[-1]}"
     if len(parts) >= 5 and parts[0] == "RECOVERY_RATE":
         return f"recovery:{parts[2]}"
     return None
+
+
+def _index_factor_key(ccy: str, index_token: str) -> str:
+    token = str(index_token).strip().upper()
+    prefix = f"{str(ccy).strip().upper()}-"
+    return token[len(prefix):] if token.startswith(prefix) else token
 
 
 def normalize_ore_factor(factor: str) -> Optional[str]:
@@ -1056,8 +1068,11 @@ def normalize_ore_factor(factor: str) -> Optional[str]:
     if head == "IndexCurve" and len(parts) >= 4:
         index_name = parts[1].upper()
         ccy = index_name.split("-")[0]
-        index_tenor = index_name.split("-")[-1]
-        return f"fwd:{ccy}:{index_tenor}:{parts[-1].upper()}"
+        # Distinct curves can share a currency and tenor (for example,
+        # EUR-EURIBOR-6M and EUR-LIBOR-6M). Retain the curve identity so the
+        # portfolio comparator does not merge their signed risks.
+        index_key = "-".join(index_name.split("-")[1:])
+        return f"fwd:{ccy}:{index_key}:{parts[-1].upper()}"
     if head == "SurvivalProbability" and len(parts) >= 4:
         return f"hazard:{parts[1].upper()}:{parts[-1].upper()}"
     if head == "FXSpot" and len(parts) >= 2:
@@ -1344,6 +1359,7 @@ def _parse_ore_curve_factor(factor: str) -> Optional[Dict[str, object]]:
             "kind": "forward",
             "ccy": index_name.split("-")[0],
             "index_tenor": index_name.split("-")[-1],
+            "index_name": index_name,
             "target_time": _parse_tenor_to_years(parts[-1]),
         }
     if head == "SurvivalProbability":
@@ -1359,7 +1375,7 @@ def _curve_spec_group_key(spec: Dict[str, object]) -> Tuple[str, str, str]:
     return (
         str(spec.get("kind", "")),
         str(spec.get("ccy", spec.get("name", ""))).upper(),
-        str(spec.get("index_tenor", "")).upper(),
+        str(spec.get("index_name", spec.get("index_tenor", ""))).upper(),
     )
 
 

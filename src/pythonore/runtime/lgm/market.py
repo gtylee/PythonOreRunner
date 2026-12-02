@@ -485,6 +485,9 @@ def _apply_curve_node_shocks(
 
     discount_specs = specs.get("discount", {}) if isinstance(specs.get("discount", {}), dict) else {}
     forward_specs = specs.get("forward", {}) if isinstance(specs.get("forward", {}), dict) else {}
+    forward_by_name_specs = (
+        specs.get("forward_by_name", {}) if isinstance(specs.get("forward_by_name", {}), dict) else {}
+    )
 
     discount_curves = dict(discount_curves)
     forward_curves = dict(forward_curves)
@@ -520,6 +523,42 @@ def _apply_curve_node_shocks(
                 if preferred and preferred == tenor:
                     forward_curves[ccy] = bumped
         forward_curves_by_tenor[ccy] = tenor_curves
+
+    # ORE factors are named by index curve, and different named curves can
+    # share a currency and tenor. Shock the requested named curve and update
+    # only aliases that point to that same base curve.
+    for requested_name, cfg in forward_by_name_specs.items():
+        if not isinstance(cfg, dict):
+            continue
+        index_name = str(requested_name).strip().upper()
+        base_curve = forward_curves_by_name.get(index_name)
+        if base_curve is None:
+            normalized_name = _normalize_curve_lookup_key(index_name)
+            for candidate_name, candidate_curve in forward_curves_by_name.items():
+                if _normalize_curve_lookup_key(candidate_name) == normalized_name:
+                    base_curve = candidate_curve
+                    break
+        if base_curve is None:
+            continue
+        bumped = _build_zero_rate_shocked_curve(
+            base_curve,
+            cfg.get("node_times", ()),
+            cfg.get("node_shifts", ()),
+        )
+        for candidate_name, candidate_curve in list(forward_curves_by_name.items()):
+            if candidate_curve is base_curve:
+                forward_curves_by_name[candidate_name] = bumped
+        for ccy, tenor_map in list(forward_curves_by_tenor.items()):
+            tenor_curves = dict(tenor_map)
+            changed = False
+            for tenor, candidate_curve in tenor_curves.items():
+                if candidate_curve is base_curve:
+                    tenor_curves[tenor] = bumped
+                    changed = True
+                    if ccy in forward_curves and forward_curves[ccy] is base_curve:
+                        forward_curves[ccy] = bumped
+            if changed:
+                forward_curves_by_tenor[ccy] = tenor_curves
 
     return discount_curves, forward_curves, forward_curves_by_tenor, forward_curves_by_name, xva_discount_curve
 

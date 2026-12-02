@@ -1,10 +1,11 @@
 from __future__ import annotations
 
 import math
+from types import SimpleNamespace
 
 import pytest
 
-from pythonore.runtime.lgm.market import _build_zero_rate_shocked_curve
+from pythonore.runtime.lgm.market import _apply_curve_node_shocks, _build_zero_rate_shocked_curve
 
 
 def _nonlinear_discount_curve(time: float) -> float:
@@ -31,3 +32,36 @@ def test_zero_rate_shock_interpolates_the_bump_without_rebuilding_base_curve():
     # At 3Y the zero-rate shock is halfway between the 1Y and 5Y buckets.
     expected = _nonlinear_discount_curve(3.0) * math.exp(-3.0 * shift * 0.5)
     assert shocked(3.0) == pytest.approx(expected, rel=0.0, abs=1.0e-14)
+
+
+def test_named_forward_curve_shock_does_not_bump_same_tenor_curve():
+    euribor = lambda time: math.exp(-0.02 * max(float(time), 0.0))
+    libor = lambda time: math.exp(-0.03 * max(float(time), 0.0))
+    snapshot = SimpleNamespace(
+        config=SimpleNamespace(
+            base_currency="EUR",
+            params={
+                "python.curve_node_shocks": {
+                    "forward_by_name": {
+                        "EUR-EURIBOR-6M": {
+                            "node_times": [1.0, 5.0],
+                            "node_shifts": [1.0e-4, 0.0],
+                        }
+                    }
+                }
+            },
+        )
+    )
+
+    _, _, by_tenor, by_name, _ = _apply_curve_node_shocks(
+        snapshot,
+        discount_curves={},
+        forward_curves={"EUR": euribor},
+        forward_curves_by_tenor={"EUR": {"6M": euribor}},
+        forward_curves_by_name={"EUR-EURIBOR-6M": euribor, "EUR-LIBOR-6M": libor},
+        xva_discount_curve=None,
+    )
+
+    assert by_name["EUR-EURIBOR-6M"](1.0) == pytest.approx(euribor(1.0) * math.exp(-1.0e-4))
+    assert by_name["EUR-LIBOR-6M"] is libor
+    assert by_tenor["EUR"]["6M"](1.0) == pytest.approx(euribor(1.0) * math.exp(-1.0e-4))
