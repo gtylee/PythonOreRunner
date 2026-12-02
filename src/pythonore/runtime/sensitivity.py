@@ -29,6 +29,7 @@ class PythonSensitivityEntry:
     bumped_up_metric_value: float
     bumped_down_metric_value: float
     delta: float
+    down_bump_computed: bool = True
 
 
 @dataclass(frozen=True)
@@ -65,6 +66,7 @@ class OreSnapshotPythonLgmSensitivityComparator:
         self.engine = engine or XVAEngine.python_lgm_default(fallback_to_swig=False)
         self._swap_npv_backend_cache = None
         self._supported_quotes_cache: Dict[tuple[int, int], Dict[str, List[Tuple[int, MarketQuote]]]] = {}
+        self._xva_metric_sensitivity_cache: Dict[tuple, Dict[str, List[PythonSensitivityEntry]]] = {}
 
     @classmethod
     def from_case_dir(
@@ -90,6 +92,7 @@ class OreSnapshotPythonLgmSensitivityComparator:
         apply_portfolio_pruning: bool = False,
         output_mode: str = "derivative",
         progress_callback: Optional[SensitivityProgressCallback] = None,
+        compute_down_bump: bool = True,
     ) -> List[PythonSensitivityEntry]:
         factor_shifts = factor_shifts or {}
         bump_modes = bump_modes or {}
@@ -107,6 +110,25 @@ class OreSnapshotPythonLgmSensitivityComparator:
         if not requested:
             return []
 
+        metric_name = str(metric or "").strip().upper()
+        cacheable = output_mode == "bump_change" and metric_name in {"CVA", "DVA", "FBA", "FCA"}
+        cache_key = None
+        if cacheable:
+            cache_key = (
+                id(snapshot),
+                tuple(requested),
+                tuple(sorted((str(key), float(value)) for key, value in factor_shifts.items())),
+                tuple(sorted((str(key), repr(value)) for key, value in curve_factor_specs.items())),
+                tuple(sorted((str(key), str(value)) for key, value in bump_modes.items())),
+                tuple(sorted((str(key), str(value)) for key, value in factor_labels.items())),
+                bool(apply_portfolio_pruning),
+                output_mode,
+                bool(compute_down_bump),
+            )
+            cached = self._xva_metric_sensitivity_cache.get(cache_key)
+            if cached is not None:
+                return list(cached.get(metric_name, []))
+
         fast_entries = self._compute_python_npv_sensitivities_fast(
             snapshot,
             metric=metric,
@@ -116,6 +138,7 @@ class OreSnapshotPythonLgmSensitivityComparator:
             curve_factor_specs=curve_factor_specs,
             factor_labels=factor_labels,
             output_mode=output_mode,
+            compute_down_bump=compute_down_bump,
             progress_callback=progress_callback,
         )
         if fast_entries is not None:
@@ -130,9 +153,13 @@ class OreSnapshotPythonLgmSensitivityComparator:
         frozen_float_spreads = native_snapshot.config.params.get("python.frozen_float_spreads")
         quote_map = self._discover_supported_quotes(native_snapshot)
         base_result = self.engine.create_session(native_snapshot).run(return_cubes=False)
-        base_metric_value = self._result_metric_value(base_result, metric)
+        metrics = ("CVA", "DVA", "FBA", "FCA") if cacheable else (metric_name,)
+        base_metric_values = {
+            name: self._result_metric_value(base_result, name)
+            for name in metrics
+        }
 
-        entries: List[PythonSensitivityEntry] = []
+        entries_by_metric: Dict[str, List[PythonSensitivityEntry]] = {name: [] for name in metrics}
         self._emit_progress(progress_callback, 0, len(requested), "")
         for normalized_factor in requested:
             curve_spec = curve_factor_specs.get(normalized_factor)
@@ -147,7 +174,11 @@ class OreSnapshotPythonLgmSensitivityComparator:
                 continue
             if curve_spec is not None:
                 up_snapshot = self._bump_snapshot_curve(native_snapshot, curve_spec, shift_size, frozen_float_spreads)
-                down_snapshot = self._bump_snapshot_curve(native_snapshot, curve_spec, -shift_size, frozen_float_spreads)
+                down_snapshot = (
+                    self._bump_snapshot_curve(native_snapshot, curve_spec, -shift_size, frozen_float_spreads)
+                    if compute_down_bump
+                    else None
+                )
                 raw_label = f"curve:{curve_spec.get('ore_factor', normalized_factor)}"
                 base_value = 0.0
             else:
@@ -165,44 +196,56 @@ class OreSnapshotPythonLgmSensitivityComparator:
                     use_ore_output_curves=_snapshot_uses_ore_output_curves(native_snapshot),
                     frozen_float_spreads=frozen_float_spreads,
                 )
-                down_snapshot = self.engine.prepare_sensitivity_snapshot(
-                    self._bump_snapshot_quotes(native_snapshot, quote_entries, down_values),
-                    curve_fit_mode="ore_fit",
-                    use_ore_output_curves=_snapshot_uses_ore_output_curves(native_snapshot),
-                    frozen_float_spreads=frozen_float_spreads,
-                )
+                down_snapshot = None
+                if compute_down_bump:
+                    down_snapshot = self.engine.prepare_sensitivity_snapshot(
+                        self._bump_snapshot_quotes(native_snapshot, quote_entries, down_values),
+                        curve_fit_mode="ore_fit",
+                        use_ore_output_curves=_snapshot_uses_ore_output_curves(native_snapshot),
+                        frozen_float_spreads=frozen_float_spreads,
+                    )
                 raw_label = _quote_label([q for _, q in quote_entries])
                 base_value = float(quote.value)
             up_result = self.engine.create_session(up_snapshot).run(return_cubes=False)
-            down_result = self.engine.create_session(down_snapshot).run(return_cubes=False)
-            up_metric = self._result_metric_value(up_result, metric)
-            down_metric = self._result_metric_value(down_result, metric)
-            if output_mode == "bump_change":
-                delta = up_metric - base_metric_value
-            else:
-                delta = (up_metric - down_metric) / (2.0 * shift_size)
-            entries.append(
-                PythonSensitivityEntry(
-                    raw_quote_key=raw_label,
-                    normalized_factor=normalized_factor,
-                    ore_factor=str(
-                        factor_labels.get(normalized_factor)
-                        or (
-                            curve_spec.get("ore_factor")
-                            if curve_spec is not None
-                            else _normalized_factor_to_ore_factor(normalized_factor)
-                        )
-                    ),
-                    shift_size=shift_size,
-                    base_value=base_value,
-                    base_metric_value=base_metric_value,
-                    bumped_up_metric_value=up_metric,
-                    bumped_down_metric_value=down_metric,
-                    delta=delta,
-                )
+            down_result = (
+                self.engine.create_session(down_snapshot).run(return_cubes=False)
+                if compute_down_bump
+                else base_result
             )
-            self._emit_progress(progress_callback, len(entries), len(requested), normalized_factor)
-        return entries
+            for name in metrics:
+                up_metric = self._result_metric_value(up_result, name)
+                down_metric = self._result_metric_value(down_result, name)
+                if output_mode == "bump_change":
+                    delta = up_metric - base_metric_values[name]
+                else:
+                    delta = (up_metric - down_metric) / (2.0 * shift_size)
+                entries_by_metric[name].append(
+                    PythonSensitivityEntry(
+                        raw_quote_key=raw_label,
+                        normalized_factor=normalized_factor,
+                        ore_factor=str(
+                            factor_labels.get(normalized_factor)
+                            or (
+                                curve_spec.get("ore_factor")
+                                if curve_spec is not None
+                                else _normalized_factor_to_ore_factor(normalized_factor)
+                            )
+                        ),
+                        shift_size=shift_size,
+                        base_value=base_value,
+                        base_metric_value=base_metric_values[name],
+                        bumped_up_metric_value=up_metric,
+                        bumped_down_metric_value=down_metric,
+                        delta=delta,
+                        down_bump_computed=compute_down_bump,
+                    )
+                )
+            self._emit_progress(progress_callback, len(entries_by_metric[metrics[0]]), len(requested), normalized_factor)
+        if cacheable and cache_key is not None:
+            self._xva_metric_sensitivity_cache[cache_key] = entries_by_metric
+            if len(self._xva_metric_sensitivity_cache) > 8:
+                self._xva_metric_sensitivity_cache.pop(next(iter(self._xva_metric_sensitivity_cache)))
+        return list(entries_by_metric.get(metric_name, []))
 
     def load_ore_zero_sensitivities(
         self,
@@ -304,22 +347,35 @@ class OreSnapshotPythonLgmSensitivityComparator:
         factor_labels: Optional[Dict[str, str]] = None,
         native_only_output_mode: str = "bump_change",
         progress_callback: Optional[SensitivityProgressCallback] = None,
+        compute_down_bump: bool = True,
     ) -> Dict[str, object]:
         if output_dir is None:
             output_dir = snapshot.config.params.get("outputPath", "")
         if not output_dir:
             raise EngineRunError("No output_dir provided and snapshot.config.params['outputPath'] is empty")
 
-        ore_entries = self.load_ore_zero_sensitivities(output_dir, metric=metric, netting_set_id=netting_set_id)
+        metric_name = str(metric or "CVA").strip().upper()
+        metric_names = ("CVA", "DVA", "FBA", "FCA")
+        ore_entries_by_metric = {
+            name: self.load_ore_zero_sensitivities(output_dir, metric=name, netting_set_id=netting_set_id)
+            for name in metric_names
+        }
+        ore_entries = ore_entries_by_metric.get(metric_name, [])
+        factor_setup_entries_by_key = {
+            (entry.netting_set_id, entry.normalized_factor): entry
+            for entries in ore_entries_by_metric.values()
+            for entry in entries
+        }
+        factor_setup_entries = list(factor_setup_entries_by_key.values())
         factor_shifts = dict(factor_shifts or {})
         curve_factor_specs = dict(curve_factor_specs or {})
         factor_labels = dict(factor_labels or {})
         bump_modes: Dict[str, str] = {}
         pruned_count = 0
-        if ore_entries:
-            ore_curve_factor_specs = _curve_factor_specs_from_ore_entries(ore_entries)
+        if factor_setup_entries:
+            ore_curve_factor_specs = _curve_factor_specs_from_ore_entries(factor_setup_entries)
             curve_factor_specs = {**curve_factor_specs, **ore_curve_factor_specs}
-            for entry in ore_entries:
+            for entry in factor_setup_entries:
                 if entry.shift_size != 0.0:
                     factor_shifts.setdefault(entry.normalized_factor, entry.shift_size)
                 if entry.normalized_factor.startswith("hazard:"):
@@ -366,15 +422,19 @@ class OreSnapshotPythonLgmSensitivityComparator:
 
         python_entries = self.compute_python_sensitivities(
             python_snapshot,
-            metric=metric,
+            metric=metric_name,
             factor_shifts=factor_shifts,
             bump_modes=bump_modes,
             curve_factor_specs=curve_factor_specs,
             factor_labels=factor_labels,
-            apply_portfolio_pruning=not ore_entries,
+            apply_portfolio_pruning=not factor_setup_entries,
             output_mode="bump_change" if ore_entries else native_only_output_mode,
+            compute_down_bump=compute_down_bump,
             progress_callback=progress_callback,
         )
+        if ore_entries:
+            metric_factors = {entry.normalized_factor for entry in ore_entries}
+            python_entries = [entry for entry in python_entries if entry.normalized_factor in metric_factors]
         unsupported_prefixes = ("recovery:",)
         unsupported_factors = sorted(
             {
@@ -449,7 +509,7 @@ class OreSnapshotPythonLgmSensitivityComparator:
             )
 
         return {
-            "metric": metric,
+            "metric": metric_name,
             "python": python_supported,
             "ore": ore_supported,
             "comparisons": comparisons,
@@ -478,6 +538,7 @@ class OreSnapshotPythonLgmSensitivityComparator:
         curve_factor_specs: Dict[str, Dict[str, object]],
         factor_labels: Dict[str, str],
         output_mode: str,
+        compute_down_bump: bool,
         progress_callback: Optional[SensitivityProgressCallback],
     ) -> Optional[List[PythonSensitivityEntry]]:
         metric_name = str(metric or "").strip().upper()
@@ -513,16 +574,24 @@ class OreSnapshotPythonLgmSensitivityComparator:
                 continue
             if curve_spec is not None:
                 up_snapshot = self._bump_snapshot_curve(native_snapshot, curve_spec, shift_size, frozen_float_spreads)
-                down_snapshot = self._bump_snapshot_curve(native_snapshot, curve_spec, -shift_size, frozen_float_spreads)
+                down_snapshot = (
+                    self._bump_snapshot_curve(native_snapshot, curve_spec, -shift_size, frozen_float_spreads)
+                    if compute_down_bump
+                    else None
+                )
                 raw_label = f"curve:{curve_spec.get('ore_factor', normalized_factor)}"
                 base_value = 0.0
                 up_metric = self._price_snapshot_t0_npv(
                     up_snapshot,
                     inputs=self._inputs_with_curve_shock(up_snapshot, base_inputs),
                 )
-                down_metric = self._price_snapshot_t0_npv(
-                    down_snapshot,
-                    inputs=self._inputs_with_curve_shock(down_snapshot, base_inputs),
+                down_metric = (
+                    self._price_snapshot_t0_npv(
+                        down_snapshot,
+                        inputs=self._inputs_with_curve_shock(down_snapshot, base_inputs),
+                    )
+                    if compute_down_bump
+                    else base_metric_value
                 )
             else:
                 if quote is None:
@@ -539,21 +608,27 @@ class OreSnapshotPythonLgmSensitivityComparator:
                     use_ore_output_curves=_snapshot_uses_ore_output_curves(native_snapshot),
                     frozen_float_spreads=frozen_float_spreads,
                 )
-                down_snapshot = self.engine.prepare_sensitivity_snapshot(
-                    self._bump_snapshot_quotes(native_snapshot, quote_entries, down_values),
-                    curve_fit_mode="ore_fit",
-                    use_ore_output_curves=_snapshot_uses_ore_output_curves(native_snapshot),
-                    frozen_float_spreads=frozen_float_spreads,
-                )
+                down_snapshot = None
+                if compute_down_bump:
+                    down_snapshot = self.engine.prepare_sensitivity_snapshot(
+                        self._bump_snapshot_quotes(native_snapshot, quote_entries, down_values),
+                        curve_fit_mode="ore_fit",
+                        use_ore_output_curves=_snapshot_uses_ore_output_curves(native_snapshot),
+                        frozen_float_spreads=frozen_float_spreads,
+                    )
                 raw_label = _quote_label([q for _, q in quote_entries])
                 base_value = float(quote.value)
                 up_metric = self._price_snapshot_t0_npv(
                     up_snapshot,
                     mapped=self._mapped_inputs_with_market(up_snapshot, base_mapped),
                 )
-                down_metric = self._price_snapshot_t0_npv(
-                    down_snapshot,
-                    mapped=self._mapped_inputs_with_market(down_snapshot, base_mapped),
+                down_metric = (
+                    self._price_snapshot_t0_npv(
+                        down_snapshot,
+                        mapped=self._mapped_inputs_with_market(down_snapshot, base_mapped),
+                    )
+                    if down_snapshot is not None
+                    else base_metric_value
                 )
             if output_mode == "bump_change":
                 delta = up_metric - base_metric_value
@@ -577,6 +652,7 @@ class OreSnapshotPythonLgmSensitivityComparator:
                     bumped_up_metric_value=up_metric,
                     bumped_down_metric_value=down_metric,
                     delta=delta,
+                    down_bump_computed=compute_down_bump,
                 )
             )
             self._emit_progress(progress_callback, len(entries), len(requested), normalized_factor)

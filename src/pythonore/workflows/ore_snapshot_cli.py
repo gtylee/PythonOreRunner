@@ -6668,6 +6668,7 @@ def _run_sensitivity_case(
             "base_metric_value": float(row.base_metric_value),
             "up_metric_value": float(row.bumped_up_metric_value),
             "down_metric_value": float(row.bumped_down_metric_value),
+            "down_bump_computed": bool(row.down_bump_computed),
             "delta": float(row.delta),
         }
         for row in result.get("python", [])

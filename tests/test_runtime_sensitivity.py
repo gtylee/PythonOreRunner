@@ -100,6 +100,82 @@ def test_compute_python_sensitivities_passes_progress_callback_to_fast_path():
     assert mocked_fast.call_args.kwargs["progress_callback"] is callback
 
 
+def test_xva_metric_sensitivities_reuse_each_bump_valuation():
+    class _Engine:
+        def __init__(self):
+            self.run_count = 0
+            self.base_values = {"CVA": 100.0, "DVA": 200.0, "FBA": 300.0, "FCA": 400.0}
+            self.bump_values = {"CVA": 2.0, "DVA": 3.0, "FBA": 4.0, "FCA": 5.0}
+
+        def prepare_sensitivity_snapshot(self, snapshot, **kwargs):
+            return snapshot
+
+        def create_session(self, snapshot):
+            engine = self
+
+            class _Session:
+                def run(self, return_cubes=False):
+                    engine.run_count += 1
+                    bump = float(getattr(snapshot, "bump", 0.0))
+                    return SimpleNamespace(
+                        pv_total=0.0,
+                        xva_by_metric={
+                            metric: value + bump * engine.bump_values[metric]
+                            for metric, value in engine.base_values.items()
+                        },
+                    )
+
+            return _Session()
+
+    engine = _Engine()
+    comparator = OreSnapshotPythonLgmSensitivityComparator(engine=engine)
+    snapshot = SimpleNamespace(
+        market=SimpleNamespace(raw_quotes=()),
+        config=SimpleNamespace(params={}, xml_buffers={}),
+    )
+    curve_specs = {
+        "zero:EUR:1Y": {
+            "kind": "discount",
+            "ccy": "EUR",
+            "target_time": 1.0,
+            "node_times": [1.0],
+            "ore_factor": "DiscountCurve/EUR/0/1Y",
+        }
+    }
+
+    def _bump_snapshot(_snapshot, _spec, shift_size, _frozen_float_spreads=None):
+        return SimpleNamespace(
+            market=snapshot.market,
+            config=snapshot.config,
+            bump=1.0 if shift_size > 0.0 else -1.0,
+        )
+
+    with patch.object(comparator, "_discover_supported_quotes", return_value={}), patch.object(
+        comparator, "_bump_snapshot_curve", side_effect=_bump_snapshot
+    ):
+        cva = comparator.compute_python_sensitivities(
+            snapshot,
+            metric="CVA",
+            factor_shifts={"zero:EUR:1Y": 1.0e-4},
+            curve_factor_specs=curve_specs,
+            output_mode="bump_change",
+            compute_down_bump=False,
+        )
+        dva = comparator.compute_python_sensitivities(
+            snapshot,
+            metric="DVA",
+            factor_shifts={"zero:EUR:1Y": 1.0e-4},
+            curve_factor_specs=curve_specs,
+            output_mode="bump_change",
+            compute_down_bump=False,
+        )
+
+    assert engine.run_count == 2
+    assert cva[0].delta == 2.0
+    assert dva[0].delta == 3.0
+    assert cva[0].down_bump_computed is False
+
+
 def test_supports_fast_npv_sensitivity_for_native_rate_option_kinds():
     comparator = OreSnapshotPythonLgmSensitivityComparator(engine=SimpleNamespace())
     snapshot = SimpleNamespace()

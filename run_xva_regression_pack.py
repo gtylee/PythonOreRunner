@@ -1013,7 +1013,12 @@ def _run_native_ore_case(
     if curve_source in {"ore_output", "raw_quotes"}:
         comparator = OreSnapshotPythonLgmSensitivityComparator(engine=XVAEngine(adapter=adapter))
         for metric in ("CVA", "DVA", "FBA", "FCA"):
-            sensitivity = comparator.compare(snap, metric=metric, output_dir=output_dir)
+            sensitivity = comparator.compare(
+                snap,
+                metric=metric,
+                output_dir=output_dir,
+                compute_down_bump=False,
+            )
             comparisons = list(sensitivity.get("comparisons", []))
             sensitivity_results[metric] = {
                 "ore_rows": len(sensitivity.get("ore", [])),
