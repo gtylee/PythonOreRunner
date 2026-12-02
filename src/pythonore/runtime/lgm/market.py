@@ -437,6 +437,7 @@ def _build_zero_rate_shocked_curve(
     times = times[order]
     shifts = shifts[order]
 
+    log_discount_shifts = -times * shifts
     scalar_cache: Dict[float, float] = {}
 
     def shocked_curve(t: float) -> float:
@@ -446,19 +447,30 @@ def _build_zero_rate_shocked_curve(
             return cached
         if tt <= 1.0e-12:
             return 1.0
-        if tt <= times[0]:
-            zero_rate_shift = float(shifts[0])
+        if times.size == 1 or tt <= times[0]:
+            log_discount_shift = -tt * float(shifts[0])
         elif tt >= times[-1]:
-            zero_rate_shift = float(shifts[-1])
+            # ORE rebuilds the shifted zero-rate nodes as a log-linear
+            # discount curve and extrapolates the final forward segment. The
+            # log-discount shock therefore continues with the last segment's
+            # slope beyond the last sensitivity tenor.
+            last_segment_slope = float(
+                (log_discount_shifts[-1] - log_discount_shifts[-2])
+                / (times[-1] - times[-2])
+            )
+            log_discount_shift = float(
+                log_discount_shifts[-1] + (tt - times[-1]) * last_segment_slope
+            )
         else:
-            zero_rate_shift = float(irs_utils.interpolate_linear_flat(tt, times, shifts))
+            log_discount_shift = float(
+                irs_utils.interpolate_linear_flat(tt, times, log_discount_shifts)
+            )
 
-        # Keep the calibrated curve intact and apply only the interpolated
-        # zero-rate shock. Interpolating shocked discount factors between the
-        # sparse sensitivity tenors would replace the original curve shape
-        # between those tenors, making each risk bump include an unintended
-        # curve rebuild.
-        out = float(base_curve(tt) * np.exp(-tt * zero_rate_shift))
+        # Keep the calibrated curve intact and apply the ORE-consistent
+        # log-discount shock. The base curve's shape is preserved while the
+        # shock follows the same log-linear interpolation and flat-forward
+        # extrapolation used to rebuild ORE's shifted zero-rate curve.
+        out = float(base_curve(tt) * np.exp(log_discount_shift))
         scalar_cache[tt] = out
         return out
 

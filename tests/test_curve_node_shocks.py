@@ -29,9 +29,32 @@ def test_zero_rate_shock_interpolates_the_bump_without_rebuilding_base_curve():
         _nonlinear_discount_curve, [1.0, 5.0], [shift, 0.0]
     )
 
-    # At 3Y the zero-rate shock is halfway between the 1Y and 5Y buckets.
-    expected = _nonlinear_discount_curve(3.0) * math.exp(-3.0 * shift * 0.5)
+    # ORE interpolates the shifted discount factors in log space between
+    # the sensitivity pillars. The 3Y log-discount shock is halfway between
+    # the 1Y and 5Y shocks.
+    expected = _nonlinear_discount_curve(3.0) * math.exp(-shift * 0.5)
     assert shocked(3.0) == pytest.approx(expected, rel=0.0, abs=1.0e-14)
+
+
+def test_zero_rate_shock_extrapolates_the_last_log_discount_segment():
+    shift = 1.0e-4
+    shocked = _build_zero_rate_shocked_curve(
+        _nonlinear_discount_curve, [1.0, 5.0], [shift, 0.0]
+    )
+
+    # The 1Y shock tapers to zero at 5Y, then ORE's flat-forward
+    # extrapolation continues the last log-discount segment beyond 5Y.
+    expected = _nonlinear_discount_curve(7.0) * math.exp(shift * 0.5)
+    assert shocked(7.0) == pytest.approx(expected, rel=0.0, abs=1.0e-14)
+
+
+def test_single_zero_rate_node_is_a_parallel_shift():
+    shift = 1.0e-4
+    shocked = _build_zero_rate_shocked_curve(_nonlinear_discount_curve, [1.0], [shift])
+
+    for time in (0.5, 1.0, 3.0, 7.0):
+        expected = _nonlinear_discount_curve(time) * math.exp(-time * shift)
+        assert shocked(time) == pytest.approx(expected, rel=0.0, abs=1.0e-14)
 
 
 def test_named_forward_curve_shock_does_not_bump_same_tenor_curve():
