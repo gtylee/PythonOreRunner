@@ -8293,6 +8293,7 @@ class PythonLgmAdapter:
         fba_total = 0.0
         fca_total = 0.0
         mva_total = 0.0
+        xva_by_netting_set: Dict[str, Dict[str, float]] = {}
         own_name = _own_name_from_runtime(snapshot).upper()
         borrow_spread, lend_spread = _effective_funding_spreads(snapshot, inputs, own_name)
         funding_ois_curve = inputs.xva_discount_curve or df_base
@@ -8336,23 +8337,34 @@ class PythonLgmAdapter:
             dpd_b = np.clip(np.concatenate(([0.0], own_q[:-1] - own_q[1:])), 0.0, None)
             lgd = 1.0 - float(inputs.recovery_rates.get(cpty, 0.4))
             lgd_own = 1.0 - float(inputs.recovery_rates.get(own_name, 0.4))
-            cva_total += float(np.sum(discount_weight * epe_vec * dpd_c * lgd))
-            dva_total += float(np.sum(discount_weight * ene_vec * dpd_b * lgd_own))
+            ns_cva = float(np.sum(discount_weight * epe_vec * dpd_c * lgd))
+            ns_dva = float(np.sum(discount_weight * ene_vec * dpd_b * lgd_own))
+            cva_total += ns_cva
+            dva_total += ns_dva
+            ns_fba = 0.0
+            ns_fca = 0.0
             dt = np.diff(obs_times, prepend=0.0)
             if obs_funding_borrow_df is not None and obs_funding_lend_df is not None:
                 surv_joint = q_c[:-1] * own_q[:-1]
                 dcf_borrow = obs_funding_borrow_df[:-1] / obs_funding_borrow_df[1:] - obs_funding_ois_df[:-1] / obs_funding_ois_df[1:]
                 dcf_lend = obs_funding_lend_df[:-1] / obs_funding_lend_df[1:] - obs_funding_ois_df[:-1] / obs_funding_ois_df[1:]
-                fca_total += float(np.sum(surv_joint * epe_vec[1:] * dcf_borrow))
-                fba_total += float(np.sum(surv_joint * ene_vec[1:] * dcf_lend))
+                ns_fca = float(np.sum(surv_joint * epe_vec[1:] * dcf_borrow))
+                ns_fba = float(np.sum(surv_joint * ene_vec[1:] * dcf_lend))
             else:
                 # Exposures are already in the base numeraire, so the spread-only
                 # approximation must not apply a second discount factor.
-                fba_total += float(np.sum(ene_vec * dt * lend_spread))
-                fca_total += float(np.sum(epe_vec * dt * borrow_spread))
+                ns_fba = float(np.sum(ene_vec * dt * lend_spread))
+                ns_fca = float(np.sum(epe_vec * dt * borrow_spread))
+            fba_total += ns_fba
+            fca_total += ns_fca
             # Use a liability-side IM funding proxy with negative sign to align
             # with ORE report convention direction.
-            mva_total += float(-np.sum(ene_vec * dt * 0.00012))
+            ns_mva = float(-np.sum(ene_vec * dt * 0.00012))
+            mva_total += ns_mva
+            xva_by_netting_set[ns] = {
+                "CVA": ns_cva, "DVA": ns_dva, "FBA": ns_fba,
+                "FCA": ns_fca, "MVA": ns_mva,
+            }
             exposure_cube_payload[ns] = {
                 "times": obs_times.tolist(),
                 "closeout_times": obs_closeout_times.tolist(),
@@ -8474,6 +8486,7 @@ class PythonLgmAdapter:
             "mpor_days": int(inputs.mpor.mpor_days),
             "mpor_mode": "sticky",
             "mpor_source": inputs.mpor.source,
+            "xva_by_netting_set": xva_by_netting_set,
         }
         cmsspread_trades = [
             spec.trade.trade_id

@@ -2042,6 +2042,15 @@ class TestOreSnapshotCli(unittest.TestCase):
                 -(trade_npvs["cap_01"] + trade_npvs["floor_01"]),
                 delta=1.0e-6,
             )
+            output_dir = root / "artifacts" / "Example_6"
+            with (output_dir / "xva.csv").open(encoding="utf-8", newline="") as handle:
+                xva_rows = list(csv.DictReader(handle))
+            self.assertEqual(
+                {row["NettingSetId"] for row in xva_rows},
+                {"CPTY_A", "CPTY_B"},
+            )
+            self.assertTrue((output_dir / "exposure_nettingset_CPTY_A.csv").is_file())
+            self.assertTrue((output_dir / "exposure_nettingset_CPTY_B.csv").is_file())
 
     def test_swap_portfolio_xva_runs_across_multiple_netting_sets(self):
         with tempfile.TemporaryDirectory() as tmp:

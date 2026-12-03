@@ -6848,6 +6848,8 @@ def _compute_portfolio_xva_case(
         "pv_total_trade_cube_abs_diff": abs(pricing_t0_npv_total - cube_t0_npv_total),
         "pv_total_trade_pricing_abs_diff": abs(float(result.pv_total) - pricing_t0_npv_total),
         "python_trade_exposure_profiles": per_trade_exposure_profiles,
+        "python_exposure_profiles_by_netting_set": netting_profiles,
+        "python_xva_by_netting_set": dict(result.metadata.get("xva_by_netting_set", {})),
         "parity_not_compared": npv_csv is None or xva_csv is None,
         "ore_output_artifacts_used_by_runtime": False,
         "portfolio_trade_ids_by_netting_set": portfolio_summary.get("trade_ids_by_netting_set", {}),
@@ -8229,11 +8231,35 @@ def _write_ore_compatible_reports(case_out_dir: Path, case_summary: dict[str, An
             f"{_one_year_profile_value(trade_profile, 'time_weighted_basel_epe') or xva.get('py_basel_epe', 0.0):.2f}",
             f"{_one_year_profile_value(trade_profile, 'time_weighted_basel_eepe') or xva.get('py_basel_eepe', 0.0):.2f}",
         ]
+        xva_by_netting_set = dict(
+            (case_summary.get("diagnostics") or {}).get("python_xva_by_netting_set") or {}
+        )
         with open(case_out_dir / "xva.csv", "w", encoding="utf-8", newline="") as handle:
             writer = csv.writer(handle)
             writer.writerow(xva_headers)
-            writer.writerow(agg_row)
-            writer.writerow(trade_row)
+            if xva_by_netting_set:
+                for ns_id, values in xva_by_netting_set.items():
+                    profile = dict(
+                        (case_summary.get("diagnostics") or {})
+                        .get("python_exposure_profiles_by_netting_set", {})
+                        .get(ns_id, {})
+                    )
+                    writer.writerow([
+                        "", ns_id,
+                        f"{float(values.get('CVA', 0.0)):.2f}",
+                        f"{float(values.get('DVA', 0.0)):.2f}",
+                        f"{float(values.get('FBA', 0.0)):.2f}",
+                        f"{float(values.get('FCA', 0.0)):.2f}",
+                        "0.00", "0.00", "0.00", "0.00", "0.00", "0.00", "0.00", "0.00", "0.00", "0.00", "0.00",
+                        f"{float(values.get('CVA', 0.0)):.2f}",
+                        f"{float(values.get('DVA', 0.0)):.2f}",
+                        "None",
+                        f"{_one_year_profile_value(profile, 'time_weighted_basel_epe') or 0.0:.2f}",
+                        f"{_one_year_profile_value(profile, 'time_weighted_basel_eepe') or 0.0:.2f}",
+                    ])
+            else:
+                writer.writerow(agg_row)
+                writer.writerow(trade_row)
     if exposure_dates and exposure_times and py_epe and py_ene and py_pfe:
         trade_headers = [
             "#TradeId", "Date", "Time", "EPE", "ENE", "AllocatedEPE", "AllocatedENE", "PFE",
@@ -8345,6 +8371,41 @@ def _write_ore_compatible_reports(case_out_dir: Path, case_summary: dict[str, An
             writer = csv.writer(handle)
             writer.writerow(trade_exposure_headers)
             writer.writerows(rows)
+
+    netting_profiles = dict(
+        (case_summary.get("diagnostics") or {}).get("python_exposure_profiles_by_netting_set") or {}
+    )
+    netting_headers = [
+        "#NettingSet", "Date", "Time", "EPE", "ENE", "PFE", "ExpectedCollateral",
+        "BaselEE", "BaselEEE", "TimeWeightedBaselEPE", "TimeWeightedBaselEEPE",
+    ]
+    for ns_id, profile in netting_profiles.items():
+        dates = list(profile.get("dates") or [])
+        series = {
+            "times": list(profile.get("times") or []),
+            "epe": list(profile.get("closeout_epe") or []),
+            "ene": list(profile.get("closeout_ene") or []),
+            "pfe": list(profile.get("pfe") or []),
+            "collateral": list(profile.get("expected_collateral") or []),
+            "basel_ee": list(profile.get("basel_ee") or []),
+            "basel_eee": list(profile.get("basel_eee") or []),
+            "tw_epe": list(profile.get("time_weighted_basel_epe") or []),
+            "tw_eepe": list(profile.get("time_weighted_basel_eepe") or []),
+        }
+        if not dates or any(len(values) != len(dates) for values in series.values()):
+            raise ValueError(f"invalid Python netting-set exposure profile for '{ns_id}'")
+        with open(case_out_dir / f"exposure_nettingset_{ns_id}.csv", "w", encoding="utf-8", newline="") as handle:
+            writer = csv.writer(handle)
+            writer.writerow(netting_headers)
+            writer.writerows([
+                [
+                    ns_id, day, _fmt_float(float(series["times"][i])),
+                    f"{float(series['epe'][i]):.2f}", f"{float(series['ene'][i]):.2f}",
+                    f"{float(series['pfe'][i]):.2f}", f"{float(series['collateral'][i]):.2f}",
+                    f"{float(series['basel_ee'][i]):.2f}", f"{float(series['basel_eee'][i]):.2f}",
+                    f"{float(series['tw_epe'][i]):.2f}", f"{float(series['tw_eepe'][i]):.2f}",
+                ] for i, day in enumerate(dates)
+            ])
 
 
 def _copy_native_ore_reports(ore_xml: Path, case_out_dir: Path) -> None:
