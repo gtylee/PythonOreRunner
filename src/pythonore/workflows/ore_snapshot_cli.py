@@ -2340,11 +2340,18 @@ def _requested_xva_metrics_from_ore_xml(ore_xml: Path) -> list[str]:
         for node in analytic.findall("./Parameter")
     }
     requested: list[str] = []
+    xva_calculation_enabled = any(
+        params.get(name, default).strip().upper() == "Y"
+        for name, default in (("cva", "Y"), ("dva", "N"), ("fva", "N"), ("mva", "N"))
+    )
     if params.get("cva", "Y").strip().upper() != "N":
         requested.append("CVA")
     if params.get("dva", "N").strip().upper() == "Y":
         requested.append("DVA")
-    if params.get("fva", "N").strip().upper() == "Y":
+    if params.get("fva", "N").strip().upper() == "Y" or (
+        xva_calculation_enabled
+        and (params.get("fvaBorrowingCurve", "").strip() or params.get("fvaLendingCurve", "").strip())
+    ):
         requested.append("FVA")
     return requested
 
@@ -6662,6 +6669,7 @@ def _compute_portfolio_xva_case(
     # currencies in ``pv_total`` and can depend on ORE report data.
     config_params["python.use_ore_flow_amounts_t0"] = "N"
     config_params["python.strict_ore_inputs"] = "Y"
+    config_params.setdefault("python.curve_fit_mode", "ore_fit")
     config_params["python.use_ore_output_curves"] = "N"
     config_params["python.use_ore_output_lgm_params"] = "N"
     source = str(lgm_param_source or "auto").strip().lower()
@@ -6669,6 +6677,15 @@ def _compute_portfolio_xva_case(
         raise NotImplementedError("Python portfolio XVA cannot use ORE calibration output at runtime")
     config_params["python.lgm_param_source"] = "python" if source == "auto" else source
     runtime = snapshot.config.runtime
+    runtime_analytics = tuple(snapshot.config.analytics)
+    xva_analytic = runtime.xva_analytic if runtime is not None else None
+    has_funding_curves = bool(
+        config_params.get("xva.fvaBorrowingCurve")
+        or config_params.get("xva.fvaLendingCurve")
+        or (xva_analytic and (xva_analytic.fva_borrowing_curve or xva_analytic.fva_lending_curve))
+    )
+    if has_funding_curves:
+        runtime_analytics = tuple(dict.fromkeys((*runtime_analytics, "FVA")))
     if runtime is not None:
         simulation = runtime.simulation
         runtime = replace(runtime, simulation=replace(simulation, seed=int(seed)))
@@ -6677,6 +6694,7 @@ def _compute_portfolio_xva_case(
         config=replace(
             snapshot.config,
             num_paths=effective_paths,
+            analytics=runtime_analytics,
             params=config_params,
             runtime=runtime,
         ),

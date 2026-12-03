@@ -3855,6 +3855,26 @@ class TestOreSnapshotCli(unittest.TestCase):
         self.assertTrue(result["pass_flags"]["xva_fca"])
         self.assertTrue(result["pass_all"])
 
+    def test_requested_xva_metrics_include_funding_curves_even_when_fva_flag_is_off(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ore_xml = Path(tmp) / "ore.xml"
+            ore_xml.write_text(
+                """<ORE>
+  <Analytics><Analytic type="xva">
+    <Parameter name="active">Y</Parameter>
+    <Parameter name="cva">Y</Parameter>
+    <Parameter name="dva">N</Parameter>
+    <Parameter name="fva">N</Parameter>
+    <Parameter name="fvaBorrowingCurve">BANK_EUR_BORROW</Parameter>
+    <Parameter name="fvaLendingCurve">BANK_EUR_LEND</Parameter>
+  </Analytic></Analytics>
+</ORE>""",
+                encoding="utf-8",
+            )
+            metrics = ore_snapshot_cli._requested_xva_metrics_from_ore_xml(ore_xml)
+
+        self.assertEqual(metrics, ["CVA", "FVA"])
+
     def test_run_case_uses_portfolio_xva_branch_for_multi_trade_portfolios(self):
         args = ore_snapshot_cli.build_parser().parse_args([str(REAL_CASE_XML), "--xva"])
         fake_summary = ore_snapshot_cli.SnapshotComputation(

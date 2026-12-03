@@ -4034,6 +4034,8 @@ def test_loader_includes_symmetric_dva_when_ore_reports_it_with_cva(tmp_path):
       <Parameter name="dva">N</Parameter>
       <Parameter name="calculationType">Symmetric</Parameter>
       <Parameter name="dvaName">DVA</Parameter>
+      <Parameter name="fvaBorrowingCurve">BANK_EUR_BORROW</Parameter>
+      <Parameter name="fvaLendingCurve">BANK_EUR_LEND</Parameter>
     </Analytic>
   </Analytics>
 </ORE>
@@ -4044,6 +4046,8 @@ def test_loader_includes_symmetric_dva_when_ore_reports_it_with_cva(tmp_path):
 
     assert "CVA" in snapshot.config.analytics
     assert "DVA" in snapshot.config.analytics
+    assert snapshot.config.params["xva.fvaBorrowingCurve"] == "BANK_EUR_BORROW"
+    assert snapshot.config.params["xva.fvaLendingCurve"] == "BANK_EUR_LEND"
 
 
 def test_native_observation_grid_excludes_market_and_calibration_tenors():
@@ -4085,6 +4089,53 @@ def test_native_observation_grid_uses_ore_calendar_dates():
 
     assert dates == ("2016-02-05", "2016-03-07", "2016-04-05", "2016-05-05", "2016-06-06")
     np.testing.assert_allclose(times[:3], [0.0, 31.0 / 366.0, 60.0 / 366.0])
+
+
+def test_native_observation_grid_matches_ore_joint_currency_calendar():
+    from pythonore.compute import irs_xva_utils
+
+    simulation_xml = """
+<Simulation>
+  <Parameters>
+    <Grid>290,2W</Grid>
+    <Calendar>EUR,USD,GBP,CHF</Calendar>
+  </Parameters>
+</Simulation>
+"""
+    times, dates = _parse_ore_exposure_date_grid_from_simulation_xml_text(
+        simulation_xml,
+        "2016-02-05",
+        irs_xva_utils,
+    )
+
+    assert len(dates) == 291
+    assert dates[31] == "2017-04-18"  # Good Friday and Easter Monday
+    assert dates[56] == "2018-04-03"
+    assert dates[109] == "2020-04-14"
+    assert dates[111] == "2020-05-11"  # UK VE Day bank holiday
+    assert dates[114] == "2020-06-19"  # ORE's settlement calendar history
+    assert dates[154] == "2022-01-04"
+    assert dates[284] == "2026-12-29"
+    assert times[114] == pytest.approx(4.368852459016393)
+
+
+def test_native_observation_grid_rejects_unknown_calendar():
+    from pythonore.compute import irs_xva_utils
+
+    simulation_xml = """
+<Simulation>
+  <Parameters>
+    <Grid>4,1M</Grid>
+    <Calendar>NOT_A_REAL_CALENDAR</Calendar>
+  </Parameters>
+</Simulation>
+"""
+    with pytest.raises(ValueError, match="unsupported ORE exposure-grid calendar"):
+        _parse_ore_exposure_date_grid_from_simulation_xml_text(
+            simulation_xml,
+            "2016-02-05",
+            irs_xva_utils,
+        )
 
 
 def test_curve_values_does_not_reuse_stale_callable_id_cache():

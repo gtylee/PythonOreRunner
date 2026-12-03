@@ -190,7 +190,11 @@ class XVALoader:
             base_currency=base_currency,
             analytics=metrics,
             num_paths=num_paths,
-            params={**setup, **{f"market.{k}": v for k, v in markets.items()}},
+            params={
+                **setup,
+                **{f"market.{k}": v for k, v in markets.items()},
+                **{f"xva.{k}": v for k, v in xva_params.items()},
+            },
             xml_buffers=xml_buffers,
             mpor=_resolve_snapshot_mpor(
                 base_currency=base_currency,

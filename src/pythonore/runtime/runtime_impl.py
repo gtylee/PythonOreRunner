@@ -7796,12 +7796,73 @@ def _parse_ore_exposure_date_grid_from_simulation_xml_text(
     if n <= 0 or amount <= 0:
         return None
 
-    calendar = (root.findtext("./Parameters/Calendar") or "TARGET").strip() or "TARGET"
+    calendar_name = (root.findtext("./Parameters/Calendar") or "TARGET").strip() or "TARGET"
+    ql = irs_utils.ql
+    if ql is None:
+        raise RuntimeError("QuantLib is required to reproduce ORE exposure-grid calendars")
+
+    # ORE's parseCalendar() treats comma-separated names as a JointCalendar
+    # with JoinHolidays. Build that calendar here instead of using the lighter
+    # schedule helper, whose USD alias and holiday rules are not identical to
+    # ORE's simulation-grid rules.
+    supported_calendar_names = {
+        "TARGET", "EUR", "USD", "US", "UNITEDSTATES", "USNY", "US-GOVERNMENTBOND",
+        "GBP", "GB", "UK", "UNITEDKINGDOM", "LONDON", "CHF", "SWITZERLAND",
+        "JPY", "JP", "JAPAN", "CAD", "CANADA", "SEK", "SWEDEN", "AUD", "AUSTRALIA",
+        "NZD", "NEWZEALAND", "US-NYSE", "XNYS",
+    }
+
+    def parse_calendar(name: str):
+        value = name.strip()
+        upper = value.upper()
+        if upper.startswith("JOINHOLIDAYS(") or upper.startswith("JOINBUSINESSDAYS("):
+            inner = value[value.find("(") + 1 : value.rfind(")")]
+            names = [part.strip() for part in inner.split(",") if part.strip()]
+        elif "," in value:
+            names = [part.strip() for part in value.split(",") if part.strip()]
+        else:
+            names = []
+        if names:
+            calendars = [parse_calendar(part) for part in names]
+            return ql.JointCalendar(calendars)
+        if upper not in supported_calendar_names:
+            raise ValueError(f"unsupported ORE exposure-grid calendar '{value}'")
+        if upper in {"USD", "US", "UNITEDSTATES"}:
+            return ql.UnitedStates(ql.UnitedStates.Settlement)
+        if upper == "USNY":
+            return ql.UnitedStates(ql.UnitedStates.Settlement)
+        if upper == "US-GOVERNMENTBOND":
+            return ql.UnitedStates(ql.UnitedStates.GovernmentBond)
+        if upper in {"US-NYSE", "XNYS"}:
+            return ql.UnitedStates(ql.UnitedStates.NYSE)
+        if upper in {"GBP", "GB", "UK", "UNITEDKINGDOM", "LONDON"}:
+            return ql.UnitedKingdom()
+        if upper in {"CHF", "SWITZERLAND"}:
+            return ql.Switzerland()
+        if upper in {"JPY", "JP", "JAPAN"}:
+            return ql.Japan()
+        if upper in {"CAD", "CANADA"}:
+            return ql.Canada()
+        if upper in {"SEK", "SWEDEN"}:
+            return ql.Sweden()
+        if upper in {"AUD", "AUSTRALIA"}:
+            return ql.Australia()
+        if upper in {"NZD", "NEWZEALAND"}:
+            return ql.NewZealand()
+        return ql.TARGET()
+
+    grid_calendar = parse_calendar(calendar_name)
     asof_dt = irs_utils._parse_yyyymmdd(_normalize_asof_date(asof))
+    ql_asof = irs_utils._ql_date_from_py(asof_dt)
+    ql_unit = {"D": ql.Days, "W": ql.Weeks, "M": ql.Months, "Y": ql.Years}[unit]
     dates: list[date] = [asof_dt]
     for i in range(1, n + 1):
-        unadjusted = irs_utils._shift_date_by_tenor(asof_dt, amount * i, unit)
-        dates.append(irs_utils._adjust_date(unadjusted, "F", calendar))
+        period = ql.Period(amount * i, ql_unit)
+        if unit == "D":
+            adjusted = grid_calendar.adjust(ql_asof + period, ql.Following)
+        else:
+            adjusted = grid_calendar.advance(ql_asof, period, ql.Following, False)
+        dates.append(date(int(adjusted.year()), int(adjusted.month()), int(adjusted.dayOfMonth())))
 
     unique_dates: list[date] = []
     seen: set[date] = set()
@@ -7810,7 +7871,15 @@ def _parse_ore_exposure_date_grid_from_simulation_xml_text(
             unique_dates.append(d)
             seen.add(d)
     times = np.asarray(
-        [float(irs_utils._time_from_dates(asof_dt, d, "ActualActual(ISDA)")) for d in unique_dates],
+        [
+            float(
+                ql.ActualActual(ql.ActualActual.ISDA).yearFraction(
+                    ql_asof,
+                    irs_utils._ql_date_from_py(d),
+                )
+            )
+            for d in unique_dates
+        ],
         dtype=float,
     )
     return times, tuple(d.isoformat() for d in unique_dates)
