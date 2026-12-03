@@ -2011,6 +2011,38 @@ class TestOreSnapshotCli(unittest.TestCase):
             self.assertEqual(payload["trade_id"], "cap_01")
             self.assertIn("py_cva", payload["xva"])
 
+    def test_capfloor_xva_python_mode_uses_input_only_portfolio_runtime(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            with patch(
+                "pythonore.workflows.ore_snapshot_cli._find_reference_output_file",
+                side_effect=AssertionError("Python cap/floor XVA must not read ORE reports"),
+            ):
+                rc = ore_snapshot_cli.main(
+                    [
+                        str(CAPFLOOR_CASE_XML),
+                        "--xva",
+                        "--engine",
+                        "python",
+                        "--paths",
+                        "32",
+                        "--output-root",
+                        str(root / "artifacts"),
+                    ]
+                )
+            self.assertIn(rc, (0, 1))
+            payload = json.loads((root / "artifacts" / "Example_6" / "summary.json").read_text(encoding="utf-8"))
+            self.assertEqual(payload["diagnostics"]["engine"], "python-lgm-portfolio")
+            self.assertFalse(payload["diagnostics"]["ore_output_artifacts_used_by_runtime"])
+            self.assertIsNone(payload["xva"]["ore_cva"])
+            self.assertIn("py_cva", payload["xva"])
+            trade_npvs = payload["diagnostics"]["python_trade_t0_npv_base"]
+            self.assertAlmostEqual(
+                trade_npvs["collar_02"],
+                -(trade_npvs["cap_01"] + trade_npvs["floor_01"]),
+                delta=1.0e-6,
+            )
+
     def test_swap_portfolio_xva_runs_across_multiple_netting_sets(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

@@ -1495,32 +1495,38 @@ class PythonLgmAdapter:
                     capfloor_pv_accounted = True
                 else:
                     definition = spec.sticky_state.get("definition")
+                    definitions = list(spec.sticky_state.get("definitions") or ([definition] if definition is not None else []))
                     index_name = str(spec.sticky_state.get("index_name", ""))
-                    if definition is not None:
+                    if definitions:
                         p_disc = inputs.discount_curves[spec.ccy]
                         p_fwd = self._resolve_index_curve(inputs, spec.ccy, index_name)
+                        capfloor_model = self._model_for_currency(pricing_ctx, spec.ccy)
+                        capfloor_paths = self._paths_for_currency(pricing_ctx, spec.ccy)
                         capfloor_t0 = float(inputs.times[valuation_idx[0]])
                         realized_forward = None
+                        capfloor_pv = np.zeros((capfloor_paths.shape[1],), dtype=float)
                         fixings = self._fixings_lookup(snapshot)
-                        if fixings and getattr(definition, "fixing_date", None) is not None:
-                            pay = np.asarray(definition.pay_time, dtype=float)
-                            live = pay >= capfloor_t0 - 1.0e-12
-                            if np.any(live):
-                                fix_dates = np.asarray(definition.fixing_date, dtype=object)[live]
-                                realized_forward = np.zeros((int(np.sum(live)), x_paths.shape[1]), dtype=float)
-                                for k_local, fix_date in enumerate(fix_dates):
-                                    fixing_key = (index_name.upper(), str(fix_date))
-                                    if fixing_key in fixings:
-                                        realized_forward[k_local, :] = float(fixings[fixing_key])
-                        capfloor_pv = self._ir_options_mod.capfloor_npv(
-                            model,
-                            p_disc,
-                            p_fwd,
-                            definition,
-                            capfloor_t0,
-                            x_paths[valuation_idx[0], :],
-                            realized_forward=realized_forward,
-                        )
+                        for definition in definitions:
+                            realized_forward = None
+                            if fixings and getattr(definition, "fixing_date", None) is not None:
+                                pay = np.asarray(definition.pay_time, dtype=float)
+                                live = pay >= capfloor_t0 - 1.0e-12
+                                if np.any(live):
+                                    fix_dates = np.asarray(definition.fixing_date, dtype=object)[live]
+                                    realized_forward = np.zeros((int(np.sum(live)), capfloor_paths.shape[1]), dtype=float)
+                                    for k_local, fix_date in enumerate(fix_dates):
+                                        fixing_key = (index_name.upper(), str(fix_date))
+                                        if fixing_key in fixings:
+                                            realized_forward[k_local, :] = float(fixings[fixing_key])
+                            capfloor_pv += self._ir_options_mod.capfloor_npv(
+                                capfloor_model,
+                                p_disc,
+                                p_fwd,
+                                definition,
+                                capfloor_t0,
+                                capfloor_paths[valuation_idx[0], :],
+                                realized_forward=realized_forward,
+                            )
                         pv_total_native += float(np.mean(capfloor_pv))
                         capfloor_pv_accounted = True
             if not capfloor_pv_accounted:
@@ -2308,10 +2314,20 @@ class PythonLgmAdapter:
         if cached_state is None:
             return None
         definition = cached_state.get("definition")
-        if definition is None or getattr(definition, "trade_id", trade_id) == trade_id:
+        definitions = cached_state.get("definitions")
+        if definition is None and not definitions:
+            return cached_state
+        definition_matches = definition is None or getattr(definition, "trade_id", trade_id) == trade_id
+        definitions_match = not definitions or all(
+            getattr(item, "trade_id", trade_id) == trade_id for item in definitions
+        )
+        if definition_matches and definitions_match:
             return cached_state
         cloned = dict(cached_state)
-        cloned["definition"] = replace(definition, trade_id=trade_id)
+        if definition is not None:
+            cloned["definition"] = replace(definition, trade_id=trade_id)
+        if definitions:
+            cloned["definitions"] = [replace(item, trade_id=trade_id) for item in definitions]
         return cloned
 
     def _generic_xml_cache_key(
@@ -3799,7 +3815,12 @@ class PythonLgmAdapter:
             forward_curves: Dict[str, Callable[[float], float]] = {}
             forward_curves_by_tenor: Dict[str, Dict[str, Callable[[float], float]]] = {}
             forward_curves_by_name: Dict[str, Callable[[float], float]] = {}
-            for ccy, tenors in needed_tenors.items():
+            # An option such as a cap/floor requires a named forwarding curve
+            # even when it does not declare a swap-tenor family in its
+            # TradeSpec. Visit currencies found only in needed_forward_names
+            # too, or the active index-to-curve mapping is silently omitted.
+            for ccy in sorted(set(needed_tenors) | set(needed_forward_names)):
+                tenors = needed_tenors.get(ccy, set())
                 tenor_curves: Dict[str, Callable[[float], float]] = {}
                 for tenor in sorted(tenors):
                     normalized_tenor = _normalize_forward_tenor_family(tenor)
@@ -4608,6 +4629,20 @@ class PythonLgmAdapter:
                 )
                 pair_maturities[pair] = max(pair_maturities.get(pair, 0.0), max_pay)
                 continue
+            if spec.kind == "CapFloor" and str(spec.ccy).upper() != inputs.model_ccy.upper():
+                # ORE's CAM FX factors are oriented foreign/domestic. Market
+                # quote orientation may be the inverse (e.g. EUR/USD).
+                pair = f"{str(spec.ccy).upper()}/{inputs.model_ccy.upper()}"
+                definitions = list((spec.sticky_state or {}).get("definitions") or [])
+                if not definitions and (spec.sticky_state or {}).get("definition") is not None:
+                    definitions = [spec.sticky_state["definition"]]
+                max_pay = max(
+                    (float(np.max(np.asarray(definition.pay_time, dtype=float)))
+                     for definition in definitions if np.asarray(definition.pay_time, dtype=float).size),
+                    default=0.0,
+                )
+                pair_maturities[pair] = max(pair_maturities.get(pair, 0.0), max_pay)
+                continue
             if spec.kind == "Cashflow":
                 local_ccy = str(spec.ccy).strip().upper()
                 report_ccy = inputs.model_ccy.upper()
@@ -4633,7 +4668,11 @@ class PythonLgmAdapter:
                     max_pay = max(max_pay, float(np.max(pay)))
             pair_maturities[pair] = max(pair_maturities.get(pair, 0.0), max_pay)
         all_fx_pairs = sorted(pair_maturities)
-        fx_pairs = sorted(pair for pair in all_fx_pairs if pair in set(inputs.stochastic_fx_pairs))
+        configured_pairs = set(inputs.stochastic_fx_pairs)
+        fx_pairs = sorted(
+            pair for pair in all_fx_pairs
+            if pair in configured_pairs or "/".join(reversed(pair.split("/"))) in configured_pairs
+        )
         if not fx_pairs:
             return None
 
@@ -5742,35 +5781,48 @@ class PythonLgmAdapter:
             gearing = gearing[live]
         cap_text = (data.findtext("./Caps/Cap") or "").strip()
         floor_text = (data.findtext("./Floors/Floor") or "").strip()
-        if cap_text:
-            option_type = "cap"
-            strike = float(cap_text)
-        elif floor_text:
-            option_type = "floor"
-            strike = float(floor_text)
-        else:
+        if not cap_text and not floor_text:
             return None
         long_short = (data.findtext("./LongShort") or "Long").strip().lower()
         position = -1.0 if long_short == "short" else 1.0
         ccy = (leg.findtext("./Currency") or snapshot.config.base_currency).strip().upper()
-        definition = self._ir_options_mod.CapFloorDef(
-            trade_id=trade.trade_id,
-            ccy=ccy,
-            option_type=option_type,
-            start_time=start_t,
-            end_time=end_t,
-            pay_time=pay_t,
-            accrual=accr,
-            notional=notionals,
-            strike=np.full_like(accr, strike),
-            gearing=np.asarray(gearing, dtype=float),
-            spread=np.asarray(spread, dtype=float),
-            fixing_time=fixing_t,
-            fixing_date=np.asarray([d.isoformat() for d in fixing_dates], dtype=object)[live],
-            position=position,
-        )
+        common_definition = {
+            "trade_id": trade.trade_id,
+            "ccy": ccy,
+            "start_time": start_t,
+            "end_time": end_t,
+            "pay_time": pay_t,
+            "accrual": accr,
+            "notional": notionals,
+            "gearing": np.asarray(gearing, dtype=float),
+            "spread": np.asarray(spread, dtype=float),
+            "fixing_time": fixing_t,
+            "fixing_date": np.asarray([d.isoformat() for d in fixing_dates], dtype=object)[live],
+        }
+        definitions = []
+        if cap_text:
+            definitions.append(
+                self._ir_options_mod.CapFloorDef(
+                    **common_definition,
+                    option_type="cap",
+                    strike=np.full_like(accr, float(cap_text)),
+                    position=position,
+                )
+            )
+        if floor_text:
+            definitions.append(
+                self._ir_options_mod.CapFloorDef(
+                    **common_definition,
+                    option_type="floor",
+                    strike=np.full_like(accr, float(floor_text)),
+                    # ORE defines a collar as long cap minus long floor.
+                    position=-position if cap_text else position,
+                )
+            )
+        definition = definitions[0]
         result = {
             "definition": definition,
+            "definitions": definitions,
             "ccy": ccy,
             "index_name": index_name,
             "index_accrual": index_accrual,
@@ -8747,6 +8799,9 @@ def _parse_stochastic_fx_pairs_from_simulation_xml_text(
         for spec in trade_specs:
             if spec.kind == "IRS" and str(spec.ccy).upper() != str(model_ccy).upper():
                 pairs.add(f"{str(model_ccy).upper()}/{str(spec.ccy).upper()}")
+                continue
+            if spec.kind == "CapFloor" and str(spec.ccy).upper() != str(model_ccy).upper():
+                pairs.add(f"{str(spec.ccy).upper()}/{str(model_ccy).upper()}")
                 continue
             if spec.kind != "RateSwap":
                 continue

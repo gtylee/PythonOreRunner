@@ -1975,6 +1975,34 @@ def test_native_runtime_supports_generic_cashflow_capfloor_and_swaption():
     assert coverage["unsupported"] == []
 
 
+def test_input_only_capfloor_loads_named_forward_curve_from_active_market_config():
+    input_dir = Path(__file__).resolve().parents[1] / "Examples" / "Exposure" / "Input"
+    snapshot = XVALoader.from_files(str(input_dir), ore_file="ore_capfloor.xml")
+    snapshot = replace(
+        snapshot,
+        config=replace(
+            snapshot.config,
+            analytics=("CVA",),
+            num_paths=32,
+            params={
+                **snapshot.config.params,
+                "python.curve_fit_mode": "ore_fit",
+                "python.strict_ore_inputs": "Y",
+                "python.use_ore_output_curves": "N",
+                "python.use_ore_output_lgm_params": "N",
+                "python.lgm_param_source": "python",
+            },
+        ),
+    )
+    mapped = XVAEngine(adapter=DeterministicToyAdapter()).create_session(snapshot).state.mapped_inputs
+    adapter = PythonLgmAdapter(fallback_to_swig=False)
+    result = adapter.run(snapshot, mapped=mapped, run_id="capfloor-input-only-forward-curve")
+
+    assert result.metadata["coverage"]["unsupported"] == []
+    assert result.metadata["input_provenance"]["market"] == "ore_quote_fit"
+    assert "CVA" in result.xva_by_metric
+
+
 def test_native_runtime_fva_uses_explicit_funding_curves_from_market_overlay():
     runtime = RuntimeConfig(
         xva_analytic=XVAAnalyticConfig(

@@ -566,6 +566,7 @@ def _market_capfloor_terms(adapter: Any, spec: Any, ctx: Any) -> dict[str, Any] 
         dtype=float,
     ).reshape(-1)[:size]
     return {
+        "currency": str(spec.ccy).upper(),
         "config": config,
         "simulate_capfloor_vols": simulate_capfloor_vols,
         "time_decay": time_decay,
@@ -644,7 +645,8 @@ def _market_realized_forward_paths(
 ) -> np.ndarray:
     ir_options = adapter._ir_options_mod
     times = np.asarray(ctx.inputs.times, dtype=float)
-    x_paths = np.asarray(ctx.x_paths, dtype=float)
+    x_paths = np.asarray(adapter._paths_for_currency(ctx, terms["currency"]), dtype=float)
+    model = adapter._model_for_currency(ctx, terms["currency"])
     fixing_time = np.asarray(terms["fixing_time"], dtype=float)
     realized = np.zeros((fixing_time.size, x_paths.shape[1]), dtype=float)
     fixings = adapter._fixings_lookup(ctx.snapshot)
@@ -678,7 +680,7 @@ def _market_realized_forward_paths(
         indices = future[np.abs(fixing_time[future] - fixing_t) <= 1.0e-12]
         x_fix = ir_options.interpolate_path_grid(times, x_paths, float(fixing_t))[0, :]
         realized[indices, :] = ir_options.forward_rate_from_bonds(
-            ctx.model,
+            model,
             terms["p_disc"],
             terms["p_target"],
             float(fixing_t),
@@ -700,12 +702,12 @@ def market_capfloor_npv_paths(adapter: Any, spec: Any, ctx: Any) -> np.ndarray |
         return None
 
     definition = terms["definition"]
-    model = ctx.model
+    model = adapter._model_for_currency(ctx, spec.ccy)
     p_disc = terms["p_disc"]
     p_fwd = terms["p_target"]
     ir_options = adapter._ir_options_mod
     times = np.asarray(ctx.inputs.times, dtype=float)
-    x_paths = np.asarray(ctx.x_paths, dtype=float)
+    x_paths = np.asarray(adapter._paths_for_currency(ctx, spec.ccy), dtype=float)
     if x_paths.shape[0] != times.size:
         return None
 

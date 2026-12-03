@@ -20,6 +20,33 @@ def price_trade_capfloor_paths(
         ctx.last_trade_backend = "capfloor-missing-state"
         ctx.last_trade_backend_detail = "no-sticky-state"
         return None, False
+    definitions = list(spec.sticky_state.get("definitions") or [])
+    if len(definitions) > 1:
+        total = np.zeros((ctx.n_times, ctx.n_paths), dtype=float)
+        backends: list[str] = []
+        details: list[str] = []
+        for definition_item in definitions:
+            state = dict(spec.sticky_state)
+            state["definition"] = definition_item
+            state["definitions"] = [definition_item]
+            component = _TradeSpec(
+                trade=spec.trade,
+                kind=spec.kind,
+                notional=spec.notional,
+                ccy=spec.ccy,
+                legs=spec.legs,
+                sticky_state=state,
+            )
+            values, unsupported = price_trade_capfloor_paths(adapter, component, ctx)
+            if values is None or unsupported:
+                return None, unsupported
+            total += values
+            backends.append(ctx.last_trade_backend)
+            if ctx.last_trade_backend_detail:
+                details.append(ctx.last_trade_backend_detail)
+        ctx.last_trade_backend = "capfloor-components[" + ",".join(backends) + "]"
+        ctx.last_trade_backend_detail = ";".join(details)
+        return total, False
     definition = spec.sticky_state.get("definition")
     index_name = str(spec.sticky_state.get("index_name", ""))
     if definition is None:
@@ -69,16 +96,18 @@ def price_trade_capfloor_paths(
 
     p_disc = ctx.inputs.discount_curves[spec.ccy]
     p_fwd = adapter._resolve_index_curve(ctx.inputs, spec.ccy, index_name)
+    model = adapter._model_for_currency(ctx, spec.ccy)
+    x_paths = adapter._paths_for_currency(ctx, spec.ccy)
     if ctx.irs_backend is None:
         ctx.last_trade_backend = "capfloor-numpy"
         ctx.last_trade_backend_detail = "capfloor_npv_paths"
         vals = adapter._ir_options_mod.capfloor_npv_paths(
-            model=ctx.model,
+            model=model,
             p0_disc=p_disc,
             p0_fwd=p_fwd,
             capfloor=definition,
             times=ctx.inputs.times,
-            x_paths=ctx.x_paths,
+            x_paths=x_paths,
             lock_fixings=True,
             fixings=adapter._fixings_lookup(ctx.snapshot),
             fixing_index=index_name,
@@ -135,12 +164,12 @@ def price_trade_capfloor_paths(
         )
         ctx.torch_curve_cache[fwd_key] = fwd_curve
     vals = torch_capfloor_pricer(
-        ctx.model,
+        model,
         disc_curve,
         fwd_curve,
         definition,
         np.asarray(ctx.inputs.times, dtype=float),
-        ctx.x_paths,
+        x_paths,
         lock_fixings=True,
         fixings=adapter._fixings_lookup(ctx.snapshot),
         fixing_index=index_name,

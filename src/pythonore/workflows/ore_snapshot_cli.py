@@ -9250,6 +9250,15 @@ def _run_case(
             portfolio_mode = False
             if getattr(args, "trade_id", None) is None:
                 portfolio_mode = _portfolio_contains_swap_like_trade(ore_xml)
+                if engine == "python":
+                    portfolio_types = _portfolio_trade_summary(ore_xml).get("trade_types", [])
+                    # Native LGM pricing supports the full cap/floor portfolio
+                    # through the regular runtime. Keep it on this input-only
+                    # path instead of the legacy single-trade comparator,
+                    # which requires precomputed ORE exposure reports.
+                    portfolio_mode = portfolio_mode or bool(portfolio_types) and all(
+                        str(trade_type).strip() == "CapFloor" for trade_type in portfolio_types
+                    )
             if portfolio_mode:
                 base_summary = _compute_portfolio_xva_case(
                     ore_xml,
