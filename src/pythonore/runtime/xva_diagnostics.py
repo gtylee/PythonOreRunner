@@ -203,6 +203,9 @@ def compare_native_exposure_to_ore(
                 "worst_rmse": comparison["native_closeout_vs_ore_worst_rmse"],
                 "max_rmse": comparison["native_closeout_vs_ore_max_rmse"],
                 "mean_bias": comparison["native_closeout_vs_ore_mean_bias"],
+                "sticky_candidate_first_date": comparison.get("native_sticky_candidate_vs_ore_first_date"),
+                "sticky_candidate_worst_rmse": comparison.get("native_sticky_candidate_vs_ore_worst_rmse"),
+                "sticky_candidate_max_rmse": comparison.get("native_sticky_candidate_vs_ore_max_rmse"),
             }
     if per_trade_closeout:
         summary["per_trade_closeout_path_comparisons"] = per_trade_closeout
@@ -484,7 +487,10 @@ def _native_cube_split(
     }
     closeout_paths = ore_closeout_paths or {}
     closeout_dates = [str(x) for x in payload.get("closeout_dates", [])]
-    closeout_matrix = np.asarray(payload.get("closeout_npv_xva_paths", []), dtype=float)
+    # ORE rawcube Depth=1 is an undiscounted/base-currency NPV mark, not the
+    # XVA-deflated value. Compare it with the corresponding native NPV paths.
+    # Keep the deflated closeout paths in the cube payload for exposure/XVA.
+    closeout_matrix = np.asarray(payload.get("closeout_npv_paths", []), dtype=float)
     paired: list[tuple[str, np.ndarray, np.ndarray]] = []
     if closeout_matrix.ndim == 2 and closeout_dates:
         for index, date in enumerate(closeout_dates):
@@ -520,6 +526,39 @@ def _native_cube_split(
             "native_closeout_vs_ore_worst_rmse": max(metrics, key=lambda point: point["rmse"]),
             "native_closeout_vs_ore_max_rmse": max(point["rmse"] for point in metrics),
             "native_closeout_vs_ore_mean_bias": float(np.mean([point["mean_bias"] for point in metrics])),
+        })
+    sticky_matrix = np.asarray(payload.get("sticky_closeout_npv_paths", []), dtype=float)
+    sticky_pairs: list[tuple[str, np.ndarray, np.ndarray]] = []
+    if sticky_matrix.ndim == 2 and closeout_dates:
+        for index, date in enumerate(closeout_dates):
+            ore_values = closeout_paths.get(date)
+            if index >= sticky_matrix.shape[0] or ore_values is None:
+                continue
+            python_values = sticky_matrix[index, :]
+            ore_values = np.asarray(ore_values, dtype=float)
+            if python_values.size == ore_values.size and python_values.size:
+                sticky_pairs.append((date, python_values, ore_values))
+    if sticky_pairs:
+        sticky_metrics = []
+        for date, python_values, ore_values in sticky_pairs:
+            diff = python_values - ore_values
+            correlation = (
+                float(np.corrcoef(python_values, ore_values)[0, 1])
+                if python_values.size > 1 and np.std(python_values) > 0.0 and np.std(ore_values) > 0.0
+                else None
+            )
+            sticky_metrics.append({
+                "date": date,
+                "paths": int(diff.size),
+                "mean_bias": float(np.mean(diff)),
+                "rmse": float(np.sqrt(np.mean(diff * diff))),
+                "max_abs_difference": float(np.max(np.abs(diff))),
+                "correlation": correlation,
+            })
+        out.update({
+            "native_sticky_candidate_vs_ore_first_date": sticky_metrics[0],
+            "native_sticky_candidate_vs_ore_worst_rmse": max(sticky_metrics, key=lambda point: point["rmse"]),
+            "native_sticky_candidate_vs_ore_max_rmse": max(point["rmse"] for point in sticky_metrics),
         })
     return out
 

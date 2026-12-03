@@ -66,7 +66,9 @@ def test_native_cube_split_compares_paired_closeout_paths():
                         "npv_paths": [[1.0, 2.0]],
                         "npv_xva_paths": [[1.0, 2.0]],
                         "closeout_dates": ["2016-02-19"],
-                        "closeout_npv_xva_paths": [[11.0, 19.0]],
+                        "closeout_npv_paths": [[11.0, 19.0]],
+                        "closeout_npv_xva_paths": [[110.0, 190.0]],
+                        "sticky_closeout_npv_paths": [[10.0, 20.0]],
                     }
                 }
             )
@@ -85,6 +87,7 @@ def test_native_cube_split_compares_paired_closeout_paths():
     assert summary["native_closeout_vs_ore_first_date"]["mean_bias"] == 0.0
     assert summary["native_closeout_vs_ore_first_date"]["rmse"] == 1.0
     assert summary["native_closeout_vs_ore_first_date"]["correlation"] == pytest.approx(1.0)
+    assert summary["native_sticky_candidate_vs_ore_first_date"]["rmse"] == 0.0
 
 
 def test_xva_exposure_diagnostic_splits_formula_from_exposure_shape():

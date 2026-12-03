@@ -124,21 +124,29 @@ I reran a separate four-trade input-only Python case and a fresh native ORE
 baseline at 8 paths, seed 42. The Python process had only its input tree; the
 native run wrote its own simulation and XVA output in the separate ORE tree.
 The first future valuation row is 2016-02-19. Comparing paired sample columns
-to ORE `rawcube.csv` at `Depth=1` gives:
+to ORE `rawcube.csv` at `Depth=1` gives the first-date and worst-date paired
+RMSEs below. The candidate is an opt-in diagnostic reprice at the valuation
+time using the simulated state and FX spot at the corresponding closeout date,
+matching ORE's distinct path/time indices. The comparison uses undiscounted
+base-currency NPV paths on both sides; the prior comparator incorrectly used
+Python's XVA-deflated paths against ORE NPV marks. Correcting that unit pairing
+changes long-horizon residuals but does not remove the mismatch.
 
-| Trade | Existing closeout mark: mean bias | RMSE | Candidate sticky-state mark: mean bias | RMSE |
+| Trade | Existing first-date RMSE | Sticky-state candidate first-date RMSE | Existing max RMSE | Sticky-state candidate max RMSE |
 | --- | ---: | ---: | ---: | ---: |
-| Swap_1 | -€30,031 | €30,363 | -€43,746 | €43,774 |
-| Swap_2 | +€25,198 | €25,213 | +€32,005 | €32,019 |
-| Swap_3 | +€85,046 | €85,155 | +€92,942 | €93,044 |
+| GBPUSD_FWD_1Y | €12,196 | €12,126 | €2,035,730 | €24,577 |
+| Swap_1 | €30,129 | €43,661 | €484,558 | €63,031 |
+| Swap_2 | €25,000 | €31,933 | €292,788 | €59,068 |
+| Swap_3 | €84,905 | €92,947 | €376,117 | €95,095 |
 
-All three swap path correlations exceed 0.99999. The candidate used the closeout-date
-state when evaluating at the valuation time, following ORE's
-`simulatePathInterface2(pathIdx=closeOutTimeIdx, timeIdx=valuationTimeIdx)`
-and `stickyCloseOutFactors` construction in
-`OREAnalytics/orea/engine/amcvaluationengine.cpp`. This simple remapping
-increased the first-date RMSE for all three swaps, so it is not a supported
-production fix. No 1,024-path rerun was warranted.
+The sticky candidate correlations at the first date exceed 0.99999 for all four
+trades. It reduces the worst-date error substantially, especially for the FX
+forward, while increasing the first-date swap error. This supports ORE's sticky
+state/time mapping as the right convention to investigate, but the remaining
+first-date residual and nonzero max errors mean this is not yet accepted as a
+production fix. Do not replace all closeout marks with this candidate until the
+leg repricing and path/numeraire mapping are reconciled. No 1,024-path rerun is
+warranted yet.
 
 The raw input fixing file and ORE cashflow report agree on the first relevant
 historical fixings: Swap_1's GBP-LIBOR-6M fixing is 0.0074063 on 2015-09-07;
@@ -150,12 +158,14 @@ leg-level differences deserve investigation, but they do not explain the
 larger closeout marks by themselves. The diagnostic now records paired
 closeout path vectors for every trade and reports first-date and worst-date
 bias, RMSE, maximum absolute error and correlation. It does not modify values
-to fit the ORE cube. The repeated diagnostic from current code took 5.57s for
-four trades, 8 paths, and 291 reported dates, with the same metrics above.
+to fit the ORE cube. The repeated diagnostic including the opt-in candidate repricing took 5.31s
+for four trades, 8 paths, and 291 reported dates.
 
 The opt-in `python.store_npv_cube_paths=Y` diagnostic payload now carries the
-paired `closeout_npv_paths` and `closeout_npv_xva_paths`, labeled with the
-valuation dates and actual calendar-adjusted closeout times. The aggregate
+paired `closeout_npv_paths`, `closeout_npv_xva_paths`, and
+`sticky_closeout_npv_paths`, labeled with valuation dates and actual
+calendar-adjusted closeout times. The sticky candidate is diagnostic only; it
+does not alter production exposure paths. The aggregate
 closeout means now use those same closeout indices. This makes the next
 path-level comparison reproducible without exposing ORE outputs to the Python
 runtime.

@@ -1640,6 +1640,45 @@ class PythonLgmAdapter:
                 cube_payload["closeout_npv_xva_paths"] = vals_xva_obs.tolist()
                 cube_payload["dates"] = obs_dates
                 cube_payload["closeout_dates"] = obs_dates
+                # Diagnostic candidate for ORE StickyDate MPOR: value at the
+                # observation time using the state/FX realization at closeout.
+                # ORE's AMC engine passes distinct pathIdx and timeIdx vectors.
+                # Keep this opt-in so ordinary runs do not pay for a second
+                # trade valuation.
+                if inputs.mpor.enabled and bool(inputs.mpor.sticky):
+                    sticky_x = np.asarray(pricing_ctx.x_paths, dtype=float).copy()
+                    sticky_x[obs_idx, :] = pricing_ctx.x_paths[obs_closeout_idx, :]
+                    sticky_sim = pricing_ctx.shared_fx_sim
+                    if sticky_sim is not None:
+                        sim = dict(sticky_sim.sim)
+                        for section in ("x", "s", "log_s"):
+                            states = sim.get(section)
+                            if not isinstance(states, Mapping):
+                                continue
+                            shifted: dict[str, np.ndarray] = {}
+                            for key, values in states.items():
+                                array = np.asarray(values, dtype=float).copy()
+                                if array.ndim == 2 and obs_idx.size == obs_closeout_idx.size:
+                                    array[obs_idx, :] = np.asarray(values, dtype=float)[obs_closeout_idx, :]
+                                shifted[str(key)] = array
+                            sim[section] = shifted
+                        sticky_sim = _SharedFxSimulation(
+                            hybrid=sticky_sim.hybrid, sim=sim, pair_keys=sticky_sim.pair_keys
+                        )
+                    sticky_ctx = replace(
+                        pricing_ctx,
+                        x_paths=sticky_x,
+                        shared_fx_sim=sticky_sim,
+                        torch_curve_cache={},
+                        torch_rate_leg_value_cache={},
+                        capfloor_value_cache={},
+                        swaption_value_cache={},
+                        trade_value_cache={},
+                        irs_curve_cache={},
+                    )
+                    sticky_values, _ = self._price_trade_paths(spec, sticky_ctx)
+                    if sticky_values is not None:
+                        cube_payload["sticky_closeout_npv_paths"] = sticky_values[obs_idx, :].tolist()
             npv_cube_payload[spec.trade.trade_id] = cube_payload
             ns = spec.trade.netting_set
             ns_valuation_paths[ns] = ns_valuation_paths.get(ns, np.zeros_like(vals_xva_val)) + vals_xva_val
