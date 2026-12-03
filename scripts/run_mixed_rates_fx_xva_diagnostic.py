@@ -159,6 +159,18 @@ def _build_diagnostic(python_artifacts: Path, ore_output: Path) -> dict[str, Any
         str(row.get("#TradeId") or row.get("TradeId") or ""): _number(row, "NPV(Base)")
         for row in ore_npv_rows
     }
+    # Compare native ORE's simulation-generated cube at t0 with its independent
+    # pricing report. ORE can optionally apply cubeNpvOverlay; without it these
+    # values are intentionally allowed to differ.
+    ore_rawcube_path = ore_output / "rawcube.csv"
+    ore_rawcube_t0: dict[str, float] = {}
+    if ore_rawcube_path.is_file():
+        _, rawcube_rows = _read_csv(ore_rawcube_path)
+        ore_rawcube_t0 = {
+            str(row.get("#Id") or row.get("Id") or ""): float(row["Value"])
+            for row in rawcube_rows
+            if row.get("DateIndex") == "0" and row.get("Depth") == "0"
+        }
     py_xva_total = py_xva_rows[0]
     ore_xva_total = ore_xva_rows[0]
     xva_fields = ("CVA", "DVA", "FBA", "FCA", "BaselEPE", "BaselEEPE")
@@ -185,6 +197,17 @@ def _build_diagnostic(python_artifacts: Path, ore_output: Path) -> dict[str, Any
                     ),
                 }
                 for trade_id, value in sorted(python_trade_npv.items())
+            },
+            "ore_simulation_cube_t0_by_trade": {
+                trade_id: {
+                    "ore_pricing_npv_base": ore_trade_npv.get(trade_id),
+                    "ore_simulation_cube_t0_base": cube_value,
+                    "simulation_minus_pricing": (
+                        None if ore_trade_npv.get(trade_id) is None
+                        else cube_value - ore_trade_npv[trade_id]
+                    ),
+                }
+                for trade_id, cube_value in sorted(ore_rawcube_t0.items())
             },
         },
         "xva": {
