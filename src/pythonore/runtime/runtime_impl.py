@@ -3535,11 +3535,13 @@ class PythonLgmAdapter:
                 configured_curve_cache[key] = None
                 if has_cross_currency or (
                     normalized_ccy == "GBP" and normalized_id in {"GBP3M", "GBP6M"}
-                ):
+                ) or (normalized_ccy == "EUR" and normalized_id == "EUR1D"):
                     # These curves use explicit configured dependencies and
                     # basis conventions. The GBP projection shortcuts below
                     # flatten its basis quote fit and can move early coupons
-                    # by 10 bp.
+                    # by 10 bp. EUR1D must also use the configured bootstrap:
+                    # the legacy ql_helper_eur_v1 path drops the initial
+                    # negative-rate OIS nodes and incorrectly stays flat at 1.
                     payload = configured_bundle(normalized_config_id).get("curve_details", {}).get(
                         normalized_id
                     )
@@ -4482,13 +4484,17 @@ class PythonLgmAdapter:
         return x_paths, shared_fx_sim
 
     def _day_counter_from_sim_xml(self, sim_xml: str) -> str:
-        """Return the normalised day-counter string from simulation.xml text."""
+        """Return ORE's simulation-grid day counter from simulation.xml text."""
         try:
             root = self._simulation_root_from_xml(sim_xml)
-            raw = (root.findtext("./DayCounter") or "A365F").strip()
+            # ORE ScenarioGeneratorData reads Parameters/DayCounter and defaults
+            # to Actual/Actual (ISDA). Using A365F here shifted portfolio event
+            # times relative to the exposure grid, leaving already-paid coupons
+            # alive for one or two extra days.
+            raw = (root.findtext("./Parameters/DayCounter") or "ActualActual(ISDA)").strip()
             return self._ore_snapshot_mod._normalize_day_counter_name(raw)
         except Exception:
-            return "A365F"
+            return "ActualActual(ISDA)"
 
     def _curve_from_column(
         self, curve_data: Dict[str, Any], col_name: str
@@ -5008,12 +5014,9 @@ class PythonLgmAdapter:
         if portfolio_xml:
             asof = self._normalized_asof(snapshot)
             try:
-                # Keep portfolio event times on the same clock used to load
-                # ORE's exported curve nodes.  The loader defaults to
-                # Actual/Actual, while ORE LGM cases commonly use A365F for
-                # curve time; mixing those clocks creates a visible t0 PV
-                # residual around leap years even when the cashflow schedule
-                # itself matches.
+                # Portfolio event times must use the same clock as ORE's
+                # simulation/exposure grid. In particular, the default grid
+                # clock is Actual/Actual(ISDA), not the curve-node clock.
                 time_day_counter = self._day_counter_from_sim_xml(simulation_xml) if simulation_xml else "A365F"
                 legs = self._irs_utils.load_swap_legs_from_portfolio_root(
                     self._portfolio_root_from_xml(portfolio_xml),
@@ -8651,16 +8654,9 @@ def _parse_ore_exposure_date_grid_from_simulation_xml_text(
         if d not in seen:
             unique_dates.append(d)
             seen.add(d)
+    day_counter = (root.findtext("./Parameters/DayCounter") or "ActualActual(ISDA)").strip()
     times = np.asarray(
-        [
-            float(
-                ql.ActualActual(ql.ActualActual.ISDA).yearFraction(
-                    ql_asof,
-                    irs_utils._ql_date_from_py(d),
-                )
-            )
-            for d in unique_dates
-        ],
+        [irs_utils._time_from_dates(asof_dt, d, day_counter) for d in unique_dates],
         dtype=float,
     )
     return times, tuple(d.isoformat() for d in unique_dates)

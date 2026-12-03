@@ -794,6 +794,22 @@ def _year_fraction(start: date, end: date, day_counter: str) -> float:
     return _year_fraction_cached(start, end, (day_counter or "").upper().replace(" ", ""))
 
 
+def _thirty360_us_day_count(start: date, end: date) -> int:
+    """Return the day count used by QuantLib/ORE's Thirty360::USA."""
+    d1, d2 = start.day, end.day
+    start_feb_end = start.month == 2 and (start + timedelta(days=1)).month != 2
+    end_feb_end = end.month == 2 and (end + timedelta(days=1)).month != 2
+    if start_feb_end:
+        if end_feb_end:
+            d2 = 30
+        d1 = 30
+    if d2 == 31 and d1 >= 30:
+        d2 = 30
+    if d1 == 31:
+        d1 = 30
+    return 360 * (end.year - start.year) + 30 * (end.month - start.month) + d2 - d1
+
+
 @lru_cache(maxsize=65536)
 def _year_fraction_cached(start: date, end: date, dc: str) -> float:
     if dc in ("A360", "ACT/360", "ACTUAL/360", "ACTUAL360"):
@@ -802,6 +818,8 @@ def _year_fraction_cached(start: date, end: date, dc: str) -> float:
         return (end - start).days / 365.0
     if dc in ("ACT/ACT", "ACT/ACT(ISDA)", "AAISDA", "ACTUAL/ACTUAL", "ACTUALACTUAL", "ACTUALACTUAL(ISDA)", "ACT"):
         return _year_fraction_actual_actual(start, end)
+    if dc == "T360":
+        return _thirty360_us_day_count(start, end) / 360.0
     if dc in ("30/360", "30E/360", "30E/360E", "30E/360.ISDA", "30E/360 ICMA", "30E/360.ICMA"):
         d1 = min(start.day, 30)
         d2 = min(end.day, 30) if d1 == 30 else end.day

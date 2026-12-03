@@ -1,4 +1,6 @@
 import unittest
+from dataclasses import replace
+from datetime import date
 from pathlib import Path
 
 try:
@@ -7,7 +9,11 @@ except Exception:  # pragma: no cover - optional dependency
     ql = None
 
 from pythonore.compute.lgm_calibration import build_lgm_swaption_basket, calibrate_lgm_currency
+from pythonore.compute import irs_xva_utils
 from pythonore.io import ore_snapshot
+from pythonore.io.loader import XVALoader
+from pythonore.mapping.mapper import map_snapshot
+from pythonore.runtime.runtime_impl import PythonLgmAdapter
 
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -138,6 +144,81 @@ class TestLgmInputOnlyCalibrationCurveParity(unittest.TestCase):
             self.paths["marketDataFile"]
         )
         self.assertGreater(len(quotes_by_date[self.asof_date]), 1000)
+
+    def test_input_only_runtime_uses_configured_eur_ois_curve(self):
+        snapshot = XVALoader.from_files(
+            str(EXAMPLE_ORE_XML.parent), ore_file=EXAMPLE_ORE_XML.name
+        )
+        params = dict(snapshot.config.params)
+        params.update(
+            {
+                "python.strict_ore_inputs": "Y",
+                "python.curve_fit_mode": "ore_fit",
+                "python.use_ore_output_curves": "N",
+            }
+        )
+        snapshot = replace(
+            snapshot, config=replace(snapshot.config, params=params)
+        )
+        adapter = PythonLgmAdapter(fallback_to_swig=False)
+        adapter._ensure_py_lgm_imports()
+        trade_specs, _, _ = adapter._classify_portfolio_trades(
+            snapshot, map_snapshot(snapshot)
+        )
+        runtime_curves = adapter._fit_curves_from_market_quotes(
+            snapshot, trade_specs
+        )
+        self.assertIsNotNone(runtime_curves)
+
+        xml = snapshot.config.xml_buffers
+        configured_curves = ore_snapshot.fit_configured_curves_from_quote_inputs(
+            snapshot.config.asof,
+            snapshot.market.raw_quotes,
+            xml["todaysmarket.xml"],
+            xml["curveconfig.xml"],
+            configuration_id="xois_eur",
+            currencies=["EUR", "GBP", "USD"],
+            forward_tenors={"EUR": ["3M"], "GBP": ["6M"], "USD": ["3M"]},
+            conventions_xml=xml.get("conventions.xml", ""),
+        )
+        for time in (0.25, 1.0, 5.0):
+            with self.subTest(time=time):
+                actual = runtime_curves.discount_curves["EUR"](time)
+                expected = configured_curves["discount_curves"]["EUR"](time)
+                self.assertAlmostEqual(actual, expected, delta=1.0e-10)
+
+    def test_swap_event_times_and_accruals_match_ore_exposure_clock(self):
+        snapshot = XVALoader.from_files(
+            str(EXAMPLE_ORE_XML.parent), ore_file=EXAMPLE_ORE_XML.name
+        )
+        adapter = PythonLgmAdapter(fallback_to_swig=False)
+        adapter._ensure_py_lgm_imports()
+        xml = snapshot.config.xml_buffers
+        model_day_counter = adapter._day_counter_from_sim_xml(xml["simulation.xml"])
+        self.assertEqual(model_day_counter, "ActualActual(ISDA)")
+
+        trade_specs, _, _ = adapter._classify_portfolio_trades(
+            snapshot, map_snapshot(snapshot)
+        )
+        swap = next(spec for spec in trade_specs if spec.trade.trade_id == "Swap_2")
+        legs = swap.legs
+        pay_date_time = irs_xva_utils._time_from_dates(
+            date(2016, 2, 5), date(2024, 9, 5), model_day_counter
+        )
+        coupon_idx = int(
+            abs(legs["fixed_pay_time"] - pay_date_time).argmin()
+        )
+        self.assertAlmostEqual(legs["fixed_pay_time"][coupon_idx], pay_date_time, places=12)
+        self.assertAlmostEqual(legs["fixed_accrual"][coupon_idx], 1.0, places=12)
+        self.assertAlmostEqual(legs["fixed_amount"][coupon_idx], 300_000.0, places=8)
+
+        _, observation_times, observation_dates, _ = adapter._build_exposure_grid(
+            snapshot, xml
+        )
+        observation_idx = observation_dates.index("2024-09-06")
+        self.assertLess(
+            legs["fixed_pay_time"][coupon_idx], observation_times[observation_idx]
+        )
 
 
 if __name__ == "__main__":

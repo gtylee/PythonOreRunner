@@ -82,6 +82,17 @@ def price_fx_forward(
             p0_dom=p_dom,
             p0_for=p_for,
         )
+        quote_to_report_path = None
+        if report_ccy not in {for_ccy, dom} and shared_sim is not None:
+            sim_spots = shared_sim.sim.get("s", {})
+            direct_pair = f"{dom}/{report_ccy}"
+            inverse_pair = f"{report_ccy}/{dom}"
+            if direct_pair in sim_spots:
+                quote_to_report_path = np.asarray(sim_spots[direct_pair][i, :], dtype=float)
+            elif inverse_pair in sim_spots:
+                quote_to_report_path = 1.0 / np.maximum(
+                    np.asarray(sim_spots[inverse_pair][i, :], dtype=float), 1.0e-12
+                )
         vals[i, :] = convert_fx_forward_npv_to_reporting_ccy(
             npv_quote=npv_quote,
             report_ccy=report_ccy,
@@ -89,6 +100,7 @@ def price_fx_forward(
             quote_ccy=dom,
             spot_path=s_t[i, :],
             inputs=inputs,
+            quote_to_report_path=quote_to_report_path,
         )
     return vals
 
@@ -207,6 +219,7 @@ def convert_fx_forward_npv_to_reporting_ccy(
     quote_ccy: str,
     spot_path: np.ndarray,
     inputs: _PythonLgmInputs,
+    quote_to_report_path: np.ndarray | None = None,
 ) -> np.ndarray:
     report = report_ccy.upper()
     base = base_ccy.upper()
@@ -215,6 +228,11 @@ def convert_fx_forward_npv_to_reporting_ccy(
         return np.asarray(npv_quote, dtype=float)
     if report == base:
         return np.asarray(npv_quote, dtype=float) / np.maximum(np.asarray(spot_path, dtype=float), 1.0e-12)
+    if quote_to_report_path is not None:
+        # A simulated cross-currency mark must be translated at each path and
+        # date. The today's-spot fallback below is only suitable when no cross
+        # rate path is available (for example, deterministic pricing).
+        return np.asarray(npv_quote, dtype=float) * np.asarray(quote_to_report_path, dtype=float)
     cross = spot_from_quotes(report + quote, inputs, default=0.0)
     if cross > 0.0:
         return np.asarray(npv_quote, dtype=float) / cross

@@ -4091,6 +4091,28 @@ def test_native_observation_grid_uses_ore_calendar_dates():
     np.testing.assert_allclose(times[:3], [0.0, 31.0 / 366.0, 60.0 / 366.0])
 
 
+def test_native_observation_grid_honors_configured_day_counter():
+    from pythonore.compute import irs_xva_utils
+
+    simulation_xml = """
+<Simulation>
+  <Parameters>
+    <Grid>2,1M</Grid>
+    <Calendar>TARGET</Calendar>
+    <DayCounter>A365F</DayCounter>
+  </Parameters>
+</Simulation>
+"""
+    times, dates = _parse_ore_exposure_date_grid_from_simulation_xml_text(
+        simulation_xml,
+        "2016-02-05",
+        irs_xva_utils,
+    )
+
+    assert dates == ("2016-02-05", "2016-03-07", "2016-04-05")
+    np.testing.assert_allclose(times, [0.0, 31.0 / 365.0, 60.0 / 365.0])
+
+
 def test_native_observation_grid_matches_ore_joint_currency_calendar():
     from pythonore.compute import irs_xva_utils
 
@@ -5017,6 +5039,22 @@ def test_fx_forward_cross_reporting_converts_jpy_quote_npv_by_dividing_usdjpy():
 
     np.testing.assert_allclose(converted, np.array([100.0], dtype=float), rtol=0.0, atol=1.0e-12)
     assert converted[0] < 1_000.0
+
+
+def test_fx_forward_cross_reporting_uses_simulated_quote_to_report_fx_path():
+    inputs = _minimal_python_lgm_inputs(model_ccy="EUR", fx_spots={"EURUSD": 1.132337})
+    npv_quote = np.array([100.0, -250.0], dtype=float)
+    converted = _convert_fx_forward_npv_to_reporting_ccy(
+        npv_quote=npv_quote,
+        report_ccy="EUR",
+        base_ccy="GBP",
+        quote_ccy="USD",
+        spot_path=np.array([1.30, 1.40], dtype=float),
+        inputs=inputs,
+        quote_to_report_path=np.array([0.80, 0.90], dtype=float),
+    )
+
+    np.testing.assert_allclose(converted, np.array([80.0, -225.0]), rtol=0.0, atol=1.0e-12)
 
 
 def test_standalone_cashflow_pricing_converts_to_reporting_currency():

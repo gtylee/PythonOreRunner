@@ -835,6 +835,22 @@ class TestIrsXvaUtils(unittest.TestCase):
         self.assertAlmostEqual(_year_fraction(start, end, "A365"), _year_fraction(start, end, "A365F"))
         self.assertAlmostEqual(_time_from_dates(start, end, "A365"), _time_from_dates(start, end, "A365F"))
 
+    def test_ore_t360_uses_us_thirty_360_accrual(self):
+        from pythonore.compute.irs_xva_utils import _year_fraction
+
+        self.assertAlmostEqual(
+            _year_fraction(date(2023, 9, 5), date(2024, 9, 5), "T360"),
+            1.0,
+        )
+        self.assertAlmostEqual(
+            _year_fraction(date(2025, 9, 5), date(2026, 9, 7), "T360"),
+            362.0 / 360.0,
+        )
+        self.assertAlmostEqual(
+            _year_fraction(date(2024, 2, 29), date(2024, 3, 31), "T360"),
+            30.0 / 360.0,
+        )
+
     def test_build_schedule_respects_term_convention_and_end_of_month(self):
         import QuantLib as ql
         from pythonore.compute.irs_xva_utils import _build_schedule
