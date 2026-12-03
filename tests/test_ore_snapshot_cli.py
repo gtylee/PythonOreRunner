@@ -1358,6 +1358,25 @@ class TestOreSnapshotCli(unittest.TestCase):
             with self.assertRaisesRegex(FileExistsError, "empty Setup/outputPath"):
                 ore_snapshot_cli._run_case(ore_xml, args, artifact_root=root / "artifacts")
 
+    def test_clean_room_domestic_swap_fails_closed_instead_of_reference_success(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            case = Path(tmp) / "Rates"
+            input_dir = case / "Input"
+            shutil.copytree(TOOLS_DIR / "Examples" / "MinimalSetup" / "Input", input_dir)
+            ore_xml = input_dir / "ore.xml"
+            tree = ET.parse(ore_xml)
+            root = tree.getroot()
+            root.find("./Setup/Parameter[@name='outputPath']").text = "Output"
+            for analytic in root.findall("./Analytics/Analytic"):
+                active = analytic.find("./Parameter[@name='active']")
+                if active is not None:
+                    active.text = "Y" if analytic.get("type") in {"npv", "cashflow"} else "N"
+            tree.write(ore_xml, encoding="utf-8", xml_declaration=True)
+
+            with self.assertRaisesRegex(NotImplementedError, "will not use ORE reference outputs"):
+                ore_snapshot_cli.main([str(ore_xml), "--output-root", str(case / "Artifacts")])
+            self.assertFalse((case / "Output").exists())
+
     def test_preflight_mode_writes_support_summary(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

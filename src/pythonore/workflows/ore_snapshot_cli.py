@@ -8817,6 +8817,17 @@ def _run_case(
         if input_only_trade is None:
             raise ValueError(f"trade '{input_only_trade_id}' not found in {portfolio_xml}")
         _validate_input_only_fx_configuration(ore_xml, input_only_portfolio, input_only_trade)
+    elif first_trade_type == "Swap":
+        configured_npv = output_dir / _configured_analytic_output_filename(input_ore_root, "npv", "npv.csv")
+        available_reference_npv = any(
+            (ref_dir / _configured_analytic_output_filename(input_ore_root, "npv", "npv.csv")).is_file()
+            for ref_dir in _reference_output_dirs(ore_xml)
+        )
+        if not configured_npv.exists() and not available_reference_npv and engine != "ore":
+            raise NotImplementedError(
+                "input-only domestic swap pricing and cashflow report generation are not supported yet; "
+                "the clean-room runner will not use ORE reference outputs as substitutes"
+            )
     runtime_artifacts: dict[str, Any] | None = None
     if engine != "ore" and (modes.xva or modes.sensi):
         require_lgm = str(getattr(args, "lgm_param_source", "auto")).strip().lower() not in {
