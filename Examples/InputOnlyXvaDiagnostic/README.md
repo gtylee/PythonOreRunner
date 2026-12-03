@@ -33,3 +33,21 @@ For the fresh 1,024-path run on 2026-12-03, `Swap_3` standalone pricing was EUR 
 ORE source shows the classic AMC computation graph is built with the simulation market configuration, while the optional `cubeNpvOverlay` obtains standalone pricing NPVs and adjusts only depth 0. This was verified with a second fresh native ORE run after adding `<Parameter name="cubeNpvOverlay">Y</Parameter>` under the `simulation` analytic in `ore.xml`: Swap_3 cube t0 became EUR 1,682,932.8396, within EUR 0.00005 of standalone NPV. This confirms a native ORE simulation-versus-pricing t0 convention difference, not a demonstrated Python curve, fixing, or currency mapping defect. No pricing code was changed.
 
 The diagnostic command above remains runnable and its JSON now exposes this per-trade ORE pricing-versus-simulation t0 delta. The underlying exposure/XVA parity gap remains open; the overlay control only reconciles time-zero values and does not establish parity at future dates or for CVA/DVA/FVA.
+
+## FX LGM calibration and path reconciliation
+
+The input-only runtime now follows ORE's `Bootstrap` + `Piecewise` CrossCcyLGM setup. ORE replaces the XML `Sigma/TimeGrid` with the option calibration expiry times (excluding the final expiry) and bootstraps each bucket by repricing an ATM FX option under both LGM rate factors. Python now reads `CalibrationOptions/Expiries`, uses the same effective Black variance terms (including both rate factors and configured correlations), and uses the configured initial sigma when the XML disables calibration. Unsupported strict input-only FX sigma configurations fail closed.
+
+The cause was verified in ORE source (`FxBsBuilder` and `AnalyticCcLgmFxOptionEngine`) and in a fresh native ORE debug run: the EUR collateral case calibrated at 1.00274, 2.00274, 3.00274, 4.00274, 5.00548 and 10.00822 years, rather than using the extra 7-year input sigma knot. ORE's 1Y through 10Y FX helper market/model implied vols matched to printed precision (RMSE below 1.2e-13). A matched 1,024-path, seed-42 Sobol Brownian-bridge diagnostic then gave Python/Ore log-FX-increment correlations of 0.99913 (USD/EUR) and 0.99950 (GBP/EUR), with increment dispersion ratios 1.0345 and 1.0315. The old comparison had shown roughly 18–19% excess Python FX dispersion on 16 paths.
+
+The clean-room XVA command was rerun after the fix:
+
+```bash
+python scripts/run_mixed_rates_fx_xva_diagnostic.py \
+  --ore-exe /path/to/ore \
+  --paths 1024 \
+  --seed 42 \
+  --work-dir /path/to/empty-diagnostic-dir
+```
+
+It copies input files only, runs PythonORE before launching ORE in a separate tree, confirms the Python run had no `Setup/outputPath`, and keeps `parity_acceptance: false`. The updated aggregate residuals are NPV EUR 1,513.31; CVA 5.92%; DVA 9.40%; FBA 8.28%; FCA 5.68%; maximum netting-set EPE difference EUR 254,160.95. FX path agreement is now strong, but pricing, exposure, and XVA parity still fail. The ordinary CLI remains gated for this mixed rates/FX XVA scope.

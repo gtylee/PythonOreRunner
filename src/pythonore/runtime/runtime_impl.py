@@ -502,6 +502,100 @@ def _piecewise_fx_sigma_from_atm_quotes(
     return grid, tuple(float(value) for value in (*bucket_sigmas, bucket_sigmas[-1]))
 
 
+def _calibrate_cclgm_fx_sigma_from_atm_quotes(
+    atm_quotes: Sequence[Tuple[float, float]],
+    expiry_times: Sequence[float],
+    domestic_model: Any,
+    foreign_model: Any,
+    *,
+    rho_dom_foreign: float,
+    rho_dom_fx: float,
+    rho_foreign_fx: float,
+    initial_sigma: float = 0.1,
+) -> Tuple[Tuple[float, ...], Tuple[float, ...]]:
+    """Bootstrap piecewise FX sigma against ATM quotes using ORE's LGM variance.
+
+    ORE's FX option helper prices under the domestic and foreign LGM factors,
+    so quoted Black variance is not equal to the integral of FX sigma squared.
+    This solves the same effective Black variance bucket by bucket.
+    """
+    points = sorted((float(t), float(v)) for t, v in atm_quotes if t > 0.0 and v > 0.0)
+    expiries = tuple(float(t) for t in expiry_times)
+    if not points:
+        raise ValueError("no positive ATM FX volatility quotes are available")
+    if not expiries or any(t <= 0.0 for t in expiries) or any(
+        b <= a for a, b in zip(expiries, expiries[1:])
+    ):
+        raise ValueError("FX calibration expiry times must be positive and increasing")
+    qt = np.asarray([p[0] for p in points], dtype=float)
+    qv = np.asarray([p[1] for p in points], dtype=float)
+    target_total_variance = np.interp(np.asarray(expiries), qt, qt * qv**2)
+    target_vols = np.sqrt(np.maximum(target_total_variance, 0.0) / np.asarray(expiries))
+    # FxBsBuilder replaces the XML sigma time grid with option expiry times
+    # (excluding the final expiry) for Bootstrap + Piecewise calibration.
+    sigma_times = expiries[:-1]
+    sigma_values = np.full(len(expiries), float(initial_sigma), dtype=float)
+    gx, gw = np.polynomial.legendre.leggauss(16)
+
+    def effective_variance(expiry: float, sigmas: np.ndarray) -> float:
+        h0_t = float(domestic_model.H(expiry))
+        hi_t = float(foreign_model.H(expiry))
+        value = h0_t**2 * float(domestic_model.zeta(expiry))
+        value += hi_t**2 * float(foreign_model.zeta(expiry))
+        breaks = {0.0, expiry}
+        for model in (domestic_model, foreign_model):
+            breaks.update(float(t) for t in (*model.alpha_times, *model.kappa_times) if 0.0 < float(t) < expiry)
+        breaks.update(t for t in sigma_times if 0.0 < t < expiry)
+        grid = sorted(breaks)
+        for left, right in zip(grid[:-1], grid[1:]):
+            half = (right - left) * 0.5
+            nodes = (right + left) * 0.5 + half * gx
+            weights = half * gw
+            sigma = float(sigmas[int(np.searchsorted(sigma_times, (left + right) * 0.5, side="right"))])
+            a0 = np.asarray(domestic_model.alpha(nodes), dtype=float)
+            ai = np.asarray(foreign_model.alpha(nodes), dtype=float)
+            h0 = np.asarray(domestic_model.H(nodes), dtype=float)
+            hi = np.asarray(foreign_model.H(nodes), dtype=float)
+            # Direct transcription of AnalyticCcLgmFxOptionEngine::value().
+            rate_terms = (
+                -2.0 * h0_t * h0 * a0**2 + h0**2 * a0**2
+                -2.0 * hi_t * hi * ai**2 + hi**2 * ai**2
+                -2.0 * (h0_t * hi_t * a0 * ai * rho_dom_foreign
+                        - h0_t * hi * ai * a0 * rho_dom_foreign
+                        - hi_t * h0 * a0 * ai * rho_dom_foreign
+                        + h0 * hi * a0 * ai * rho_dom_foreign)
+            )
+            fx_cross = 2.0 * sigma * (
+                h0_t * a0 * rho_dom_fx - h0 * a0 * rho_dom_fx
+                - hi_t * ai * rho_foreign_fx + hi * ai * rho_foreign_fx
+            )
+            value += float(np.sum(weights * (rate_terms + fx_cross + sigma**2)))
+        return value
+
+    for bucket, (expiry, market_vol) in enumerate(zip(expiries, target_vols)):
+        target = float(expiry * market_vol**2)
+        zero, one, two = (sigma_values.copy() for _ in range(3))
+        zero[bucket], one[bucket], two[bucket] = 0.0, 1.0, 2.0
+        v0, v1, v2 = (effective_variance(expiry, x) for x in (zero, one, two))
+        quadratic = 0.5 * (v2 - 2.0 * v1 + v0)
+        linear = v1 - v0 - quadratic
+        discriminant = linear**2 - 4.0 * quadratic * (v0 - target)
+        if quadratic <= 0.0 or discriminant < -1.0e-12:
+            raise ValueError(
+                f"no non-negative FX sigma solves {expiry:.8g}Y ATM calibration "
+                f"(base variance={v0:.8g}, target={target:.8g})"
+            )
+        root = math.sqrt(max(discriminant, 0.0))
+        candidates = [(-linear + root) / (2.0 * quadratic), (-linear - root) / (2.0 * quadratic)]
+        candidates = [x for x in candidates if np.isfinite(x) and x >= 0.0]
+        if not candidates:
+            raise ValueError(f"no non-negative FX sigma solves {expiry:.8g}Y ATM calibration")
+        sigma_values[bucket] = min(candidates, key=lambda x: abs(x - initial_sigma))
+        if not math.isclose(effective_variance(expiry, sigma_values), target, rel_tol=2.0e-7, abs_tol=1.0e-10):
+            raise ValueError(f"FX sigma calibration residual is too large at {expiry:.8g}Y")
+    return sigma_times, tuple(float(x) for x in sigma_values)
+
+
 class _SelectedSobolBrownianFactor:
     """Expose one component of ORE's multi-factor Sobol path to the 1F LGM simulator."""
 
@@ -4464,6 +4558,11 @@ class PythonLgmAdapter:
             )
             for ccy in ir_ccys
         }
+        default_factor_order = tuple(
+            [*(f"IR:{ccy}" for ccy in ir_ccys), *(f"FX:{pair}" for pair in fx_pairs)]
+        )
+        corr_default = self._build_shared_fx_correlation(snapshot, tuple(ir_ccys), tuple(fx_pairs))
+        ir_models = None
         fx_vols = {}
         log_s0 = {}
         rd_minus_rf = {}
@@ -4494,34 +4593,109 @@ class PythonLgmAdapter:
             )
             market_key = pair6 if pair6 in inputs.fx_vols else pair6[3:] + pair6[:3]
             atm_quotes = inputs.fx_vols.get(market_key, ())
-            if not atm_quotes:
-                if strict_input_only:
-                    raise EngineRunError(
-                        f"No raw ATM FX volatility quotes for configured CAM factor {pair}"
+            calibrate = (
+                model_node is not None
+                and (model_node.findtext("./Sigma/Calibrate") or "Y").strip().upper()
+                in {"Y", "YES", "TRUE", "1"}
+            )
+            calibration_type = (
+                (model_node.findtext("./CalibrationType") or "Bootstrap").strip().lower()
+                if model_node is not None else "none"
+            )
+            sigma_type = (
+                (model_node.findtext("./Sigma/ParamType") or "Piecewise").strip().lower()
+                if model_node is not None else "piecewise"
+            )
+            try:
+                if not calibrate:
+                    raw_values = model_node.findtext("./Sigma/InitialValue") if model_node is not None else None
+                    if not raw_values and strict_input_only:
+                        raise ValueError("uncalibrated FX sigma has no configured InitialValue")
+                    sigma_values = tuple(
+                        float(token) for token in re.split(r"[\s,]+", (raw_values or "0.1").strip()) if token
                     )
-                fallback_vol = _fx_vol_for_trade(inputs, pair6, max_maturity, default=0.15)
-                fx_vols[pair] = (tuple(), (float(fallback_vol),))
-            else:
-                try:
-                    sigma_times, sigma_values = _piecewise_fx_sigma_from_atm_quotes(
-                        atm_quotes, sigma_grid
-                    )
-                except ValueError as exc:
+                    if sigma_type == "constant":
+                        sigma_times = ()
+                        if len(sigma_values) != 1:
+                            raise ValueError("constant FX sigma requires exactly one InitialValue")
+                    else:
+                        if not sigma_grid and strict_input_only:
+                            raise ValueError("uncalibrated piecewise FX sigma has no configured TimeGrid")
+                        if len(sigma_values) != len(sigma_grid) + 1:
+                            raise ValueError("configured FX sigma values do not match TimeGrid")
+                        sigma_times = sigma_grid
+                    fx_vols[pair] = (sigma_times, sigma_values)
+                elif not atm_quotes:
                     if strict_input_only:
-                        raise EngineRunError(
-                            f"Cannot build input-only FX sigma curve for {pair}: {exc}"
-                        ) from exc
+                        raise ValueError(f"no raw ATM FX volatility quotes for configured CAM factor {pair}")
                     fallback_vol = _fx_vol_for_trade(inputs, pair6, max_maturity, default=0.15)
                     fx_vols[pair] = (tuple(), (float(fallback_vol),))
                 else:
+                    if calibration_type == "bootstrap" and sigma_type == "piecewise":
+                        if ir_models is None:
+                            ir_models = {
+                                ccy: self._lgm_mod.LGM1F(params) for ccy, params in ir_params.items()
+                            }
+                        raw_expiries = model_node.findtext("./CalibrationOptions/Expiries") or ""
+                        expiry_tokens = tuple(
+                            token for token in re.split(r"[\s,]+", raw_expiries.strip()) if token
+                        )
+                        if not expiry_tokens:
+                            raise ValueError("FX bootstrap has no CalibrationOptions/Expiries")
+                        ql = self._lgm_mod._load_quantlib()
+                        asof = ql.DateParser.parseISO(str(snapshot.config.asof)[:10])
+                        dc = ql.Actual365Fixed()
+                        expiry_times = []
+                        for token in expiry_tokens:
+                            expiry_date = (
+                                ql.DateParser.parseISO(token)
+                                if re.fullmatch(r"\d{4}-\d{2}-\d{2}", token)
+                                else asof + ql.Period(token)
+                            )
+                            expiry_times.append(float(dc.yearFraction(asof, expiry_date)))
+                        foreign, domestic = pair.split("/", 1)
+                        indices = {label: i for i, label in enumerate(default_factor_order)}
+                        fx_index = indices[f"FX:{pair}"]
+                        initial_tokens = re.split(
+                            r"[\s,]+", (model_node.findtext("./Sigma/InitialValue") or "").strip()
+                        )
+                        initial_tokens = [token for token in initial_tokens if token]
+                        if not initial_tokens:
+                            if strict_input_only:
+                                raise ValueError("FX bootstrap has no configured sigma InitialValue")
+                            initial_tokens = ["0.1"]
+                        sigma_times, sigma_values = _calibrate_cclgm_fx_sigma_from_atm_quotes(
+                            atm_quotes,
+                            expiry_times,
+                            ir_models[domestic],
+                            ir_models[foreign],
+                            rho_dom_foreign=float(
+                                corr_default[indices[f"IR:{domestic}"], indices[f"IR:{foreign}"]]
+                            ),
+                            rho_dom_fx=float(corr_default[indices[f"IR:{domestic}"], fx_index]),
+                            rho_foreign_fx=float(corr_default[indices[f"IR:{foreign}"], fx_index]),
+                            initial_sigma=float(initial_tokens[0]),
+                        )
+                    elif strict_input_only:
+                        raise ValueError(
+                            "input-only FX calibration supports Bootstrap with Piecewise sigma"
+                        )
+                    else:
+                        sigma_times, sigma_values = _piecewise_fx_sigma_from_atm_quotes(
+                            atm_quotes, sigma_grid
+                        )
                     fx_vols[pair] = (sigma_times, sigma_values)
+            except ValueError as exc:
+                if strict_input_only:
+                    raise EngineRunError(
+                        f"Cannot build input-only FX sigma curve for {pair}: {exc}"
+                    ) from exc
+                fallback_vol = _fx_vol_for_trade(inputs, pair6, max_maturity, default=0.15)
+                fx_vols[pair] = (tuple(), (float(fallback_vol),))
             spot = max(_spot_from_quotes(pair6, inputs, default=1.0), 1.0e-12)
             log_s0[pair] = float(np.log(spot))
             rd_minus_rf[pair] = _fx_carry_for_pair(pair, inputs, horizon=max_maturity)
 
-        default_factor_order = tuple(
-            [*(f"IR:{ccy}" for ccy in ir_ccys), *(f"FX:{pair}" for pair in fx_pairs)]
-        )
         base_factor = f"IR:{base_ccy}"
         direct_ore_sobol = rng_mode == "ore_sobol_bridge" and base_x_paths is None
         ore_factor_indices: Dict[str, int] = {}
@@ -4554,7 +4728,7 @@ class PythonLgmAdapter:
             factor_order = (base_factor, *(label for label in default_factor_order if label != base_factor))
         else:
             factor_order = default_factor_order
-        corr = self._build_shared_fx_correlation(snapshot, tuple(ir_ccys), tuple(fx_pairs))
+        corr = corr_default
         if factor_order != default_factor_order:
             permutation = [default_factor_order.index(label) for label in factor_order]
             corr = corr[np.ix_(permutation, permutation)]

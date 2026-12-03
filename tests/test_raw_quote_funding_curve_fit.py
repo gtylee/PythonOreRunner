@@ -16,7 +16,10 @@ from pythonore.io.ore_snapshot import (
 )
 from pythonore.mapping.mapper import map_snapshot
 from pythonore.runtime.runtime import PythonLgmAdapter
-from pythonore.runtime.runtime_impl import _piecewise_fx_sigma_from_atm_quotes
+from pythonore.runtime.runtime_impl import (
+    _calibrate_cclgm_fx_sigma_from_atm_quotes,
+    _piecewise_fx_sigma_from_atm_quotes,
+)
 
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -37,6 +40,46 @@ def test_piecewise_fx_sigma_fit_matches_atm_total_variance_at_bucket_dates():
             if expiry > bucket_edges[index]
         )
         assert math.isclose(variance, market_vol**2 * expiry, rel_tol=0.0, abs_tol=1.0e-14)
+
+
+def test_cclgm_fx_sigma_bootstrap_uses_calibration_expiries_and_recovers_black_buckets():
+    class FlatUnitHLgm:
+        alpha_times = ()
+        kappa_times = ()
+
+        def __init__(self, rate_vol):
+            self.rate_vol = float(rate_vol)
+
+        @staticmethod
+        def H(t):
+            return np.ones_like(np.asarray(t, dtype=float))
+
+        def zeta(self, t):
+            return self.rate_vol**2 * float(t)
+
+        def alpha(self, t):
+            return np.full_like(np.asarray(t, dtype=float), self.rate_vol)
+
+    expiries = (1.0, 2.0, 4.0)
+    quotes = ((1.0, 0.20), (2.0, 0.18), (4.0, 0.19))
+    sigma_times, sigma_values = _calibrate_cclgm_fx_sigma_from_atm_quotes(
+        quotes,
+        expiries,
+        FlatUnitHLgm(0.01),
+        FlatUnitHLgm(0.02),
+        rho_dom_foreign=0.3,
+        rho_dom_fx=0.0,
+        rho_foreign_fx=0.0,
+    )
+    assert sigma_times == expiries[:-1]
+    assert len(sigma_values) == len(expiries)
+    for expiry, market_vol in quotes:
+        total_variance = sum(
+            sigma_values[index] ** 2 * (min(expiry, edge) - prior)
+            for index, (prior, edge) in enumerate(zip((0.0, *sigma_times), (*sigma_times, float("inf"))))
+            if expiry > prior
+        )
+        assert math.isclose(total_variance, market_vol**2 * expiry, rel_tol=0.0, abs_tol=1.0e-12)
 
 
 def test_raw_quote_fit_composes_configured_zero_spread_funding_curves():
