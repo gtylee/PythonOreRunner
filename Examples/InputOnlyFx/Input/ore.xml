@@ -1,0 +1,29 @@
+<?xml version="1.0"?>
+<ORE>
+  <Setup>
+    <Parameter name="asofDate">2016-02-05</Parameter>
+    <Parameter name="inputPath">Input</Parameter>
+    <Parameter name="outputPath">Output</Parameter>
+    <Parameter name="logFile">log.txt</Parameter>
+    <Parameter name="logMask">31</Parameter>
+    <Parameter name="marketDataFile">../SharedInput/market_20160205.txt</Parameter>
+    <Parameter name="curveConfigFile">../SharedInput/curveconfig.xml</Parameter>
+    <Parameter name="conventionsFile">../SharedInput/conventions.xml</Parameter>
+    <Parameter name="marketConfigFile">../SharedInput/todaysmarket.xml</Parameter>
+    <Parameter name="pricingEnginesFile">../SharedInput/pricingengine.xml</Parameter>
+    <Parameter name="portfolioFile">portfolio.xml</Parameter>
+  </Setup>
+  <Markets>
+    <Parameter name="pricing">libor</Parameter>
+  </Markets>
+  <Analytics>
+    <Analytic type="npv">
+      <Parameter name="active">Y</Parameter>
+      <Parameter name="baseCurrency">USD</Parameter>
+      <Parameter name="outputFileName">npv.csv</Parameter>
+    </Analytic>
+    <Analytic type="simulation">
+      <Parameter name="active">N</Parameter>
+    </Analytic>
+  </Analytics>
+</ORE>

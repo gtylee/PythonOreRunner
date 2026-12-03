@@ -2121,6 +2121,13 @@ def _build_fx_forward_pricing_payload(
     run_dir = base.parent
     input_dir = (run_dir / setup_params.get("inputPath", base.name or "Input")).resolve()
     output_path = (run_dir / setup_params.get("outputPath", "Output")).resolve()
+    npv_filename = _configured_analytic_output_filename(ore_root, "npv", "npv.csv")
+    curves_filename = _configured_analytic_output_filename(ore_root, "curves", "curves.csv")
+    input_only = not (output_path / npv_filename).exists() or not (output_path / curves_filename).exists()
+    if input_only and output_path.exists() and any(path.is_file() for path in output_path.rglob("*")):
+        raise FileExistsError(
+            f"input-only FX pricing requires an empty Setup/outputPath; found files in {output_path}"
+        )
     market_data_path = (input_dir / setup_params.get("marketDataFile", "")).resolve()
     todaysmarket_xml = (input_dir / setup_params.get("marketConfigFile", "../../Input/todaysmarket.xml")).resolve()
     portfolio_xml = (input_dir / setup_params.get("portfolioFile", "portfolio.xml")).resolve()
@@ -2162,11 +2169,20 @@ def _build_fx_forward_pricing_payload(
         raise ValueError(
             f"todaysmarket.xml is missing discounting curve mappings for FX pair {pair} under config '{pricing_config_id}'"
         )
-    npv_csv = _find_reference_npv_file(ore_xml, trade_id=trade_id)
-    flows_csv = _find_reference_output_file(ore_xml, "flows.csv") if use_reference_artifacts else None
-    if npv_csv is None:
+    if input_only:
+        _validate_input_only_fx_configuration(ore_xml, portfolio_root, trade_node)
+        npv_csv = None
+        flows_csv = None
+    else:
+        npv_csv = _find_reference_npv_file(ore_xml, trade_id=trade_id)
+        flows_csv = _find_reference_output_file(ore_xml, "flows.csv") if use_reference_artifacts else None
+    if npv_csv is None and not input_only:
         raise FileNotFoundError(f"ORE output file not found (run ORE first): {output_path / 'npv.csv'}")
-    curves_csv = _find_reference_output_file(ore_xml, "curves.csv") if use_reference_artifacts else None
+    curves_csv = (
+        _find_reference_output_file(ore_xml, "curves.csv")
+        if use_reference_artifacts and not input_only
+        else None
+    )
     if curves_csv is not None:
         curve_dates = ore_snapshot_mod._load_ore_discount_pairs_by_columns_with_day_counter(
             str(curves_csv),
@@ -2195,16 +2211,31 @@ def _build_fx_forward_pricing_payload(
         fx_spots_id = "default"
     fx_section = tm_root.find(f"./FxSpots[@id='{fx_spots_id}']")
     fx_handle = None
+    inverse_spot = False
     if fx_section is not None:
         spot_node = fx_section.find(f"./FxSpot[@pair='{bought_ccy}{sold_ccy}']")
+        if spot_node is None:
+            spot_node = fx_section.find(f"./FxSpot[@pair='{sold_ccy}{bought_ccy}']")
+            inverse_spot = spot_node is not None
         if spot_node is not None:
             fx_handle = (spot_node.text or "").strip()
     if not fx_handle:
         raise ValueError(f"todaysmarket.xml has no FxSpot pair='{bought_ccy}{sold_ccy}' for config '{pricing_config_id}'")
     spot0 = _load_market_quote_value(market_data_path, asof_date, fx_handle.replace("FX/", "FX/RATE/"))
+    if inverse_spot:
+        spot0 = 1.0 / spot0
 
-    npv_details = ore_snapshot_mod._load_ore_npv_details(npv_csv, trade_id=trade_id)
-    maturity_time = float(npv_details["maturity_time"])
+    if input_only:
+        maturity_date = value_date
+        maturity_time = ore_snapshot_mod._year_fraction_from_day_counter(
+            asof_date, value_date, "ActualActual(ISDA)"
+        )
+        ore_npv = None
+    else:
+        npv_details = ore_snapshot_mod._load_ore_npv_details(npv_csv, trade_id=trade_id)
+        maturity_date = str(npv_details["maturity_date"])
+        maturity_time = float(npv_details["maturity_time"])
+        ore_npv = float(npv_details["npv"])
     fx_def = FxForwardDef(
         trade_id=trade_id,
         pair=pair,
@@ -2217,17 +2248,22 @@ def _build_fx_forward_pricing_payload(
         "trade_type": trade_type,
         "counterparty": ore_snapshot_mod._get_cpty_from_portfolio(portfolio_root, trade_id),
         "netting_set_id": ore_snapshot_mod._get_netting_set_from_portfolio(portfolio_root, trade_id),
-        "maturity_date": str(npv_details["maturity_date"]),
+        "maturity_date": maturity_date,
         "maturity_time": maturity_time,
+        "curve_maturity_time": ore_snapshot_mod._year_fraction_from_day_counter(
+            asof_date, value_date, "A365F"
+        ),
         "value_date": value_date,
-        "settlement_date": settlement_date or str(npv_details["maturity_date"]),
+        "settlement_date": settlement_date or maturity_date,
         "settlement_type": settlement_type,
         "settlement_currency": settlement_currency,
-        "ore_t0_npv": float(npv_details["npv"]),
+        "ore_t0_npv": ore_npv,
         "discount_column": mappings[sold_ccy]["source_column"],
         "forward_column": mappings[bought_ccy]["source_column"],
         "bought_currency": bought_ccy,
         "sold_currency": sold_ccy,
+        "bought_amount": bought_amount,
+        "sold_amount": sold_amount,
         "fx_def": fx_def,
         "spot0": spot0,
         "p0_dom": p0_dom,
@@ -2252,7 +2288,46 @@ def _build_fx_forward_pricing_payload(
             for path in (curves_csv, npv_csv, flows_csv)
             if path is not None
         ),
+        "input_only": input_only,
     }
+
+
+def _validate_input_only_fx_configuration(
+    ore_xml: Path,
+    portfolio_root: ET.Element,
+    trade_node: ET.Element,
+) -> None:
+    """Limit clean-room FX pricing to the validated one-trade GBP/USD NPV route."""
+    trades = portfolio_root.findall("./Trade")
+    if len(trades) != 1:
+        raise NotImplementedError("input-only FX pricing supports exactly one trade")
+    fx_data = trade_node.find("./FxForwardData")
+    bought = (fx_data.findtext("./BoughtCurrency") or "").strip().upper() if fx_data is not None else ""
+    sold = (fx_data.findtext("./SoldCurrency") or "").strip().upper() if fx_data is not None else ""
+    if {bought, sold} != {"GBP", "USD"}:
+        raise NotImplementedError("input-only FX pricing supports only GBP/USD forwards")
+    root = ET.parse(ore_xml).getroot()
+    setup = {n.get("name", ""): (n.text or "").strip() for n in root.findall("./Setup/Parameter")}
+    base_ccy = (
+        root.findtext("./Analytics/Analytic[@type='npv']/Parameter[@name='baseCurrency']")
+        or setup.get("baseCurrency", "")
+    ).strip().upper()
+    if base_ccy != "USD":
+        raise NotImplementedError("input-only GBP/USD pricing requires USD NPV baseCurrency")
+    requested = {
+        analytic.get("type", "").strip().lower()
+        for analytic in root.findall("./Analytics/Analytic")
+        if (analytic.findtext("./Parameter[@name='active']") or "N").strip().upper() in {"Y", "YES", "TRUE"}
+    }
+    if requested != {"npv"}:
+        raise NotImplementedError("input-only GBP/USD CLI supports NPV only; disable other active analytics")
+    try:
+        asof = date.fromisoformat(setup.get("asofDate", ""))
+        value_date = date.fromisoformat((fx_data.findtext("./ValueDate") or "").strip())
+    except ValueError as exc:
+        raise ValueError("input-only FX forward requires ISO as-of and value dates") from exc
+    if value_date <= asof or (value_date - asof).days > 5 * 366:
+        raise NotImplementedError("input-only GBP/USD value date must be future and within five years of as-of")
 
 
 def _requested_xva_metrics_from_ore_xml(ore_xml: Path) -> list[str]:
@@ -2746,21 +2821,36 @@ def _build_fx_discount_curves_from_market_fit(
     bought_ccy: str,
     sold_ccy: str,
 ) -> tuple[Any, Any, list[str], list[float], list[str], list[float]]:
-    fit_for = _fit_market_curve_from_selector(ore_xml, currency=bought_ccy, selector=lambda _ins: True)
-    fit_dom = _fit_market_curve_from_selector(ore_xml, currency=sold_ccy, selector=lambda _ins: True)
-    p0_for = ore_snapshot_mod.build_discount_curve_from_discount_pairs(
-        list(zip([float(x) for x in fit_for["times"]], [float(x) for x in fit_for["dfs"]]))
+    ore_root = ET.parse(ore_xml).getroot()
+    setup = {n.attrib.get("name", ""): (n.text or "").strip() for n in ore_root.findall("./Setup/Parameter")}
+    markets = {n.attrib.get("name", ""): (n.text or "").strip() for n in ore_root.findall("./Markets/Parameter")}
+    input_dir = (ore_xml.resolve().parent.parent / setup.get("inputPath", "Input")).resolve()
+    todaysmarket_path = (input_dir / setup.get("marketConfigFile", "../../Input/todaysmarket.xml")).resolve()
+    curveconfig_path = (input_dir / setup.get("curveConfigFile", "../../Input/curveconfig.xml")).resolve()
+    snapshot = XVALoader.from_files(str(input_dir), ore_file=ore_xml.name)
+    pricing_config = markets.get("pricing", "default") or "default"
+    fitted = ore_snapshot_mod.fit_configured_curves_from_quote_inputs(
+        setup.get("asofDate", ""),
+        snapshot.market.raw_quotes,
+        todaysmarket_path.read_text(encoding="utf-8"),
+        curveconfig_path.read_text(encoding="utf-8"),
+        configuration_id=pricing_config,
+        currencies=(bought_ccy, sold_ccy),
     )
-    p0_dom = ore_snapshot_mod.build_discount_curve_from_discount_pairs(
-        list(zip([float(x) for x in fit_dom["times"]], [float(x) for x in fit_dom["dfs"]]))
-    )
+    tm_root = ET.parse(todaysmarket_path).getroot()
+    mappings = ore_snapshot_mod._resolve_discount_columns_by_currency(tm_root, pricing_config)
+    details = dict(fitted.get("curve_details") or {})
+    detail_for = details[mappings[bought_ccy]["curve_id"].split("/")[-1]]
+    detail_dom = details[mappings[sold_ccy]["curve_id"].split("/")[-1]]
+    p0_for = fitted["discount_curves"][bought_ccy]
+    p0_dom = fitted["discount_curves"][sold_ccy]
     return (
         p0_for,
         p0_dom,
-        [str(x) for x in fit_for["calendar_dates"]],
-        [float(x) for x in fit_for["dfs"]],
-        [str(x) for x in fit_dom["calendar_dates"]],
-        [float(x) for x in fit_dom["dfs"]],
+        [str(x) for x in detail_for["calendar_dates"]],
+        [float(x) for x in detail_for["dfs"]],
+        [str(x) for x in detail_dom["calendar_dates"]],
+        [float(x) for x in detail_dom["dfs"]],
     )
 
 
@@ -3459,6 +3549,16 @@ def _resolve_case_output_dir(ore_xml: Path) -> Path:
     base = ore_xml.resolve().parent
     run_dir = base.parent
     return (run_dir / setup_params.get("outputPath", "Output")).resolve()
+
+
+def _configured_analytic_output_filename(ore_root: ET.Element, analytic_type: str, default: str) -> str:
+    analytic = ore_root.find(f"./Analytics/Analytic[@type='{analytic_type}']")
+    filename = (
+        (analytic.findtext("./Parameter[@name='outputFileName']") or "").strip()
+        if analytic is not None
+        else ""
+    )
+    return filename or default
 
 
 def _case_uses_sifma_or_bma(ore_xml: Path) -> set[str]:
@@ -4775,6 +4875,7 @@ def _compute_price_only_case(
     if payload.get("trade_type") == "FxForward":
         fx_def = payload["fx_def"]
         maturity_date = str(payload["maturity_date"])
+        curve_maturity_time = float(payload.get("curve_maturity_time", fx_def.maturity))
         fixing_date = str(payload.get("value_date") or maturity_date)
         settlement_date = str(payload.get("settlement_date") or maturity_date)
         dom_by_date = {
@@ -4785,9 +4886,12 @@ def _compute_price_only_case(
             str(d): float(df)
             for d, df in zip(payload.get("curve_dates_for", []), payload.get("curve_dfs_for", []))
         }
-        df_dom_fix = dom_by_date.get(fixing_date, float(payload["p0_dom"](float(fx_def.maturity))))
-        df_for_fix = for_by_date.get(fixing_date, float(payload["p0_for"](float(fx_def.maturity))))
-        df_dom_settle = dom_by_date.get(settlement_date, dom_by_date.get(maturity_date, float(payload["p0_dom"](float(fx_def.maturity)))))
+        df_dom_fix = dom_by_date.get(fixing_date, float(payload["p0_dom"](curve_maturity_time)))
+        df_for_fix = for_by_date.get(fixing_date, float(payload["p0_for"](curve_maturity_time)))
+        df_dom_settle = dom_by_date.get(
+            settlement_date,
+            dom_by_date.get(maturity_date, float(payload["p0_dom"](curve_maturity_time))),
+        )
         if payload.get("reference_discount_factor") is not None:
             df_dom_settle = float(payload["reference_discount_factor"])
         if (
@@ -4809,14 +4913,64 @@ def _compute_price_only_case(
                 * (float(forward_fix) - float(fx_def.strike))
             )
         else:
-            df_dom = dom_by_date.get(maturity_date, float(payload["p0_dom"](float(fx_def.maturity))))
-            df_for = for_by_date.get(maturity_date, float(payload["p0_for"](float(fx_def.maturity))))
+            df_dom = dom_by_date.get(maturity_date, float(payload["p0_dom"](curve_maturity_time)))
+            df_for = for_by_date.get(maturity_date, float(payload["p0_for"](curve_maturity_time)))
             py_t0_npv = float(
                 fx_def.notional_base
                 * (
                     float(payload["spot0"]) * df_for
                     - float(fx_def.strike) * df_dom
                 )
+            )
+        bought_ccy = str(payload["bought_currency"]).upper()
+        sold_ccy = str(payload["sold_currency"]).upper()
+        spot = float(payload["spot0"])
+        pricing = {
+            **({"ore_t0_npv": float(payload["ore_t0_npv"])} if payload.get("ore_t0_npv") is not None else {}),
+            "py_t0_npv": py_t0_npv,
+            **(
+                {"t0_npv_abs_diff": abs(py_t0_npv - float(payload["ore_t0_npv"]))}
+                if payload.get("ore_t0_npv") is not None
+                else {}
+            ),
+            "trade_type": payload["trade_type"],
+            "discount_column": payload["discount_column"],
+            "forward_column": payload["forward_column"],
+            "spot0": spot,
+            "fx_pair": payload["fx_def"].pair,
+            "fx_strike": float(payload["fx_def"].strike),
+            "fx_settlement_type": payload.get("settlement_type"),
+            "fx_settlement_currency": payload.get("settlement_currency"),
+            "fx_reference_fixing_value": payload.get("reference_fixing_value"),
+            "fx_reference_discount_factor": payload.get("reference_discount_factor"),
+        }
+        if payload.get("input_only"):
+            # The forward formula returns value in the sold currency. For the
+            # supported GBP/USD route, convert that value and the GBP notional
+            # to the configured USD base currency using XML quote direction.
+            if sold_ccy == "USD":
+                py_base_npv = py_t0_npv
+            elif sold_ccy == "GBP" and bought_ccy == "USD":
+                py_base_npv = py_t0_npv / spot
+            else:
+                raise NotImplementedError("input-only FX report conversion supports GBP/USD only")
+            bought_amount = float(fx_def.notional_base)
+            if bought_ccy == "GBP":
+                gbp_notional = bought_amount
+                notional_base = gbp_notional * spot
+            else:
+                gbp_notional = float(payload["sold_amount"])
+                notional_base = gbp_notional / spot
+            pricing.update(
+                {
+                    "py_base_npv": py_base_npv,
+                    "report_ccy": sold_ccy,
+                    "base_currency": "USD",
+                    "notional": gbp_notional,
+                    "notional_currency": "GBP",
+                    "notional_base": notional_base,
+                    "input_only": True,
+                }
             )
         return {
             "trade_id": payload["trade_id"],
@@ -4825,26 +4979,13 @@ def _compute_price_only_case(
             "netting_set_id": payload["netting_set_id"],
             "maturity_date": payload["maturity_date"],
             "maturity_time": payload["maturity_time"],
-            "pricing": {
-                "ore_t0_npv": float(payload["ore_t0_npv"]),
-                "py_t0_npv": py_t0_npv,
-                "t0_npv_abs_diff": abs(py_t0_npv - float(payload["ore_t0_npv"])),
-                "trade_type": payload["trade_type"],
-                "discount_column": payload["discount_column"],
-                "forward_column": payload["forward_column"],
-                "spot0": float(payload["spot0"]),
-                "fx_pair": payload["fx_def"].pair,
-                "fx_strike": float(payload["fx_def"].strike),
-                "fx_settlement_type": payload.get("settlement_type"),
-                "fx_settlement_currency": payload.get("settlement_currency"),
-                "fx_reference_fixing_value": payload.get("reference_fixing_value"),
-                "fx_reference_discount_factor": payload.get("reference_discount_factor"),
-            },
+            "pricing": pricing,
             "diagnostics": {
-                "engine": "python_price_only",
+                "engine": "python_input_only" if payload.get("input_only") else "python_price_only",
                 "reference_output_dirs": payload.get("reference_output_dirs", []),
                 "using_expected_output": bool(payload.get("using_expected_output", False)),
                 "pricing_mode": "python_fx_forward",
+                **({"input_only": True, "missing_native_pricing_reference": True} if payload.get("input_only") else {}),
             },
         }
     if payload.get("trade_type") == "FxOption":
@@ -7854,12 +7995,12 @@ def _write_ore_compatible_reports(case_out_dir: Path, case_summary: dict[str, An
                     maturity_date,
                     _fmt_float(maturity_time),
                     _fmt_float(npv_value),
-                    str(report_ctx["report_ccy"]),
-                    _fmt_float(npv_value),
-                    str(report_ctx["base_currency"]),
-                    _fmt_float(float(report_ctx["total_notional"]), digits=2),
-                    str(report_ctx["notional_ccy"]),
-                    _fmt_float(float(report_ctx["total_notional"]), digits=2),
+                    str(pricing.get("report_ccy") or report_ctx["report_ccy"]),
+                    _fmt_float(float(pricing.get("py_base_npv", npv_value))),
+                    str(pricing.get("base_currency") or report_ctx["base_currency"]),
+                    _fmt_float(float(pricing.get("notional", report_ctx["total_notional"])), digits=2),
+                    str(pricing.get("notional_currency") or report_ctx["notional_ccy"]),
+                    _fmt_float(float(pricing.get("notional_base", report_ctx["total_notional"])), digits=2),
                     netting_set_id,
                     counterparty,
                 ]
@@ -8034,6 +8175,22 @@ def _copy_native_ore_reports(ore_xml: Path, case_out_dir: Path) -> None:
             if dst.exists():
                 continue
             shutil.copy2(src, dst)
+
+
+def _write_input_only_npv_to_setup_output(ore_xml: Path, case_out_dir: Path) -> Path:
+    """Publish a generated NPV report at the outputPath/outputFileName ORE configures."""
+    root = ET.parse(ore_xml).getroot()
+    output_dir = _resolve_case_output_dir(ore_xml)
+    filename = _configured_analytic_output_filename(root, "npv", "npv.csv")
+    target = (output_dir / filename).resolve()
+    source = case_out_dir / "npv.csv"
+    if not source.is_file():
+        raise FileNotFoundError(f"input-only NPV report was not generated: {source}")
+    if target.exists():
+        raise FileExistsError(f"refusing to overwrite configured NPV output: {target}")
+    target.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(source, target)
+    return target
 
 
 def benchmark_pfe_profile_vs_ore(
@@ -8637,6 +8794,29 @@ def _run_case(
         else validate_ore_input_snapshot(ore_xml, requested_modes=[name for name, enabled in asdict(modes).items() if enabled])
     )
     case_summary["input_validation"] = validation
+    output_dir = _resolve_case_output_dir(ore_xml)
+    input_ore_root = ET.parse(ore_xml).getroot()
+    input_only_fx = first_trade_type == "FxForward" and (
+        not (output_dir / _configured_analytic_output_filename(input_ore_root, "curves", "curves.csv")).exists()
+        or not (output_dir / _configured_analytic_output_filename(input_ore_root, "npv", "npv.csv")).exists()
+    )
+    if input_only_fx:
+        if output_dir.exists() and any(path.is_file() for path in output_dir.rglob("*")):
+            raise FileExistsError(
+                f"input-only FX pricing requires an empty Setup/outputPath; found files in {output_dir}"
+            )
+        if engine == "ore":
+            raise NotImplementedError("input-only FX pricing requires the Python or compare engine")
+        if not modes.price or modes.xva or modes.sensi:
+            raise NotImplementedError("input-only GBP/USD FX-forward CLI supports NPV pricing only")
+        if portfolio_xml is None or not portfolio_xml.exists():
+            raise FileNotFoundError(f"portfolio xml not found: {portfolio_xml}")
+        input_only_portfolio = ET.parse(portfolio_xml).getroot()
+        input_only_trade_id = ore_snapshot_mod._get_first_trade_id(input_only_portfolio)
+        input_only_trade = input_only_portfolio.find(f"./Trade[@id='{input_only_trade_id}']")
+        if input_only_trade is None:
+            raise ValueError(f"trade '{input_only_trade_id}' not found in {portfolio_xml}")
+        _validate_input_only_fx_configuration(ore_xml, input_only_portfolio, input_only_trade)
     runtime_artifacts: dict[str, Any] | None = None
     if engine != "ore" and (modes.xva or modes.sensi):
         require_lgm = str(getattr(args, "lgm_param_source", "auto")).strip().lower() not in {
@@ -8935,7 +9115,11 @@ def _run_case(
     fba_diff = xva_summary.get("fba_rel_diff")
     fca_diff = xva_summary.get("fca_rel_diff")
     case_summary["pass_flags"] = {
-        "pricing": True if (not modes.price or pricing_diff is None) else pricing_diff <= args.max_npv_abs_diff,
+        "pricing": (
+            None
+            if (case_summary.get("diagnostics") or {}).get("input_only")
+            else True if (not modes.price or pricing_diff is None) else pricing_diff <= args.max_npv_abs_diff
+        ),
         "xva_cva": (
             True
             if (not modes.xva or "CVA" not in requested_xva_metrics or cva_diff is None)
@@ -8957,12 +9141,20 @@ def _run_case(
             else fca_diff <= args.max_fca_rel
         ),
     }
-    case_summary["pass_all"] = bool(all(case_summary["pass_flags"].values()))
+    if (case_summary.get("diagnostics") or {}).get("input_only"):
+        case_summary["pass_all"] = None
+        case_summary["parity_status"] = "not_compared"
+    else:
+        case_summary["pass_all"] = bool(all(case_summary["pass_flags"].values()))
 
     case_out_dir = artifact_root / _case_slug(ore_xml)
     case_out_dir.mkdir(parents=True, exist_ok=True)
     _write_ore_compatible_reports(case_out_dir, case_summary)
-    _copy_native_ore_reports(ore_xml, case_out_dir)
+    if (case_summary.get("diagnostics") or {}).get("input_only"):
+        case_summary["generated_output"] = str(_write_input_only_npv_to_setup_output(ore_xml, case_out_dir))
+        _write_json(case_out_dir / "summary.json", case_summary)
+    else:
+        _copy_native_ore_reports(ore_xml, case_out_dir)
     if not args.ore_output_only:
         _write_json(case_out_dir / "summary.json", case_summary)
         _write_csv(case_out_dir / "comparison.csv", _flatten_summary_rows(case_summary))
@@ -9483,6 +9675,8 @@ def main(argv: list[str] | None = None) -> int:
     _emit_ore_style_header(modes, args)
     case_summary = _run_case(ore_xmls[0], args, artifact_root=artifact_root)
     _emit_ore_style_footer(modes, time.perf_counter() - start)
+    if (case_summary.get("diagnostics") or {}).get("input_only"):
+        return 0
     return 0 if case_summary["pass_all"] else 1
 
 

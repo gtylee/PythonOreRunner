@@ -1,0 +1,2 @@
+#TradeId,TradeType,Maturity,MaturityTime,NPV,NpvCurrency,NPV(Base),BaseCurrency,Notional,NotionalCurrency,Notional(Base),NettingSet,CounterParty
+FXFWD_GBPUSD_5y_USD,FxForward,2021-02-05,5.000262,-850482.519991,GBP,-1186091.579948,USD,10000000.00,GBP,13946101.80,CPTY_A,CPTY_A

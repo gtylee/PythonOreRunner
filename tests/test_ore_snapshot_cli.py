@@ -90,6 +90,73 @@ def _clone_basis_case_with_simulation(tmp_root: Path, case_name: str) -> Path:
     return ore_xml
 
 
+def _make_clean_room_gbpusd_fx_case(
+    root: Path,
+    *,
+    reverse: bool = False,
+    value_date: str = "2017-02-06",
+    trade_id: str = "GBPUSD_FWD",
+) -> Path:
+    """Build a one-trade FX fixture with raw market inputs and no ORE outputs."""
+    case_root = root / "case"
+    input_dir = case_root / "Input"
+    input_dir.mkdir(parents=True)
+    shared_input = case_root / "SharedInput"
+    shutil.copytree(TOOLS_DIR / "Examples" / "InputOnlyFx" / "SharedInput", shared_input)
+
+    ore = ET.Element("ORE")
+    setup = ET.SubElement(ore, "Setup")
+    for name, value in (
+        ("asofDate", "2016-02-05"),
+        ("inputPath", "Input"),
+        ("outputPath", "Output/custom"),
+        ("marketDataFile", "../SharedInput/market_20160205.txt"),
+        ("curveConfigFile", "../SharedInput/curveconfig.xml"),
+        ("conventionsFile", "../SharedInput/conventions.xml"),
+        ("marketConfigFile", "../SharedInput/todaysmarket.xml"),
+        ("pricingEnginesFile", "../SharedInput/pricingengine.xml"),
+        ("portfolioFile", "portfolio.xml"),
+    ):
+        node = ET.SubElement(setup, "Parameter", {"name": name})
+        node.text = value
+    markets = ET.SubElement(ore, "Markets")
+    pricing = ET.SubElement(markets, "Parameter", {"name": "pricing"})
+    pricing.text = "libor"
+    analytics = ET.SubElement(ore, "Analytics")
+    npv = ET.SubElement(analytics, "Analytic", {"type": "npv"})
+    for name, value in (("active", "Y"), ("baseCurrency", "USD"), ("outputFileName", "fx_npv_custom.csv")):
+        node = ET.SubElement(npv, "Parameter", {"name": name})
+        node.text = value
+    simulation = ET.SubElement(analytics, "Analytic", {"type": "simulation"})
+    active = ET.SubElement(simulation, "Parameter", {"name": "active"})
+    active.text = "N"
+    ET.ElementTree(ore).write(input_dir / "ore.xml", encoding="utf-8", xml_declaration=True)
+
+    bought_ccy, sold_ccy = ("USD", "GBP") if reverse else ("GBP", "USD")
+    bought_amount, sold_amount = (12_850_000.0, 10_000_000.0) if reverse else (10_000_000.0, 12_850_000.0)
+    portfolio = ET.Element("Portfolio")
+    trade = ET.SubElement(portfolio, "Trade", {"id": trade_id})
+    trade_type = ET.SubElement(trade, "TradeType")
+    trade_type.text = "FxForward"
+    envelope = ET.SubElement(trade, "Envelope")
+    counterparty = ET.SubElement(envelope, "CounterParty")
+    counterparty.text = "CPTY_A"
+    netting = ET.SubElement(envelope, "NettingSetId")
+    netting.text = "CPTY_A"
+    forward = ET.SubElement(trade, "FxForwardData")
+    for name, value in (
+        ("ValueDate", value_date),
+        ("BoughtCurrency", bought_ccy),
+        ("BoughtAmount", str(bought_amount)),
+        ("SoldCurrency", sold_ccy),
+        ("SoldAmount", str(sold_amount)),
+    ):
+        node = ET.SubElement(forward, name)
+        node.text = value
+    ET.ElementTree(portfolio).write(input_dir / "portfolio.xml", encoding="utf-8", xml_declaration=True)
+    return input_dir / "ore.xml"
+
+
 def test_fingerprint_path_or_resource_changes_when_file_content_changes(tmp_path):
     path = tmp_path / "market.xml"
     path.write_text("<Market><Quote>1</Quote></Market>", encoding="utf-8")
@@ -1199,6 +1266,97 @@ class TestOreSnapshotCli(unittest.TestCase):
             places=6,
         )
         self.assertLess(float(payload["pricing"]["t0_npv_abs_diff"]), 1.0e-4)
+
+    def test_input_only_gbpusd_fx_forward_writes_configured_npv_without_ore_outputs(self):
+        cases = [
+            ("3m", "2016-05-05", False, "gbpusd_3m_gbp_npv.csv"),
+            ("3m", "2016-05-05", True, "gbpusd_3m_usd_npv.csv"),
+            ("1y", "2017-02-06", False, "gbpusd_1y_gbp_npv.csv"),
+            ("1y", "2017-02-06", True, "gbpusd_1y_usd_npv.csv"),
+            ("5y", "2021-02-05", False, "gbpusd_5y_gbp_npv.csv"),
+            ("5y", "2021-02-05", True, "gbpusd_5y_usd_npv.csv"),
+        ]
+        references = TOOLS_DIR / "tests" / "fixtures" / "input_only_fx_ore"
+        for tenor, value_date, reverse, reference_name in cases:
+            with self.subTest(reverse=reverse), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                reference_path = references / reference_name
+                with reference_path.open(newline="", encoding="utf-8") as handle:
+                    expected_rows = list(csv.DictReader(handle))
+                self.assertEqual(len(expected_rows), 1)
+                expected = expected_rows[0]
+                ore_xml = _make_clean_room_gbpusd_fx_case(
+                    root,
+                    reverse=reverse,
+                    value_date=value_date,
+                    trade_id=expected["#TradeId"],
+                )
+                artifact_root = root / "artifacts"
+                with patch(
+                    "py_ore_tools.ore_snapshot_cli._find_reference_npv_file",
+                    side_effect=AssertionError("input-only pricing attempted an ORE NPV lookup"),
+                ), patch(
+                    "py_ore_tools.ore_snapshot_cli._find_reference_output_file",
+                    side_effect=AssertionError("input-only pricing attempted an ORE output lookup"),
+                ), patch(
+                    "py_ore_tools.ore_snapshot_cli._copy_native_ore_reports",
+                    side_effect=AssertionError("input-only pricing attempted to copy ORE reports"),
+                ):
+                    rc = ore_snapshot_cli.main(
+                        [
+                            str(ore_xml),
+                            "--output-root",
+                            str(artifact_root),
+                        ]
+                    )
+                self.assertEqual(rc, 0)
+                output_file = root / "case" / "Output" / "custom" / "fx_npv_custom.csv"
+                self.assertTrue(output_file.is_file())
+                with output_file.open(newline="", encoding="utf-8") as handle:
+                    rows = list(csv.reader(handle))
+                self.assertEqual(len(rows[0]), 13)
+                self.assertEqual(len(rows[1]), 13)
+                self.assertEqual(rows[0][0], "#TradeId")
+                self.assertEqual(rows[1][0], expected["#TradeId"])
+                actual = dict(zip(rows[0], rows[1]))
+                for field in rows[0]:
+                    if field in {"NPV", "NPV(Base)"}:
+                        self.assertLessEqual(abs(float(actual[field]) - float(expected[field])), 10.0, field)
+                    elif field == "MaturityTime":
+                        self.assertLessEqual(abs(float(actual[field]) - float(expected[field])), 1.0e-6, field)
+                    elif field in {"Notional", "Notional(Base)"}:
+                        self.assertLessEqual(abs(float(actual[field]) - float(expected[field])), 0.01, field)
+                    else:
+                        self.assertEqual(actual[field], expected[field], field)
+                summary = json.loads(
+                    (artifact_root / "case" / "summary.json").read_text(encoding="utf-8")
+                )
+                self.assertEqual(summary["diagnostics"]["engine"], "python_input_only")
+                self.assertEqual(summary["parity_status"], "not_compared")
+                self.assertIsNone(summary["pass_all"])
+                self.assertNotIn("ore_t0_npv", summary["pricing"])
+
+    def test_input_only_fx_rejects_xva_and_stale_output_files(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ore_xml = _make_clean_room_gbpusd_fx_case(root)
+            args = ore_snapshot_cli.build_parser().parse_args(
+                [str(ore_xml), "--price", "--xva", "--engine", "python", "--skip-input-validation"]
+            )
+            with self.assertRaisesRegex(NotImplementedError, "NPV pricing only"):
+                ore_snapshot_cli._run_case(ore_xml, args, artifact_root=root / "artifacts")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ore_xml = _make_clean_room_gbpusd_fx_case(root)
+            output_dir = root / "case" / "Output" / "custom"
+            output_dir.mkdir(parents=True)
+            (output_dir / "stale.csv").write_text("stale\n", encoding="utf-8")
+            args = ore_snapshot_cli.build_parser().parse_args(
+                [str(ore_xml), "--price", "--engine", "python", "--skip-input-validation"]
+            )
+            with self.assertRaisesRegex(FileExistsError, "empty Setup/outputPath"):
+                ore_snapshot_cli._run_case(ore_xml, args, artifact_root=root / "artifacts")
 
     def test_preflight_mode_writes_support_summary(self):
         with tempfile.TemporaryDirectory() as tmp:

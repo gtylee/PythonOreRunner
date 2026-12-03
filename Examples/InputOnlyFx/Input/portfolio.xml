@@ -1,0 +1,17 @@
+<?xml version="1.0"?>
+<Portfolio>
+  <Trade id="GBPUSD_FWD_1Y">
+    <TradeType>FxForward</TradeType>
+    <Envelope>
+      <CounterParty>CPTY_A</CounterParty>
+      <NettingSetId>CPTY_A</NettingSetId>
+    </Envelope>
+    <FxForwardData>
+      <ValueDate>2017-02-06</ValueDate>
+      <BoughtCurrency>GBP</BoughtCurrency>
+      <BoughtAmount>10000000</BoughtAmount>
+      <SoldCurrency>USD</SoldCurrency>
+      <SoldAmount>12850000</SoldAmount>
+    </FxForwardData>
+  </Trade>
+</Portfolio>

@@ -73,7 +73,7 @@ from functools import lru_cache
 import re
 import xml.etree.ElementTree as ET
 from pathlib import Path
-from typing import Callable, Dict, Optional, Tuple, Union
+from typing import Callable, Dict, Mapping, Optional, Sequence, Tuple, Union
 
 import numpy as np
 try:
@@ -2660,6 +2660,260 @@ def extract_market_instruments_by_currency(
     return out
 
 
+def fit_configured_curves_from_quote_inputs(
+    asof_date: str,
+    market_quotes: Sequence[object],
+    todaysmarket_xml: str,
+    curveconfig_xml: str,
+    *,
+    configuration_id: str,
+    currencies: Sequence[str],
+    forward_tenors: Mapping[str, Sequence[str]] | None = None,
+) -> Dict[str, object]:
+    """Bootstrap active discount and forwarding curves from raw quotes.
+
+    The bounded native Python implementation supports EUR via the existing
+    helper path and the USD1D/USD3M and GBP1D/GBP6M dependency chains. Every
+    selected curve follows its CurveId and DiscountCurve references from the
+    active ORE market configuration. Unsupported IDs fail explicitly.
+    """
+    try:
+        import QuantLib as ql
+    except Exception as exc:
+        raise RuntimeError("QuantLib is required for configured ORE curve fitting") from exc
+
+    tm_root = ET.fromstring(todaysmarket_xml)
+    cc_root = ET.fromstring(curveconfig_xml)
+    cfg = tm_root.find(f"./Configuration[@id='{configuration_id}']")
+    if cfg is None:
+        raise ValueError(f"todaysmarket configuration '{configuration_id}' not found")
+    quote_values: Dict[str, float] = {}
+    for quote in market_quotes:
+        if isinstance(quote, Mapping):
+            key, value = quote.get("key", ""), quote.get("value", 0.0)
+        else:
+            key, value = getattr(quote, "key", ""), getattr(quote, "value", 0.0)
+        quote_values[str(key).strip()] = float(value)
+
+    active_discount_ids: Dict[str, str] = {}
+    discount_section_id = (cfg.findtext("./DiscountingCurvesId") or "").strip()
+    discount_section = tm_root.find(f"./DiscountingCurves[@id='{discount_section_id}']")
+    if discount_section is None:
+        raise ValueError(f"discounting curves '{discount_section_id}' not found")
+    requested = {str(x).upper() for x in currencies}
+    for node in discount_section.findall("./DiscountingCurve"):
+        ccy = (node.get("currency") or "").strip().upper()
+        if ccy in requested:
+            parts = [x for x in (node.text or "").strip().split("/") if x]
+            if len(parts) < 3 or parts[0] != "Yield":
+                raise ValueError(f"unsupported discount curve mapping for {ccy}: {node.text!r}")
+            active_discount_ids[ccy] = parts[-1]
+    missing_ccy = requested - set(active_discount_ids)
+    if missing_ccy:
+        raise ValueError(f"active configuration has no discount curve for {sorted(missing_ccy)}")
+
+    curve_nodes = {
+        (node.findtext("./CurveId") or "").strip(): node
+        for node in cc_root.findall("./YieldCurves/YieldCurve")
+        if (node.findtext("./CurveId") or "").strip()
+    }
+    selected_ids = set(active_discount_ids.values())
+    forward_ids: Dict[tuple[str, str], str] = {}
+    fwd_section_id = (cfg.findtext("./IndexForwardingCurvesId") or "").strip()
+    fwd_section = tm_root.find(f"./IndexForwardingCurves[@id='{fwd_section_id}']")
+    if forward_tenors and fwd_section is not None:
+        for node in fwd_section.findall("./Index"):
+            name = (node.get("name") or "").strip().upper()
+            parts = [x for x in (node.text or "").strip().split("/") if x]
+            if len(parts) < 3 or parts[0] != "Yield":
+                continue
+            for ccy, tenors in forward_tenors.items():
+                ccy = str(ccy).upper()
+                for tenor in tenors:
+                    if name.startswith(ccy + "-") and name.endswith("-" + str(tenor).upper()):
+                        forward_ids[(ccy, str(tenor).upper())] = parts[-1]
+                        selected_ids.add(parts[-1])
+    for ccy, tenors in (forward_tenors or {}).items():
+        for tenor in tenors:
+            if (str(ccy).upper(), str(tenor).upper()) not in forward_ids:
+                raise ValueError(f"no active forwarding curve for {ccy} {tenor}")
+
+    pending_ids = set(selected_ids)
+    while True:
+        additions = {
+            (curve_nodes[cid].findtext("./DiscountCurve") or "").strip()
+            for cid in pending_ids
+            if cid in curve_nodes
+        } - pending_ids
+        additions.discard("")
+        if not additions:
+            break
+        pending_ids.update(additions)
+    missing_ids = pending_ids - set(curve_nodes)
+    if missing_ids:
+        raise ValueError(f"curveconfig.xml is missing active CurveIds: {sorted(missing_ids)}")
+
+    payloads: Dict[str, Dict[str, object]] = {}
+    for curve_id in pending_ids:
+        node = curve_nodes[curve_id]
+        keys = sorted({(q.text or "").strip() for q in node.findall(".//Quotes/Quote") if (q.text or "").strip()})
+        missing = [key for key in keys if key not in quote_values]
+        if missing:
+            raise ValueError(f"curve {curve_id} is missing configured raw quotes: {missing[:6]}")
+        instruments: list[Dict[str, object]] = []
+        unsupported: list[str] = []
+        for key in keys:
+            parsed = _parse_market_instrument_key(key)
+            if parsed is None:
+                unsupported.append(key)
+            else:
+                instruments.append(_build_instrument_record(asof_date, parsed, key, quote_values[key]))
+        if unsupported:
+            raise NotImplementedError(f"curve {curve_id} uses unsupported quote instruments: {unsupported[:6]}")
+        payloads[curve_id] = {
+            "curve_id": curve_id,
+            "currency": (node.findtext("./Currency") or "").strip().upper(),
+            "discount_curve_id": (node.findtext("./DiscountCurve") or "").strip(),
+            "instruments": instruments,
+        }
+
+    year, month, day = (int(x) for x in asof_date.split("-"))
+    ref = ql.Date(day, month, year)
+    ql.Settings.instance().evaluationDate = ref
+    term_structures: Dict[str, object] = {}
+    details: Dict[str, Dict[str, object]] = {}
+    pending = dict(payloads)
+    while pending:
+        progressed = False
+        for curve_id, payload in list(pending.items()):
+            dependency_id = str(payload["discount_curve_id"])
+            if dependency_id != curve_id and dependency_id not in term_structures:
+                continue
+            dependency = term_structures.get(dependency_id) if dependency_id != curve_id else None
+            if curve_id.startswith("EUR"):
+                times, zeros = _fit_quantlib_helper_eur_nodes(asof_date, payload["instruments"])
+                dates = [ref + int(round(float(t) * 365.0)) for t in times]
+                dfs = [float(np.exp(-float(z) * float(t))) for t, z in zip(times, zeros)]
+                ts = ql.DiscountCurve(dates, dfs, ql.Actual365Fixed(), ql.TARGET(), ql.LogLinear())
+            else:
+                ts = _fit_quantlib_usd_gbp_curve(ref, curve_id, payload["instruments"], dependency)
+            ts.enableExtrapolation()
+            term_structures[curve_id] = ts
+            dates = list(ts.dates())
+            times = [float(ts.timeFromReference(d)) for d in dates]
+            dfs = [float(ts.discount(d)) for d in dates]
+            details[curve_id] = {
+                **payload,
+                "times": times,
+                "dfs": dfs,
+                "calendar_dates": [d.ISO() for d in dates],
+                "fit_method": "quantlib_configured_curve_helpers",
+                "term_structure": ts,
+            }
+            del pending[curve_id]
+            progressed = True
+        if not progressed:
+            raise ValueError(
+                "curve dependency chain is unresolved: "
+                + str({key: value["discount_curve_id"] for key, value in pending.items()})
+            )
+
+    def _curve(curve_id: str):
+        ts = term_structures[curve_id]
+        return lambda t, term=ts: float(term.discount(max(float(t), 0.0), True))
+
+    discount_curves = {ccy: _curve(cid) for ccy, cid in active_discount_ids.items()}
+    forward_curves_by_tenor: Dict[str, Dict[str, Callable[[float], float]]] = {}
+    for (ccy, tenor), cid in forward_ids.items():
+        forward_curves_by_tenor.setdefault(ccy, {})[tenor] = _curve(cid)
+    forward_curves = {
+        ccy: (next(iter(curves.values())) if curves else discount_curves.get(ccy))
+        for ccy, curves in forward_curves_by_tenor.items()
+    }
+    for ccy, curve in discount_curves.items():
+        forward_curves.setdefault(ccy, curve)
+        forward_curves_by_tenor.setdefault(ccy, {})
+    return {
+        "discount_curves": discount_curves,
+        "forward_curves": forward_curves,
+        "forward_curves_by_tenor": forward_curves_by_tenor,
+        "curve_details": details,
+    }
+
+
+def _fit_quantlib_usd_gbp_curve(ref, curve_id: str, instruments: list[Dict[str, object]], dependency):
+    """Build the supported USD/GBP OIS and Libor curves with QL helpers."""
+    import QuantLib as ql
+
+    def quote(ins):
+        return ql.QuoteHandle(ql.SimpleQuote(float(ins["quote_value"])))
+
+    helpers = []
+    if curve_id == "USD1D":
+        index = ql.FedFunds()
+        for ins in instruments:
+            key = str(ins["quote_key"])
+            if ins["instrument_type"] == "MM":
+                helpers.append(ql.DepositRateHelper(
+                    quote(ins), ql.Period(key.split("/")[-1]), 0,
+                    index.fixingCalendar(), ql.Following, False, index.dayCounter(),
+                ))
+            elif ins["instrument_type"] == "IR_SWAP":
+                helpers.append(ql.OISRateHelper(2, ql.Period(key.split("/")[-1]), quote(ins), index))
+    elif curve_id == "GBP1D":
+        index = ql.Sonia()
+        for ins in instruments:
+            if ins["instrument_type"] == "IR_SWAP":
+                helpers.append(ql.OISRateHelper(
+                    0, ql.Period(str(ins["quote_key"]).split("/")[-1]), quote(ins), index,
+                    paymentConvention=ql.Following, paymentFrequency=ql.Annual,
+                ))
+    elif curve_id in ("USD3M", "GBP6M"):
+        usd = curve_id == "USD3M"
+        index_tenor = ql.Period(3 if usd else 6, ql.Months)
+        projection_handle = ql.RelinkableYieldTermStructureHandle()
+        index = ql.USDLibor(index_tenor, projection_handle) if usd else ql.GBPLibor(index_tenor, projection_handle)
+        discount_handle = ql.YieldTermStructureHandle(dependency)
+        for ins in instruments:
+            key = str(ins["quote_key"])
+            parts = key.split("/")
+            kind = str(ins["instrument_type"])
+            if kind == "MM":
+                fixing = int(parts[3][:-1]) if parts[3].endswith("D") and parts[3][:-1].isdigit() else index.fixingDays()
+                helpers.append(ql.DepositRateHelper(
+                    quote(ins), ql.Period(parts[-1]), fixing,
+                    index.fixingCalendar(), ql.ModifiedFollowing, False, index.dayCounter(),
+                ))
+            elif kind == "FRA":
+                helpers.append(ql.FraRateHelper(quote(ins), ql.Period(parts[3]), index))
+            elif kind == "IR_SWAP":
+                calendar = (
+                    ql.JointCalendar(
+                        ql.UnitedStates(ql.UnitedStates.Settlement),
+                        ql.UnitedKingdom(ql.UnitedKingdom.Settlement),
+                        ql.JoinHolidays,
+                    )
+                    if usd else ql.UnitedKingdom(ql.UnitedKingdom.Settlement)
+                )
+                fixed_frequency = ql.Semiannual
+                fixed_dc = ql.Thirty360(ql.Thirty360.USA) if usd else ql.Actual365Fixed()
+                helpers.append(ql.SwapRateHelper(
+                    quote(ins), ql.Period(parts[-1]), calendar, fixed_frequency,
+                    ql.ModifiedFollowing, fixed_dc, index, ql.QuoteHandle(),
+                    ql.Period(0, ql.Days), discount_handle,
+                ))
+    else:
+        raise NotImplementedError(f"configured input-only curve {curve_id} is not supported")
+    if not helpers:
+        raise ValueError(f"curve {curve_id} has no supported QuantLib helpers")
+    ts = ql.PiecewiseLogLinearDiscount(ref, helpers, ql.Actual365Fixed())
+    ts.enableExtrapolation()
+    # Force bootstrap now so duplicate pillars or inconsistent quotes fail
+    # while building inputs, not later during pricing.
+    _ = ts.discount(ref + 365)
+    return ts
+
+
 def extract_market_instruments_by_currency_from_quotes(
     asof_date: str,
     quotes: list[dict[str, object] | tuple[str, float]],
@@ -4243,6 +4497,22 @@ def _parse_market_instrument_key(key: str, asof_date: Optional[str] = None) -> O
             "maturity": maturity,
             "index": idx,
         }
+    # FRA/RATE/CCY/START_TENOR/INDEX_TENOR
+    if parts[0] == "FRA" and parts[1] == "RATE" and len(parts) == 5:
+        start_tenor, index_tenor = parts[3], parts[4]
+        start_time = _safe_tenor_years(start_tenor)
+        index_length = _safe_tenor_years(index_tenor)
+        if start_time is None or index_length is None:
+            return None
+        return {
+            "instrument_type": "FRA",
+            "ccy": parts[2],
+            "tenor": index_tenor,
+            "start_tenor": start_tenor,
+            "maturity": start_time + index_length,
+            "index": index_tenor,
+        }
+
     if parts[0] in ("MM_FUTURE", "OI_FUTURE") and parts[1] == "PRICE" and len(parts) >= 6:
         ccy = parts[2]
         return {

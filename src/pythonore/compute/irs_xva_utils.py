@@ -916,18 +916,11 @@ def _ql_date_generation_rule(name: str):
 
 def parse_tenor_to_years(tenor: str) -> float:
     tenor = tenor.strip().upper()
-    m = re.match(r"^(\d+)([YMWD])$", tenor)
-    if m is None:
+    components = re.findall(r"(\d+(?:\.\d+)?)([YMWD])", tenor)
+    if not components or "".join(value + unit for value, unit in components) != tenor:
         raise ValueError(f"unsupported tenor '{tenor}'")
-    n = float(m.group(1))
-    u = m.group(2)
-    if u == "Y":
-        return n
-    if u == "M":
-        return n / 12.0
-    if u == "W":
-        return n / 52.0
-    return n / 365.0
+    scale = {"Y": 1.0, "M": 1.0 / 12.0, "W": 1.0 / 52.0, "D": 1.0 / 365.0}
+    return sum(float(value) * scale[unit] for value, unit in components)
 
 
 def load_simulation_yield_tenors_from_root(root: ET.Element) -> np.ndarray:
