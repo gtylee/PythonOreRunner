@@ -37,7 +37,7 @@ python scripts/run_input_only_fx_acceptance.py \
   --fresh-ore "$ORE_EXE"
 ```
 
-Acceptance checks the full 13-column NPV schema, currencies, notionals, trade identity, and maturity. It allows $10 for NPV and base NPV, $0.01 for notionals, and `1e-6` for maturity time. The checked-in fresh-baseline results are:
+Acceptance checks the full 13-column NPV schema, currencies, notionals, trade identity, and maturity. It allows 10 units in the row's `NpvCurrency` for `NPV`, 10 units in the configured base currency for `NPV(Base)`, and 0.01 units in the corresponding currency for each notional column; maturity time uses a `1e-6` tolerance. The absolute NPV differences below are in the row's `NpvCurrency` (USD for GBP buys, GBP for USD buys):
 
 | Value date | Bought currency | Python NPV | NPV currency | Fresh ORE NPV | Absolute difference |
 | --- | --- | ---: | --- | ---: | ---: |
