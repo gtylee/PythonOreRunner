@@ -672,7 +672,7 @@ class TestIrsXvaUtils(unittest.TestCase):
         np.testing.assert_allclose(np.asarray(legs["float_sign"], dtype=float), np.array([-1.0, 1.0]))
         self.assertTrue(np.all(np.isfinite(np.asarray(legs["float_fixing_time"], dtype=float))))
 
-    def test_load_swap_legs_from_portfolio_root_keeps_float_leg_indices_and_drops_live_accrual(self):
+    def test_load_swap_legs_from_portfolio_root_keeps_unpaid_live_accruals_and_leg_indices(self):
         root = ET.fromstring(
             """
             <Portfolio>
@@ -736,10 +736,15 @@ class TestIrsXvaUtils(unittest.TestCase):
         legs = load_swap_legs_from_portfolio_root(root, "FLOAT_FLOAT_SPLIT", "2024-03-15")
 
         self.assertEqual(list(np.asarray(legs["float_index_by_leg"], dtype=object)), ["USD-LIBOR-3M", "USD-SOFR-3M"])
-        self.assertTrue(np.all(np.asarray(legs["float_start_time"], dtype=float) >= 0.0))
-        self.assertEqual(list(np.asarray(legs["float_leg_index"], dtype=int)), [0, 1])
-        self.assertEqual(int(np.asarray(legs["float_leg0_count"], dtype=int)[0]), 1)
-        self.assertEqual(np.asarray(legs["float_pay_time"], dtype=float).size, 2)
+        self.assertTrue(np.all(np.asarray(legs["float_pay_time"], dtype=float) >= 0.0))
+        self.assertTrue(np.any(np.asarray(legs["float_start_time"], dtype=float) < 0.0))
+        self.assertEqual(list(np.asarray(legs["float_leg_index"], dtype=int)), [0, 0, 1, 1])
+        self.assertEqual(int(np.asarray(legs["float_leg0_count"], dtype=int)[0]), 2)
+        self.assertEqual(np.asarray(legs["float_pay_time"], dtype=float).size, 4)
+        self.assertEqual(
+            np.asarray(legs["float_fixing_date"], dtype=object).size,
+            np.asarray(legs["float_pay_time"], dtype=float).size,
+        )
 
     def test_build_schedule_backward_with_first_date_advances_past_stub(self):
         from pythonore.compute.irs_xva_utils import _build_schedule

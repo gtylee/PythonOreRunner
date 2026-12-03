@@ -606,7 +606,19 @@ def _select_swap_index(term_time: float, market: LgmMarketInputs):
 
 def _helper_stats(helper, market_discount_curve, market_vol: float, shift: float) -> tuple[float, float, float, float]:
     _require_quantlib()
-    swap = helper.underlyingSwap()
+    # QuantLib's Python binding exposes this as ``underlying()`` in recent
+    # releases and ``underlyingSwap()`` in older ones. Keep the calibration
+    # path working across both binding generations.
+    underlying = getattr(helper, "underlying", None)
+    if callable(underlying):
+        swap = underlying()
+    else:
+        underlying_swap = getattr(helper, "underlyingSwap", None)
+        if not callable(underlying_swap):
+            raise LgmCalibrationError(
+                "QuantLib SwaptionHelper exposes neither underlying() nor underlyingSwap()"
+            )
+        swap = underlying_swap()
     swap.setPricingEngine(ql.DiscountingSwapEngine(market_discount_curve))
     atm_forward = float(swap.fairRate())
     annuity = abs(float(swap.fixedLegBPS())) / 1.0e-4

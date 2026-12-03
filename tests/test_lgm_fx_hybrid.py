@@ -44,6 +44,67 @@ class TestLgmFxHybrid(unittest.TestCase):
         self.assertEqual(out["s"]["EUR/USD"].shape, (4, 256))
         self.assertTrue(np.all(out["s"]["EUR/USD"] > 0.0))
 
+    def test_cam_lgm_measure_transition_integrates_state_process_drift_terms(self):
+        eur = LGMParams(
+            alpha_times=(1.0,), alpha_values=(0.01, 0.01),
+            kappa_times=(), kappa_values=(0.1,), shift=1.0,
+        )
+        usd = LGMParams(
+            alpha_times=(1.0,), alpha_values=(0.02, 0.02),
+            kappa_times=(), kappa_values=(0.1,), shift=1.0,
+        )
+        corr = np.array(
+            [[1.0, 0.3, 0.2], [0.3, 1.0, 0.4], [0.2, 0.4, 1.0]],
+            dtype=float,
+        )
+        model = LgmFxHybrid(
+            MultiCcyLgmParams(
+                ir_params={"EUR": eur, "USD": usd},
+                fx_vols={"USD/EUR": (tuple(), (0.15,))},
+                corr=corr,
+            )
+        )
+        dt = 1.0e-4
+        rate_curves = {
+            "EUR": lambda t: np.exp(-0.03 * t),
+            "USD": lambda t: np.exp(-0.02 * t),
+        }
+        out = model.simulate_paths(
+            (0.0, dt),
+            1,
+            normal_draws=np.zeros((1, 1, 3)),
+            log_s0={"USD/EUR": np.log(0.9)},
+            cam_domestic_ccy="EUR",
+            discount_curves=rate_curves,
+        )
+
+        mid = 0.5 * dt
+        eur_model = model.ir_models["EUR"]
+        usd_model = model.ir_models["USD"]
+        alpha_eur = float(eur_model.alpha(mid))
+        alpha_usd = float(usd_model.alpha(mid))
+        sigma_fx = 0.15
+        expected_usd_drift = (
+            -float(usd_model.H(mid)) * alpha_usd**2
+            + float(eur_model.H(mid)) * alpha_eur * alpha_usd * 0.3
+            - sigma_fx * alpha_usd * 0.4
+        )
+        expected_fx_drift = (
+            0.03 - 0.02 - 0.5 * sigma_fx**2
+            + float(eur_model.H(mid)) * alpha_eur * sigma_fx * 0.2
+            + float(eur_model.zeta(mid)) * float(eur_model.Hprime(mid)) * float(eur_model.H(mid))
+            - float(usd_model.zeta(mid)) * float(usd_model.Hprime(mid)) * float(usd_model.H(mid))
+        )
+        np.testing.assert_allclose(
+            out["x"]["USD"][1, 0], expected_usd_drift * dt, rtol=0.0, atol=1.0e-12
+        )
+        np.testing.assert_allclose(
+            out["log_s"]["USD/EUR"][1, 0] - np.log(0.9),
+            expected_fx_drift * dt - 0.5 * expected_usd_drift * dt**2,
+            rtol=0.0,
+            atol=1.0e-12,
+        )
+
     def test_simulation_antithetic_ir_pairs_cancel(self):
         m = self._make_model(0.1)
         t = np.array([0.0, 0.25, 1.0, 2.0])

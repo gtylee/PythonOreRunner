@@ -327,6 +327,13 @@ def _load_ore_rawcube_profile(path: Path, trade_id: str) -> dict[str, dict[str, 
             row_trade = row.get("#Id") or row.get("Id") or ""
             if row_trade != trade_id:
                 continue
+            # The raw cube stores several valuation depths per sample. The
+            # native trade NPV cube being compared here is depth 0; including
+            # closeout/auxiliary depths repeats samples and can mix zeros into
+            # the exposure estimate.
+            depth = str(row.get("Depth", "0")).strip()
+            if depth and depth != "0":
+                continue
             date = str(row.get("Date", "")).strip()
             if not date:
                 continue

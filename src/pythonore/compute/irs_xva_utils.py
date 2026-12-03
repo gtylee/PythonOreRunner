@@ -1700,12 +1700,17 @@ def load_swap_legs_from_portfolio_root(
     out["float_index_by_leg"] = np.asarray(float_index_names_by_leg, dtype=object)
 
     if out["float_start_time"].size:
-        keep = out["float_start_time"] >= 0.0
+        # Keep every unpaid coupon. A floating period can have started before
+        # asof while its payment remains in the future; its fixing is already
+        # known, but the cashflow is still part of today's swap value.
+        keep = out["float_pay_time"] >= 0.0
         if not np.all(keep):
             for key in float_parts:
                 out[key] = np.asarray(out[key])[keep]
             out["float_leg_index"] = np.asarray(out["float_leg_index"], dtype=int)[keep]
             out["float_index_accrual"] = np.asarray(out["float_index_accrual"], dtype=float)[keep]
+            if "float_fixing_date" in out:
+                out["float_fixing_date"] = np.asarray(out["float_fixing_date"], dtype=object)[keep]
             for key in ("float_index", "float_index_tenor", "float_index_day_counter", "float_fixing_source"):
                 if key in out:
                     out[key] = out[key]

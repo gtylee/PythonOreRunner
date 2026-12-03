@@ -2748,13 +2748,25 @@ def fit_configured_curves_from_quote_inputs(
                 raise ValueError(f"no active forwarding curve for {ccy} {tenor}")
 
     pending_ids = set(selected_ids)
+    dependency_tags = (
+        "DiscountCurve",
+        "ProjectionCurveDomestic",
+        "ProjectionCurveForeign",
+        "ProjectionCurvePay",
+        "ProjectionCurveReceive",
+    )
     while True:
-        additions = {
-            (curve_nodes[cid].findtext("./DiscountCurve") or "").strip()
-            for cid in pending_ids
-            if cid in curve_nodes
-        } - pending_ids
-        additions.discard("")
+        additions: set[str] = set()
+        for cid in pending_ids:
+            node = curve_nodes.get(cid)
+            if node is None:
+                continue
+            for tag in dependency_tags:
+                for dependency_node in node.findall(f"./{tag}") + node.findall(f"./Segments//{tag}"):
+                    dependency = (dependency_node.text or "").strip().split("/")[-1]
+                    if dependency and dependency != cid and dependency in curve_nodes:
+                        additions.add(dependency)
+        additions -= pending_ids
         if not additions:
             break
         pending_ids.update(additions)
@@ -2769,9 +2781,31 @@ def fit_configured_curves_from_quote_inputs(
         missing = [key for key in keys if key not in quote_values]
         if missing:
             raise ValueError(f"curve {curve_id} is missing configured raw quotes: {missing[:6]}")
+        cross_segments: list[Dict[str, object]] = []
+        cross_quote_keys: set[str] = set()
+        for segment in node.findall("./Segments/CrossCurrency"):
+            segment_quotes = [
+                {"key": (q.text or "").strip(), "value": quote_values[(q.text or "").strip()]}
+                for q in segment.findall("./Quotes/Quote")
+                if (q.text or "").strip()
+            ]
+            cross_quote_keys.update(str(q["key"]) for q in segment_quotes)
+            cross_segments.append(
+                {
+                    "type": (segment.findtext("./Type") or "").strip(),
+                    "conventions": (segment.findtext("./Conventions") or "").strip(),
+                    "discount_curve_id": (segment.findtext("./DiscountCurve") or "").strip().split("/")[-1],
+                    "spot_rate": (segment.findtext("./SpotRate") or "").strip(),
+                    "projection_curve_domestic": (segment.findtext("./ProjectionCurveDomestic") or "").strip().split("/")[-1],
+                    "projection_curve_foreign": (segment.findtext("./ProjectionCurveForeign") or "").strip().split("/")[-1],
+                    "quotes": segment_quotes,
+                }
+            )
         instruments: list[Dict[str, object]] = []
         unsupported: list[str] = []
         for key in keys:
+            if key in cross_quote_keys:
+                continue
             parsed = _parse_market_instrument_key(key)
             if parsed is None:
                 unsupported.append(key)
@@ -2787,6 +2821,8 @@ def fit_configured_curves_from_quote_inputs(
             "interpolation_method": (node.findtext("./InterpolationMethod") or "LogLinear").strip(),
             "yield_curve_day_counter": (node.findtext("./YieldCurveDayCounter") or "").strip(),
             "instruments": instruments,
+            "node": node,
+            "cross_currency_segments": cross_segments,
             "zero_conventions_id": next(
                 (
                     (segment.findtext("./Conventions") or "").strip()
@@ -2809,7 +2845,16 @@ def fit_configured_curves_from_quote_inputs(
         progressed = False
         for curve_id, payload in list(pending.items()):
             dependency_id = str(payload["discount_curve_id"])
-            if dependency_id and dependency_id != curve_id and dependency_id not in term_structures:
+            dependencies = {dependency_id} if dependency_id else set()
+            node = payload["node"]
+            for tag in dependency_tags:
+                for dependency_node in node.findall(f"./{tag}") + node.findall(f"./Segments//{tag}"):
+                    dependency = (dependency_node.text or "").strip().split("/")[-1]
+                    if dependency and dependency != curve_id and dependency in payloads:
+                        dependencies.add(dependency)
+            dependencies.discard("")
+            dependencies.discard(curve_id)
+            if dependencies - set(term_structures):
                 continue
             dependency = term_structures.get(dependency_id) if dependency_id and dependency_id != curve_id else None
             zero_instruments = [x for x in payload["instruments"] if str(x["instrument_type"]).upper() == "ZERO"]
@@ -2879,13 +2924,39 @@ def fit_configured_curves_from_quote_inputs(
                 if curve_day_counter is None:
                     raise NotImplementedError(f"unsupported curve day counter {curve_day_counter_name}")
                 ts = ql.DiscountCurve(dates, dfs, curve_day_counter, tenor_calendar, ql.LogLinear())
+            elif payload["cross_currency_segments"]:
+                ts = _fit_quantlib_cross_currency_curve(
+                    ref,
+                    curve_id,
+                    payload,
+                    quote_values,
+                    conventions_root,
+                    term_structures,
+                )
+            elif curve_id in {"EUR3M", "EUR6M"} and dependency is not None:
+                ts = _fit_quantlib_eur_projection_curve(
+                    ref,
+                    curve_id,
+                    payload["instruments"],
+                    dependency,
+                    payload["node"],
+                    conventions_root,
+                )
             elif curve_id.startswith("EUR"):
                 times, zeros = _fit_quantlib_helper_eur_nodes(asof_date, payload["instruments"])
                 dates = [ref + int(round(float(t) * 365.0)) for t in times]
                 dfs = [float(np.exp(-float(z) * float(t))) for t, z in zip(times, zeros)]
                 ts = ql.DiscountCurve(dates, dfs, ql.Actual365Fixed(), ql.TARGET(), ql.LogLinear())
             else:
-                ts = _fit_quantlib_usd_gbp_curve(ref, curve_id, payload["instruments"], dependency)
+                ts = _fit_quantlib_usd_gbp_curve(
+                    ref,
+                    curve_id,
+                    payload["instruments"],
+                    dependency,
+                    curve_node=payload["node"],
+                    conventions_root=conventions_root,
+                    term_structures=term_structures,
+                )
             ts.enableExtrapolation()
             term_structures[curve_id] = ts
             dates = list(ts.dates())
@@ -2930,7 +3001,384 @@ def fit_configured_curves_from_quote_inputs(
     }
 
 
-def _fit_quantlib_usd_gbp_curve(ref, curve_id: str, instruments: list[Dict[str, object]], dependency):
+def _ql_ore_joint_calendar(calendar_text: str):
+    """Build ORE's JoinHolidays calendar for the bounded currency set."""
+    import QuantLib as ql
+
+    tokens = [
+        token.strip().upper().replace(" SETTLEMENT", "")
+        for token in re.split(r"[,()]", str(calendar_text or ""))
+        if token.strip()
+    ]
+    if not tokens:
+        raise ValueError("an explicit calendar is required for configured cross-currency helpers")
+    calendars = []
+    for token in tokens:
+        if token in {"TARGET", "TARGET2", "EUR"}:
+            calendars.append(ql.TARGET())
+        elif token in {"US", "USA", "UNITEDSTATES"}:
+            calendars.append(ql.UnitedStates(ql.UnitedStates.Settlement))
+        elif token in {"UK", "GB", "UNITEDKINGDOM"}:
+            calendars.append(ql.UnitedKingdom(ql.UnitedKingdom.Settlement))
+        elif token in {"CH", "CHF", "SWITZERLAND", "ZURICH", "ZUB"}:
+            calendars.append(ql.Switzerland(ql.Switzerland.Settlement))
+        elif token in {"JP", "JPY", "JAPAN"}:
+            calendars.append(ql.Japan())
+        else:
+            raise NotImplementedError(f"unsupported ORE calendar token '{token}'")
+    calendar = calendars[0]
+    for next_calendar in calendars[1:]:
+        calendar = ql.JointCalendar(calendar, next_calendar, ql.JoinHolidays)
+    return calendar
+
+
+def _fit_quantlib_eur_projection_curve(ref, curve_id, instruments, dependency, curve_node, conventions_root):
+    """Build configured EURIBOR projection curves against EUR OIS discounting."""
+    import QuantLib as ql
+
+    tenor_text = "3M" if curve_id == "EUR3M" else "6M"
+    projection_handle = ql.RelinkableYieldTermStructureHandle()
+    index = ql.Euribor(ql.Period(tenor_text), projection_handle)
+    discount_handle = ql.YieldTermStructureHandle(dependency)
+    quote = lambda ins: ql.QuoteHandle(ql.SimpleQuote(float(ins["quote_value"])))
+    helpers: list[object] = []
+    for instrument in instruments:
+        key = str(instrument.get("quote_key", "")).strip().upper()
+        parts = key.split("/")
+        kind = str(instrument.get("instrument_type", "")).upper()
+        if kind == "MM" and len(parts) >= 5 and parts[-1] in {"1W", "1M", "2M", "3M", "4M", "5M", "6M"}:
+            if curve_id == "EUR6M" and parts[-1] != "6M":
+                continue
+            fixing = int(parts[3][:-1]) if parts[3].endswith("D") and parts[3][:-1].isdigit() else index.fixingDays()
+            helpers.append(
+                ql.DepositRateHelper(
+                    quote(instrument),
+                    ql.Period(parts[-1]),
+                    fixing,
+                    index.fixingCalendar(),
+                    index.businessDayConvention(),
+                    index.endOfMonth(),
+                    index.dayCounter(),
+                )
+            )
+        elif kind == "FRA" and len(parts) == 5 and parts[-1] == tenor_text:
+            helpers.append(ql.FraRateHelper(quote(instrument), ql.Period(parts[3]), index))
+
+    swap_segment = next(
+        (segment for segment in curve_node.findall("./Segments/Simple")
+         if (segment.findtext("./Type") or "").strip().lower() == "swap"),
+        None,
+    )
+    if swap_segment is None:
+        raise NotImplementedError(f"configured EUR projection curve {curve_id} requires a Swap segment")
+    convention_id = (swap_segment.findtext("./Conventions") or "").strip()
+    convention = next(
+        (item for item in conventions_root.findall("./Swap")
+         if (item.findtext("./Id") or "").strip() == convention_id),
+        None,
+    ) if conventions_root is not None else None
+    if convention is None:
+        raise ValueError(f"configured EUR projection curve {curve_id} requires Swap convention '{convention_id}'")
+    if (convention.findtext("./Index") or "").strip().upper() != f"EUR-EURIBOR-{tenor_text}":
+        raise NotImplementedError(f"configured EUR projection curve {curve_id} has a different index convention")
+    calendar = _ql_ore_joint_calendar(convention.findtext("./FixedCalendar") or "TARGET")
+    frequency_name = (convention.findtext("./FixedFrequency") or "Annual").strip().upper()
+    frequency = {"ANNUAL": ql.Annual, "SEMIANNUAL": ql.Semiannual, "QUARTERLY": ql.Quarterly}.get(frequency_name)
+    if frequency is None:
+        raise NotImplementedError(f"unsupported EUR fixed frequency '{frequency_name}'")
+    fixed_day_counter = _ql_day_counter_from_name(convention.findtext("./FixedDayCounter") or "30/360")
+    bdc_name = (convention.findtext("./FixedConvention") or "MF").strip().upper()
+    bdc = {"MF": ql.ModifiedFollowing, "F": ql.Following, "P": ql.Preceding}.get(bdc_name)
+    if bdc is None:
+        raise NotImplementedError(f"unsupported EUR fixed business-day convention '{bdc_name}'")
+    for instrument in sorted(instruments, key=lambda item: float(item.get("maturity") or 0.0)):
+        key = str(instrument.get("quote_key", "")).strip().upper()
+        parts = key.split("/")
+        if str(instrument.get("instrument_type", "")).upper() != "IR_SWAP" or len(parts) < 6 or parts[4] != tenor_text:
+            continue
+        helpers.append(
+            ql.SwapRateHelper(
+                quote(instrument),
+                ql.Period(parts[-1]),
+                calendar,
+                frequency,
+                bdc,
+                fixed_day_counter,
+                index,
+                ql.QuoteHandle(),
+                ql.Period(0, ql.Days),
+                discount_handle,
+            )
+        )
+    if not helpers:
+        raise ValueError(f"configured EUR projection curve {curve_id} has no supported market helpers")
+    curve = ql.PiecewiseLogLinearDiscount(ref, helpers, ql.Actual365Fixed())
+    projection_handle.linkTo(curve)
+    curve.enableExtrapolation()
+    _ = curve.discount(ref + 365)
+    errors = [abs(float(helper.quoteError())) for helper in helpers]
+    if errors and max(errors) > 1.0e-6:
+        raise ValueError(f"configured EUR projection curve {curve_id} failed quote repricing: {max(errors):.6g}")
+    return curve
+
+
+def _ql_configured_ibor_index(index_name: str, curve):
+    """Create a supported IBOR index linked to its configured projection curve."""
+    import QuantLib as ql
+
+    parts = str(index_name).strip().upper().split("-")
+    if len(parts) < 3:
+        raise ValueError(f"invalid configured IBOR index '{index_name}'")
+    ccy = parts[0]
+    tenor = ql.Period(parts[-1])
+    handle = ql.YieldTermStructureHandle(curve)
+    if ccy == "EUR" and parts[1] == "EURIBOR":
+        return ql.Euribor(tenor, handle)
+    if ccy == "USD" and parts[1] == "LIBOR":
+        return ql.USDLibor(tenor, handle)
+    if ccy == "GBP" and parts[1] == "LIBOR":
+        return ql.GBPLibor(tenor, handle)
+    raise NotImplementedError(f"configured cross-currency index '{index_name}' is unsupported")
+
+
+def _fit_quantlib_cross_currency_curve(
+    ref,
+    curve_id: str,
+    payload: Dict[str, object],
+    quote_values: Mapping[str, float],
+    conventions_root,
+    term_structures: Mapping[str, object],
+):
+    """Bootstrap an FX-forward then cross-currency basis discount curve from quotes."""
+    import QuantLib as ql
+
+    node = payload["node"]
+    curve_ccy = (node.findtext("./Currency") or "").strip().upper()
+    if not curve_ccy:
+        raise ValueError(f"cross-currency curve {curve_id} has no Currency")
+    if (node.findtext("./InterpolationVariable") or "Discount").strip().lower() != "discount":
+        raise NotImplementedError(f"cross-currency curve {curve_id} requires Discount interpolation")
+    if (node.findtext("./InterpolationMethod") or "LogLinear").strip().lower() != "loglinear":
+        raise NotImplementedError(f"cross-currency curve {curve_id} requires LogLinear interpolation")
+    segment_nodes = node.findall("./Segments/CrossCurrency")
+    if not segment_nodes or len(segment_nodes) != len(node.findall("./Segments/*")):
+        raise NotImplementedError(f"cross-currency curve {curve_id} mixes unsupported segment types")
+
+    helpers: list[object] = []
+    for segment in segment_nodes:
+        segment_type = (segment.findtext("./Type") or "").strip().upper()
+        convention_id = (segment.findtext("./Conventions") or "").strip()
+        convention = None
+        convention_tag = "FX" if segment_type == "FX FORWARD" else "CrossCurrencyBasis"
+        if conventions_root is not None:
+            convention = next(
+                (item for item in conventions_root.findall(f"./{convention_tag}")
+                 if (item.findtext("./Id") or "").strip() == convention_id),
+                None,
+            )
+        if convention is None:
+            raise ValueError(f"curve {curve_id} requires configured {convention_tag} convention '{convention_id}'")
+
+        if segment_type == "FX FORWARD":
+            spot_key = (segment.findtext("./SpotRate") or "").strip()
+            spot_parts = spot_key.upper().split("/")
+            if len(spot_parts) != 4 or spot_parts[:2] != ["FX", "RATE"]:
+                raise NotImplementedError(f"curve {curve_id} has unsupported FX spot key '{spot_key}'")
+            source_ccy, target_ccy = spot_parts[2:]
+            if curve_ccy not in {source_ccy, target_ccy}:
+                raise ValueError(f"FX pair {source_ccy}/{target_ccy} does not contain {curve_ccy}")
+            if spot_key not in quote_values:
+                raise ValueError(f"curve {curve_id} is missing raw FX spot quote {spot_key}")
+            known_discount_id = (segment.findtext("./DiscountCurve") or "").strip().split("/")[-1]
+            known_discount = term_structures.get(known_discount_id)
+            if known_discount is None:
+                raise ValueError(f"curve {curve_id} requires configured discount curve {known_discount_id}")
+            factor = float(convention.findtext("./PointsFactor") or "0")
+            if factor <= 0.0:
+                raise ValueError(f"FX convention {convention_id} requires a positive PointsFactor")
+            calendar = _ql_ore_joint_calendar(convention.findtext("./AdvanceCalendar") or "")
+            fixing_days = int(convention.findtext("./SpotDays") or "0")
+            for quote_node in segment.findall("./Quotes/Quote"):
+                key = (quote_node.text or "").strip()
+                if not key:
+                    continue
+                parts = key.upper().split("/")
+                if len(parts) != 5 or parts[:2] != ["FXFWD", "RATE"]:
+                    raise NotImplementedError(f"curve {curve_id} has unsupported FX forward key '{key}'")
+                if parts[2:4] != [source_ccy, target_ccy]:
+                    raise ValueError(f"FX forward {key} does not match spot pair {source_ccy}/{target_ccy}")
+                if key not in quote_values:
+                    raise ValueError(f"curve {curve_id} is missing raw FX forward quote {key}")
+                tenor = parts[4]
+                if tenor in {"ON", "TN", "SN"}:
+                    raise NotImplementedError(f"cross-currency curve {curve_id} does not yet support {tenor} FX points")
+                point = ql.QuoteHandle(ql.SimpleQuote(float(quote_values[key]) / factor))
+                spot = ql.QuoteHandle(ql.SimpleQuote(float(quote_values[spot_key])))
+                helpers.append(
+                    ql.FxSwapRateHelper(
+                        point,
+                        spot,
+                        ql.Period(tenor),
+                        fixing_days,
+                        calendar,
+                        ql.ModifiedFollowing,
+                        False,
+                        curve_ccy == target_ccy,
+                        ql.YieldTermStructureHandle(known_discount),
+                    )
+                )
+        elif segment_type == "CROSS CURRENCY BASIS SWAP":
+            quote_spot_key = (segment.findtext("./SpotRate") or "").strip()
+            spot_parts = quote_spot_key.upper().split("/")
+            if len(spot_parts) != 4 or spot_parts[:2] != ["FX", "RATE"]:
+                raise NotImplementedError(f"curve {curve_id} has unsupported basis spot key '{quote_spot_key}'")
+            source_ccy, target_ccy = spot_parts[2:]
+            if curve_ccy not in {source_ccy, target_ccy}:
+                raise ValueError(f"basis pair {source_ccy}/{target_ccy} does not contain {curve_ccy}")
+            flat_index_name = (convention.findtext("./FlatIndex") or "").strip()
+            spread_index_name = (convention.findtext("./SpreadIndex") or "").strip()
+            flat_ccy = flat_index_name.split("-")[0].upper()
+            spread_ccy = spread_index_name.split("-")[0].upper()
+            if {flat_ccy, spread_ccy} != {source_ccy, target_ccy}:
+                raise ValueError(f"basis indices in {convention_id} do not match spot pair {source_ccy}/{target_ccy}")
+            domestic_id = (segment.findtext("./ProjectionCurveDomestic") or "").strip().split("/")[-1]
+            foreign_id = (segment.findtext("./ProjectionCurveForeign") or "").strip().split("/")[-1]
+            if not domestic_id or not foreign_id:
+                raise ValueError(f"cross-currency curve {curve_id} requires both configured projection curves")
+            projection_ids = {curve_ccy: domestic_id}
+            other_ccy = source_ccy if curve_ccy == target_ccy else target_ccy
+            projection_ids[other_ccy] = foreign_id
+
+            def configured_index(name: str):
+                index_ccy = name.split("-")[0].upper()
+                projection_id = projection_ids.get(index_ccy)
+                projection_curve = term_structures.get(projection_id or "")
+                if projection_curve is None:
+                    raise ValueError(
+                        f"curve {curve_id} requires projection curve {projection_id} for index {name}"
+                    )
+                return _ql_configured_ibor_index(name, projection_curve)
+
+            flat_index = configured_index(flat_index_name)
+            spread_index = configured_index(spread_index_name)
+            base_index = configured_index(
+                flat_index_name if flat_ccy == source_ccy else spread_index_name
+            )
+            quote_index = configured_index(
+                flat_index_name if flat_ccy == target_ccy else spread_index_name
+            )
+            fx_convention_id = ""
+            # The FX spot convention for the same ordered pair supplies reset calendar/days.
+            fx_convention = next(
+                (item for item in conventions_root.findall("./FX")
+                 if (item.findtext("./SourceCurrency") or "").strip().upper() == source_ccy
+                 and (item.findtext("./TargetCurrency") or "").strip().upper() == target_ccy),
+                None,
+            ) if conventions_root is not None else None
+            if fx_convention is None and conventions_root is not None:
+                fx_convention = next(
+                    (item for item in conventions_root.findall("./FX")
+                     if (item.findtext("./SourceCurrency") or "").strip().upper() == target_ccy
+                     and (item.findtext("./TargetCurrency") or "").strip().upper() == source_ccy),
+                    None,
+                )
+            if fx_convention is None:
+                raise ValueError(f"curve {curve_id} requires an FX convention for {source_ccy}/{target_ccy}")
+            fx_reset_days = int(fx_convention.findtext("./SpotDays") or "0")
+            fx_reset_calendar = _ql_ore_joint_calendar(fx_convention.findtext("./AdvanceCalendar") or "")
+            settlement_days = int(convention.findtext("./SettlementDays") or "0")
+            settlement_calendar = _ql_ore_joint_calendar(convention.findtext("./SettlementCalendar") or "")
+            roll = (convention.findtext("./RollConvention") or "MF").strip().upper()
+            bdc = {"MF": ql.ModifiedFollowing, "F": ql.Following, "P": ql.Preceding}.get(roll)
+            if bdc is None:
+                raise NotImplementedError(f"unsupported cross-currency roll convention '{roll}'")
+            is_resettable = _parse_bool_text(convention.findtext("./IsResettable"), False)
+            flat_resets = _parse_bool_text(convention.findtext("./FlatIndexIsResettable"), False)
+            basis_on_base = spread_ccy == source_ccy
+            base_leg_resets = (flat_ccy == source_ccy) if flat_resets else (spread_ccy == source_ccy)
+            collateral_is_base = curve_ccy == target_ccy
+            for quote_node in segment.findall("./Quotes/Quote"):
+                key = (quote_node.text or "").strip()
+                if not key:
+                    continue
+                parts = key.upper().split("/")
+                if len(parts) != 7 or parts[:2] != ["CC_BASIS_SWAP", "BASIS_SPREAD"]:
+                    raise NotImplementedError(f"curve {curve_id} has unsupported basis quote key '{key}'")
+                if key not in quote_values:
+                    raise ValueError(f"curve {curve_id} is missing raw basis quote {key}")
+                quote_flat_ccy, quote_flat_tenor, quote_spread_ccy, quote_spread_tenor = parts[2:6]
+                if (quote_flat_ccy, quote_spread_ccy) != (flat_ccy, spread_ccy):
+                    raise ValueError(f"basis quote {key} does not match convention {convention_id}")
+                if quote_flat_tenor != str(flat_index_name.split("-")[-1]).upper() or quote_spread_tenor != str(spread_index_name.split("-")[-1]).upper():
+                    raise NotImplementedError(f"basis quote {key} tenor does not match index convention {convention_id}")
+                external_discount_id = (segment.findtext("./DiscountCurve") or "").strip().split("/")[-1]
+                external_discount = term_structures.get(external_discount_id)
+                if external_discount is None:
+                    raise ValueError(f"curve {curve_id} requires configured discount curve {external_discount_id}")
+                quote_handle = ql.QuoteHandle(ql.SimpleQuote(float(quote_values[key])))
+                tenor = ql.Period(parts[6])
+                if is_resettable:
+                    helpers.append(
+                        ql.MtMCrossCurrencyBasisSwapRateHelper(
+                            quote_handle,
+                            tenor,
+                            settlement_days,
+                            settlement_calendar,
+                            bdc,
+                            False,
+                            base_index,
+                            quote_index,
+                            ql.YieldTermStructureHandle(external_discount),
+                            collateral_is_base,
+                            basis_on_base,
+                            base_leg_resets,
+                            fxResetFixingDays=fx_reset_days,
+                            fxResetFixingCalendar=fx_reset_calendar,
+                        )
+                    )
+                else:
+                    helpers.append(
+                        ql.ConstNotionalCrossCurrencyBasisSwapRateHelper(
+                            quote_handle,
+                            tenor,
+                            settlement_days,
+                            settlement_calendar,
+                            bdc,
+                            False,
+                            base_index,
+                            quote_index,
+                            ql.YieldTermStructureHandle(external_discount),
+                            collateral_is_base,
+                            basis_on_base,
+                        )
+                    )
+        else:
+            raise NotImplementedError(f"curve {curve_id} has unsupported CrossCurrency type '{segment_type}'")
+
+    if not helpers:
+        raise ValueError(f"cross-currency curve {curve_id} has no FX-forward or basis helpers")
+    day_counter = _ql_day_counter_from_name(str(payload.get("yield_curve_day_counter") or "A365"))
+    curve = ql.PiecewiseLogLinearDiscount(ref, helpers, day_counter)
+    curve.enableExtrapolation()
+    _ = curve.discount(ref + 365)
+    errors = [abs(float(helper.quoteError())) for helper in helpers]
+    if errors and max(errors) > 1.0e-6:
+        raise ValueError(
+            f"cross-currency curve {curve_id} failed quote repricing; max abs error {max(errors):.6g}"
+        )
+    return curve
+
+
+def _fit_quantlib_usd_gbp_curve(
+    ref,
+    curve_id: str,
+    instruments: list[Dict[str, object]],
+    dependency,
+    *,
+    curve_node=None,
+    conventions_root=None,
+    term_structures: Mapping[str, object] | None = None,
+):
     """Build the supported USD/GBP OIS and Libor curves with QL helpers."""
     import QuantLib as ql
 
@@ -2991,6 +3439,76 @@ def _fit_quantlib_usd_gbp_curve(ref, curve_id: str, instruments: list[Dict[str, 
                     ql.ModifiedFollowing, fixed_dc, index, ql.QuoteHandle(),
                     ql.Period(0, ql.Days), discount_handle,
                 ))
+    elif curve_id == "GBP3M":
+        projection_handle = ql.RelinkableYieldTermStructureHandle()
+        index_3m = ql.GBPLibor(ql.Period(3, ql.Months), projection_handle)
+        discount_handle = ql.YieldTermStructureHandle(dependency)
+        if curve_node is None or conventions_root is None or term_structures is None:
+            raise ValueError("GBP3M configured bootstrap requires curve and convention XML")
+        basis_segment = next(
+            (segment for segment in curve_node.findall("./Segments/TenorBasis")
+             if (segment.findtext("./Type") or "").strip().lower() == "tenor basis swap"),
+            None,
+        )
+        if basis_segment is None:
+            raise NotImplementedError("GBP3M configured bootstrap requires a TenorBasis segment")
+        convention_id = (basis_segment.findtext("./Conventions") or "").strip()
+        convention = next(
+            (item for item in conventions_root.findall("./TenorBasisSwap")
+             if (item.findtext("./Id") or "").strip() == convention_id),
+            None,
+        )
+        if convention is None:
+            raise ValueError(f"GBP3M requires TenorBasisSwap convention '{convention_id}'")
+        pay_index_name = (convention.findtext("./PayIndex") or "").strip()
+        receive_index_name = (convention.findtext("./ReceiveIndex") or "").strip()
+        if pay_index_name != "GBP-LIBOR-6M" or receive_index_name != "GBP-LIBOR-3M":
+            raise NotImplementedError(f"unsupported GBP3M basis indices in '{convention_id}'")
+        pay_curve_id = (basis_segment.findtext("./ProjectionCurvePay") or "").strip().split("/")[-1]
+        pay_curve = term_structures.get(pay_curve_id)
+        if pay_curve is None:
+            raise ValueError(f"GBP3M requires pay projection curve {pay_curve_id}")
+        index_6m = ql.GBPLibor(ql.Period(6, ql.Months), ql.YieldTermStructureHandle(pay_curve))
+        basis_quotes = {
+            str(ins["quote_key"]).strip().upper(): ins
+            for ins in instruments
+            if str(ins.get("instrument_type", "")).upper() == "BASIS_SWAP"
+        }
+        for ins in instruments:
+            key = str(ins["quote_key"])
+            kind = str(ins["instrument_type"]).upper()
+            if kind == "MM":
+                fixing = int(key.split("/")[3][:-1]) if key.split("/")[3].endswith("D") else index_3m.fixingDays()
+                helpers.append(ql.DepositRateHelper(
+                    quote(ins), ql.Period(key.split("/")[-1]), fixing,
+                    index_3m.fixingCalendar(), index_3m.businessDayConvention(),
+                    index_3m.endOfMonth(), index_3m.dayCounter(),
+                ))
+        settlement_days = int(index_3m.fixingDays())
+        calendar = index_3m.fixingCalendar()
+        for ins in basis_quotes.values():
+            tenor = ql.Period(str(ins["tenor"]))
+            helpers.append(
+                ql.IborIborBasisSwapRateHelper(
+                    quote(ins),
+                    tenor,
+                    settlement_days,
+                    calendar,
+                    ql.ModifiedFollowing,
+                    False,
+                    index_3m,
+                    index_6m,
+                    discount_handle,
+                    True,
+                )
+            )
+        if not helpers:
+            raise ValueError("GBP3M configured curve has no supported deposit or tenor-basis helpers")
+        projection_curve = ql.PiecewiseLogLinearDiscount(ref, helpers, ql.Actual365Fixed())
+        projection_handle.linkTo(projection_curve)
+        projection_curve.enableExtrapolation()
+        _ = projection_curve.discount(ref + 365)
+        return projection_curve
     else:
         raise NotImplementedError(f"configured input-only curve {curve_id} is not supported")
     if not helpers:
@@ -4602,6 +5120,22 @@ def _parse_market_instrument_key(key: str, asof_date: Optional[str] = None) -> O
             "index": index_tenor,
         }
 
+    # BASIS_SWAP/BASIS_SPREAD/LONG_TENOR/SHORT_TENOR/CCY/MATURITY
+    if parts[0] == "BASIS_SWAP" and parts[1] == "BASIS_SPREAD" and len(parts) == 6:
+        long_tenor, short_tenor, ccy, maturity_tenor = parts[2:]
+        maturity = _safe_tenor_years(maturity_tenor)
+        if maturity is None:
+            return None
+        return {
+            "instrument_type": "BASIS_SWAP",
+            "ccy": ccy,
+            "tenor": maturity_tenor,
+            "maturity": maturity,
+            "index": f"{long_tenor}/{short_tenor}",
+            "long_tenor": long_tenor,
+            "short_tenor": short_tenor,
+        }
+
     if parts[0] in ("MM_FUTURE", "OI_FUTURE") and parts[1] == "PRICE" and len(parts) >= 6:
         ccy = parts[2]
         return {
@@ -4653,6 +5187,13 @@ def _build_instrument_record(
                 "start_time": future_quote.start_time_years,
                 "end_time": future_quote.end_time_years,
                 "accrual": future_quote.accrual_years,
+            }
+        )
+    elif instrument_type == "BASIS_SWAP":
+        record.update(
+            {
+                "long_tenor": str(parsed["long_tenor"]),
+                "short_tenor": str(parsed["short_tenor"]),
             }
         )
     return record

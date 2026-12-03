@@ -15,7 +15,7 @@ and factor naming.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Dict, Iterable, Mapping, Sequence, Tuple
+from typing import Callable, Dict, Iterable, Mapping, Sequence, Tuple
 
 import numpy as np
 
@@ -176,6 +176,8 @@ class LgmFxHybrid:
         rd_minus_rf: Mapping[str, float] | None = None,
         antithetic: bool = False,
         normal_draws: np.ndarray | None = None,
+        cam_domestic_ccy: str | None = None,
+        discount_curves: Mapping[str, Callable[[float], float]] | None = None,
     ) -> Dict[str, np.ndarray]:
         """Simulate correlated IR factors and FX log-spot states.
 
@@ -187,9 +189,11 @@ class LgmFxHybrid:
 
         ORE linkage:
         - IR states use the exact LGM variance clock from the single-currency model
-        - FX states are intentionally simpler than full ORE CAM drift handling, but
-          are sufficient for exposure examples where deterministic carry
-          ``rd_minus_rf`` is supplied externally
+        - without ``cam_domestic_ccy``, FX states use deterministic carry
+          ``rd_minus_rf``
+        - with a domestic currency and discount curves, integrate the linear
+          LGM-measure CAM state process and covariance over each step with RK4
+          quadrature; this approximates ORE's exact discretization
         """
         t = _as_sorted_unique_times(times, "times")
         if t[0] != 0.0:
@@ -211,6 +215,35 @@ class LgmFxHybrid:
         x0 = {k.upper(): float(v) for k, v in (x0 or {}).items()}
         log_s0 = {k.upper().replace("-", "/"): float(v) for k, v in (log_s0 or {}).items()}
         rd_minus_rf = {k.upper().replace("-", "/"): float(v) for k, v in (rd_minus_rf or {}).items()}
+        cam_domestic = str(cam_domestic_ccy or "").strip().upper()
+        cam_fx_by_foreign: Dict[str, str] = {}
+        normalized_curves: Dict[str, Callable[[float], float]] = {
+            str(ccy).strip().upper(): curve for ccy, curve in (discount_curves or {}).items()
+        }
+        if cam_domestic:
+            if cam_domestic not in self.ir_models or cam_domestic not in normalized_curves:
+                raise ValueError("CAM dynamics require a domestic LGM model and discount curve")
+            for pair in self.fx_pairs:
+                foreign, quote = pair.split("/", 1)
+                if quote != cam_domestic:
+                    raise ValueError(
+                        "CAM FX dynamics require FX factors oriented as foreign/domestic; "
+                        f"got {pair} for domestic currency {cam_domestic}"
+                    )
+                if foreign in cam_fx_by_foreign:
+                    raise ValueError(f"multiple CAM FX factors configured for {foreign}/{cam_domestic}")
+                cam_fx_by_foreign[foreign] = pair
+            missing_foreign = set(self.ir_ccys).difference({cam_domestic}, cam_fx_by_foreign)
+            if missing_foreign:
+                raise ValueError(
+                    "CAM dynamics require a domestic FX factor for each foreign rate model: "
+                    + ", ".join(sorted(missing_foreign))
+                )
+            missing_curves = set(self.ir_ccys).difference(normalized_curves)
+            if missing_curves:
+                raise ValueError(
+                    "CAM dynamics are missing discount curves for: " + ", ".join(sorted(missing_curves))
+                )
 
         x_out: Dict[str, np.ndarray] = {c: np.zeros((t.size, n_paths), dtype=float) for c in self.ir_ccys}
         ls_out: Dict[str, np.ndarray] = {p: np.zeros((t.size, n_paths), dtype=float) for p in self.fx_pairs}
@@ -221,6 +254,141 @@ class LgmFxHybrid:
             ls_out[p][0, :] = log_s0.get(p, 0.0)
 
         half_paths = (n_paths + 1) // 2 if antithetic else n_paths
+
+        def instantaneous_forward(ccy: str, t_value: float) -> float:
+            curve = normalized_curves[ccy]
+            eps = 1.0e-4
+            left = max(0.0, t_value - eps)
+            right = t_value + eps
+            p_left = float(curve(left))
+            p_right = float(curve(right))
+            if p_left <= 0.0 or p_right <= 0.0:
+                raise ValueError(f"discount curve for {ccy} returned a non-positive value")
+            return float(-(np.log(p_right) - np.log(p_left)) / (right - left))
+
+        cam_transitions: list[Tuple[np.ndarray, np.ndarray, np.ndarray]] = []
+        if cam_domestic:
+            def coefficients(t_value: float) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+                drift_matrix = np.zeros((self.n_factors, self.n_factors), dtype=float)
+                drift_vector = np.zeros(self.n_factors, dtype=float)
+                diffusion_scales = np.zeros(self.n_factors, dtype=float)
+                domestic_model = self.ir_models[cam_domestic]
+                domestic_index = self._factor_index[f"IR:{cam_domestic}"]
+                alpha_0 = float(domestic_model.alpha(t_value))
+                h_0 = float(domestic_model.H(t_value))
+                hprime_0 = float(domestic_model.Hprime(t_value))
+                zeta_0 = float(domestic_model.zeta(t_value))
+                for ccy, model in self.ir_models.items():
+                    factor_index = self._factor_index[f"IR:{ccy}"]
+                    diffusion_scales[factor_index] = float(model.alpha(t_value))
+                    if ccy == cam_domestic:
+                        continue
+                    pair = cam_fx_by_foreign[ccy]
+                    fx_index = self._factor_index[f"FX:{pair}"]
+                    sigma_fx = float(self.fx_vol(pair, np.asarray([t_value]))[0])
+                    alpha_i = float(model.alpha(t_value))
+                    h_i = float(model.H(t_value))
+                    rho_0i = float(self.corr_psd[domestic_index, factor_index])
+                    rho_ifx = float(self.corr_psd[factor_index, fx_index])
+                    drift_vector[factor_index] = (
+                        -h_i * alpha_i * alpha_i
+                        + h_0 * alpha_0 * alpha_i * rho_0i
+                        - sigma_fx * alpha_i * rho_ifx
+                    )
+
+                    hprime_i = float(model.Hprime(t_value))
+                    zeta_i = float(model.zeta(t_value))
+                    rho_0fx = float(self.corr_psd[domestic_index, fx_index])
+                    drift_matrix[fx_index, domestic_index] = hprime_0
+                    drift_matrix[fx_index, factor_index] = -hprime_i
+                    drift_vector[fx_index] = (
+                        instantaneous_forward(cam_domestic, t_value)
+                        - instantaneous_forward(ccy, t_value)
+                        - 0.5 * sigma_fx * sigma_fx
+                        + h_0 * alpha_0 * sigma_fx * rho_0fx
+                        + zeta_0 * hprime_0 * h_0
+                        - zeta_i * hprime_i * h_i
+                    )
+                    diffusion_scales[fx_index] = sigma_fx
+
+                covariance_rate = (
+                    diffusion_scales[:, None]
+                    * self.corr_psd
+                    * diffusion_scales[None, :]
+                )
+                return drift_matrix, drift_vector, covariance_rate
+
+            def transition(t0: float, t1: float) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+                # Integrate the linear-Gaussian CAM state process over each ORE
+                # step. Splitting at parameter knots avoids integrating across
+                # jumps in piecewise alpha, kappa, or FX sigma.
+                boundaries = list(np.linspace(t0, t1, 5))
+                for model in self.ir_models.values():
+                    boundaries.extend(
+                        float(knot)
+                        for knot in (*model.alpha_times, *model.kappa_times)
+                        if t0 < float(knot) < t1
+                    )
+                for knots in self._fx_times.values():
+                    boundaries.extend(float(knot) for knot in knots if t0 < float(knot) < t1)
+                grid = np.asarray(sorted(set(boundaries)), dtype=float)
+                phi = np.eye(self.n_factors, dtype=float)
+                mean = np.zeros(self.n_factors, dtype=float)
+                covariance = np.zeros((self.n_factors, self.n_factors), dtype=float)
+
+                def slope(
+                    time_value: float,
+                    current_phi: np.ndarray,
+                    current_mean: np.ndarray,
+                    current_covariance: np.ndarray,
+                ) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+                    a, b, d = coefficients(time_value)
+                    return (
+                        a @ current_phi,
+                        a @ current_mean + b,
+                        a @ current_covariance + current_covariance @ a.T + d,
+                    )
+
+                for left, right in zip(grid[:-1], grid[1:]):
+                    width = float(right - left)
+                    midpoint = 0.5 * (left + right)
+                    before_right = float(np.nextafter(right, left))
+                    k1 = slope(float(left), phi, mean, covariance)
+                    k2 = slope(
+                        midpoint,
+                        phi + 0.5 * width * k1[0],
+                        mean + 0.5 * width * k1[1],
+                        covariance + 0.5 * width * k1[2],
+                    )
+                    k3 = slope(
+                        midpoint,
+                        phi + 0.5 * width * k2[0],
+                        mean + 0.5 * width * k2[1],
+                        covariance + 0.5 * width * k2[2],
+                    )
+                    k4 = slope(
+                        before_right,
+                        phi + width * k3[0],
+                        mean + width * k3[1],
+                        covariance + width * k3[2],
+                    )
+                    phi += (width / 6.0) * (k1[0] + 2.0 * k2[0] + 2.0 * k3[0] + k4[0])
+                    mean += (width / 6.0) * (k1[1] + 2.0 * k2[1] + 2.0 * k3[1] + k4[1])
+                    covariance += (width / 6.0) * (k1[2] + 2.0 * k2[2] + 2.0 * k3[2] + k4[2])
+
+                covariance = 0.5 * (covariance + covariance.T)
+                eigenvalues = np.linalg.eigvalsh(covariance)
+                if eigenvalues[0] < -1.0e-12:
+                    raise ValueError(
+                        "integrated CAM covariance is not positive semidefinite: "
+                        f"minimum eigenvalue {eigenvalues[0]:.6g}"
+                    )
+                if eigenvalues[0] <= 0.0:
+                    covariance += np.eye(self.n_factors) * (1.0e-15 - eigenvalues[0])
+                return phi, mean, np.linalg.cholesky(covariance)
+
+            cam_transitions = [transition(float(t0), float(t1)) for t0, t1 in zip(t[:-1], t[1:])]
+
         for i in range(t.size - 1):
             t0 = t[i]
             t1 = t[i + 1]
@@ -235,6 +403,20 @@ class LgmFxHybrid:
             )
             if antithetic:
                 z = np.concatenate((z, -z), axis=1)[:, :n_paths]
+            if cam_domestic:
+                phi, mean, root = cam_transitions[i]
+                current_state = np.zeros((self.n_factors, n_paths), dtype=float)
+                for ccy in self.ir_ccys:
+                    current_state[self._factor_index[f"IR:{ccy}"], :] = x_out[ccy][i, :]
+                for pair in self.fx_pairs:
+                    current_state[self._factor_index[f"FX:{pair}"], :] = ls_out[pair][i, :]
+                next_state = phi @ current_state + mean[:, None] + root @ z
+                for ccy in self.ir_ccys:
+                    x_out[ccy][i + 1, :] = next_state[self._factor_index[f"IR:{ccy}"], :]
+                for pair in self.fx_pairs:
+                    ls_out[pair][i + 1, :] = next_state[self._factor_index[f"FX:{pair}"], :]
+                continue
+
             zc = self._chol @ z
 
             for c in self.ir_ccys:

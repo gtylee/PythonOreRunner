@@ -1315,7 +1315,7 @@ def _resolve_snapshot_mpor(
             )
 
     for ns in netting.netting_sets.values():
-        if ns.margin_period_of_risk:
+        if not period and ns.active_csa and ns.margin_period_of_risk:
             period = str(ns.margin_period_of_risk).strip()
             source = f"netting:{ns.netting_set_id}"
             break

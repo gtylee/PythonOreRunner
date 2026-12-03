@@ -384,6 +384,124 @@ def _resolve_fx_pair_name(ccy1: str, ccy2: str, available_pairs: Sequence[str]) 
     return direct
 
 
+def _add_derived_fx_cross_rates(
+    sim: Dict[str, Any], requested_pairs: Iterable[str]
+) -> Tuple[str, ...]:
+    """Add cross FX paths implied by the simulated pair graph.
+
+    ORE's CAM simulates currencies against its domestic currency. Products can
+    still reference a cross such as GBP/USD, which is implied by GBP/EUR and
+    USD/EUR. Constructing that cross from the shared paths preserves the joint
+    FX/rates scenario; treating it as a deterministic forward loses its FX risk.
+    """
+    spots = sim.get("s")
+    if not isinstance(spots, dict) or not spots:
+        return tuple(str(pair).upper().replace("-", "/") for pair in requested_pairs)
+
+    sample = np.asarray(next(iter(spots.values())), dtype=float)
+    identity = np.ones_like(sample)
+    graph: Dict[str, List[Tuple[str, np.ndarray]]] = {}
+    for raw_pair, raw_path in tuple(spots.items()):
+        pair = str(raw_pair).upper().replace("-", "/")
+        if "/" not in pair:
+            if len(pair) != 6:
+                continue
+            pair = f"{pair[:3]}/{pair[3:]}"
+        base, quote = pair.split("/", 1)
+        path = np.asarray(raw_path, dtype=float)
+        if path.shape != sample.shape or np.any(path <= 0.0):
+            raise EngineRunError(f"Invalid simulated FX path for {pair}")
+        graph.setdefault(base, []).append((quote, path))
+        graph.setdefault(quote, []).append((base, 1.0 / path))
+
+    missing: List[str] = []
+    for raw_pair in requested_pairs:
+        pair = str(raw_pair).upper().replace("-", "/")
+        if "/" not in pair:
+            if len(pair) != 6:
+                missing.append(pair)
+                continue
+            pair = f"{pair[:3]}/{pair[3:]}"
+        if pair in spots:
+            continue
+        base, quote = pair.split("/", 1)
+        if base == quote:
+            spots[pair] = identity.copy()
+            sim.setdefault("log_s", {})[pair] = np.zeros_like(identity)
+            continue
+
+        frontier: List[Tuple[str, np.ndarray, frozenset[str]]] = [(base, identity, frozenset((base,)))]
+        derived: np.ndarray | None = None
+        while frontier and derived is None:
+            currency, rate, visited = frontier.pop(0)
+            for next_currency, edge_rate in graph.get(currency, ()):
+                if next_currency in visited:
+                    continue
+                next_rate = rate * edge_rate
+                if next_currency == quote:
+                    derived = next_rate
+                    break
+                frontier.append((next_currency, next_rate, visited | frozenset((next_currency,))))
+        if derived is None:
+            missing.append(pair)
+            continue
+        spots[pair] = derived
+        sim.setdefault("log_s", {})[pair] = np.log(derived)
+    return tuple(missing)
+
+
+def _piecewise_fx_sigma_from_atm_quotes(
+    atm_quotes: Sequence[Tuple[float, float]], time_grid: Sequence[float]
+) -> Tuple[Tuple[float, ...], Tuple[float, ...]]:
+    """Match ATM total variance at configured CAM sigma bucket dates.
+
+    The ORE calibration fits piecewise FX sigma parameters to ATM option prices.
+    This input-only bootstrap uses the quoted ATM total variance as the target at
+    each configured bucket date, then takes the non-negative bucket variance
+    increments. It is a documented approximation to the option-helper fit.
+    """
+    points = sorted(
+        (float(expiry), float(vol))
+        for expiry, vol in atm_quotes
+        if float(expiry) > 0.0 and float(vol) > 0.0
+    )
+    grid = tuple(float(time) for time in time_grid)
+    if not points:
+        raise ValueError("no positive ATM FX volatility quotes are available")
+    if any(time <= 0.0 for time in grid) or any(
+        right <= left for left, right in zip(grid, grid[1:])
+    ):
+        raise ValueError("FX sigma time grid must be strictly increasing and positive")
+    if not grid:
+        raise ValueError("configured FX sigma time grid is empty")
+
+    quote_times = np.asarray([item[0] for item in points], dtype=float)
+    quote_variances = np.asarray([item[0] * item[1] * item[1] for item in points], dtype=float)
+    # Interpolate variance, not volatility. Extrapolate the final variance slope
+    # so a configured long bucket remains consistent with the last quoted tenor.
+    targets = np.interp(np.asarray(grid, dtype=float), quote_times, quote_variances)
+    beyond = np.asarray(grid, dtype=float) > quote_times[-1]
+    if np.any(beyond):
+        if quote_times.size < 2:
+            slope = quote_variances[-1] / quote_times[-1]
+        else:
+            slope = (quote_variances[-1] - quote_variances[-2]) / (
+                quote_times[-1] - quote_times[-2]
+            )
+        targets[beyond] = quote_variances[-1] + slope * (np.asarray(grid)[beyond] - quote_times[-1])
+
+    prior_times = np.asarray((0.0, *grid[:-1]), dtype=float)
+    prior_variances = np.asarray((0.0, *targets[:-1]), dtype=float)
+    increments = targets - prior_variances
+    widths = np.asarray(grid, dtype=float) - prior_times
+    if np.any(increments < -1.0e-12):
+        raise ValueError("ATM FX total variance decreases across configured sigma buckets")
+    bucket_sigmas = np.sqrt(np.maximum(increments, 0.0) / widths)
+    if not bucket_sigmas.size:
+        raise ValueError("FX sigma fit produced no buckets")
+    return grid, tuple(float(value) for value in (*bucket_sigmas, bucket_sigmas[-1]))
+
+
 class _SelectedSobolBrownianFactor:
     """Expose one component of ORE's multi-factor Sobol path to the 1F LGM simulator."""
 
@@ -1201,6 +1319,10 @@ class PythonLgmAdapter:
             if vals is None:
                 unsupported.append(spec.trade)
                 continue
+            if spec.kind == "IRS":
+                deterministic_t0 = self._deterministic_irs_t0_value(spec, pricing_ctx)
+                if deterministic_t0 is not None:
+                    vals[valuation_idx[0], :] = deterministic_t0
             if use_flow_amounts_t0 and spec.kind == "RateSwap":
                 anchored = _load_ore_t0_npv_for_reporting_ccy(
                     snapshot,
@@ -3181,7 +3303,27 @@ class PythonLgmAdapter:
                 conventions_root = ET.fromstring(snapshot.config.xml_buffers.get("conventions.xml", ""))
             except ET.ParseError:
                 conventions_root = None
-            configured_curve_cache: Dict[tuple[str, str], Dict[str, Any] | None] = {}
+            configured_curve_cache: Dict[tuple[str, str, str], Dict[str, Any] | None] = {}
+            configured_bundle_cache: Dict[str, Dict[str, Any]] = {}
+
+            def configured_bundle(config_id: str) -> Dict[str, Any]:
+                normalized_config_id = str(config_id or "default").strip() or "default"
+                bundle = configured_bundle_cache.get(normalized_config_id)
+                if bundle is None:
+                    bundle = self._ore_snapshot_mod.fit_configured_curves_from_quote_inputs(
+                        snapshot.config.asof,
+                        quote_dicts,
+                        snapshot.config.xml_buffers.get("todaysmarket.xml", ""),
+                        curveconfig_xml,
+                        configuration_id=normalized_config_id,
+                        currencies=sorted(ccy_set),
+                        forward_tenors={
+                            ccy: sorted(tenors) for ccy, tenors in needed_tenors.items() if tenors
+                        },
+                        conventions_xml=snapshot.config.xml_buffers.get("conventions.xml", ""),
+                    )
+                    configured_bundle_cache[normalized_config_id] = bundle
+                return bundle
 
             def selected_curve_id(config_id: str, currency: str) -> str:
                 try:
@@ -3213,140 +3355,171 @@ class PythonLgmAdapter:
                 except Exception:
                     return ""
 
-            def fit_configured_curve(curve_id: str, ccy: str) -> Dict[str, Any] | None:
-                # Configured multi-curve bootstrapping is currently implemented
-                # for EURIBOR and USD LIBOR. Keep USD support limited to the
-                # overnight discount and 3M projection curves whose QuantLib
-                # conventions are explicitly mapped below.
+            def fit_configured_curve(
+                curve_id: str, ccy: str, config_id: str | None = None
+            ) -> Dict[str, Any] | None:
+                # Keep configured native curve use limited to curve IDs with
+                # implemented raw-quote bootstraps. In particular, GBP 3M/6M
+                # are built with explicit QuantLib index and basis conventions;
+                # falling through to the generic quote fit gives visibly wrong
+                # forward coupons even when the configured curve itself fits.
                 normalized_ccy = str(ccy).strip().upper()
                 normalized_id = str(curve_id or "").strip().upper()
-                if normalized_ccy == "USD":
-                    if normalized_id not in {"USD1D", "USD3M"}:
-                        return None
-                elif normalized_ccy != "EUR":
-                    return None
-                key = (str(ccy).strip().upper(), normalized_id)
+                normalized_config_id = str(config_id or pricing_config_id).strip() or "default"
                 if not normalized_id or normalized_id not in curve_nodes_by_id:
                     return None
+                curve_node = curve_nodes_by_id[normalized_id]
+                has_cross_currency = bool(curve_node.findall("./Segments/CrossCurrency"))
+                configured_curve_ids = {
+                    "EUR": {"EUR1D", "EUR3M", "EUR6M"},
+                    "USD": {"USD1D", "USD3M"},
+                    "GBP": {"GBP1D", "GBP3M", "GBP6M"},
+                }
+                if (
+                    not has_cross_currency
+                    and normalized_id not in configured_curve_ids.get(normalized_ccy, set())
+                ):
+                    return None
+                key = (normalized_config_id, normalized_ccy, normalized_id)
                 if key in configured_curve_cache:
                     return configured_curve_cache[key]
                 # Prevent a malformed reference loop from recurring forever.
                 configured_curve_cache[key] = None
-                curve_node = curve_nodes_by_id[normalized_id]
-                configured_keys = {
-                    (quote_node.text or "").strip().upper()
-                    for quote_node in curve_node.findall(".//Quotes/Quote")
-                    if (quote_node.text or "").strip()
-                }
-                curve_quotes = [quote_by_key[name] for name in sorted(configured_keys) if name in quote_by_key]
-                if len(curve_quotes) < 2:
-                    return None
-
-                payload: Dict[str, Any] | None = None
-                reference_id = (curve_node.findtext("./DiscountCurve") or "").strip().upper()
-                reference_fit = fit_configured_curve(reference_id, ccy) if reference_id else None
-                ois_segment = next(
-                    (
-                        segment
-                        for segment in curve_node.findall("./Segments/Simple")
-                        if (segment.findtext("./Type") or "").strip().upper() == "OIS"
-                    ),
-                    None,
-                )
-                swap_segment = next(
-                    (
-                        segment
-                        for segment in curve_node.findall("./Segments/Simple")
-                        if (segment.findtext("./Type") or "").strip().upper() == "SWAP"
-                    ),
-                    None,
-                )
-                if (
-                    normalized_ccy in {"EUR", "USD"}
-                    and ois_segment is not None
-                    and any("/1D/" in str(quote.get("key", "")).upper() for quote in curve_quotes)
+                if has_cross_currency or (
+                    normalized_ccy == "GBP" and normalized_id in {"GBP3M", "GBP6M"}
                 ):
-                    try:
-                        payload = self._ore_snapshot_mod.fit_discount_curves_from_programmatic_quotes(
-                            snapshot.config.asof,
-                            curve_quotes,
-                            fit_method="ql_helper_eur_v1",
-                        ).get(str(ccy).upper())
-                    except Exception:
-                        payload = None
-                if reference_fit is not None and swap_segment is not None and conventions_root is not None:
+                    # These curves use explicit configured dependencies and
+                    # basis conventions. The GBP projection shortcuts below
+                    # flatten its basis quote fit and can move early coupons
+                    # by 10 bp.
+                    payload = configured_bundle(normalized_config_id).get("curve_details", {}).get(
+                        normalized_id
+                    )
                     if payload is None:
-                        convention_id = (swap_segment.findtext("./Conventions") or "").strip()
-                        convention = next(
-                            (
-                                item
-                                for item in conventions_root.findall("./Swap")
-                                if (item.findtext("./Id") or "").strip() == convention_id
-                            ),
-                            None,
+                        raise ValueError(
+                            f"active {normalized_config_id} configuration requires unsupported curve {normalized_id}"
                         )
-                        swap_quote_key = next(
-                            (
-                                (item.text or "").strip().upper()
-                                for item in swap_segment.findall(".//Quotes/Quote")
-                                if (item.text or "").strip().upper().startswith("IR_SWAP/RATE/")
-                            ),
-                            "",
-                        )
-                        quote_parts = swap_quote_key.split("/")
-                        if convention is not None and len(quote_parts) >= 6:
-                            fixed_day_counter = convention.findtext("./FixedDayCounter") or "30/360"
-                            fixed_calendar = convention.findtext("./FixedCalendar") or "TARGET"
-                            fixed_frequency = convention.findtext("./FixedFrequency") or "Annual"
-                            fixed_convention = convention.findtext("./FixedConvention") or "MF"
-                            curve_day_counter = curve_node.findtext("./YieldCurveDayCounter") or "A365"
-                            try:
-                                if normalized_ccy == "USD":
-                                    index_name = convention.findtext("./Index") or ""
-                                    payload = self._ore_snapshot_mod.fit_projection_curve_with_quantlib_discount_curve(
-                                        snapshot.config.asof,
-                                        curve_quotes,
-                                        reference_fit["payload"],
-                                        index_name=index_name,
-                                        fixed_calendar=fixed_calendar,
-                                        fixed_frequency=fixed_frequency,
-                                        fixed_convention=fixed_convention,
-                                        fixed_day_counter=fixed_day_counter,
-                                        curve_day_counter=curve_day_counter,
-                                    )
-                                else:
-                                    floating_day_counter = (
-                                        "A360"
-                                        if normalized_ccy in {"EUR", "USD", "CHF", "JPY", "CAD"}
-                                        else "A365"
-                                    )
-                                    payload = self._ore_snapshot_mod.fit_projection_curve_with_discount_curve(
-                                        snapshot.config.asof,
-                                        curve_quotes,
-                                        reference_fit["curve"],
-                                        float_tenor=quote_parts[-2],
-                                        spot_calendar=fixed_calendar,
-                                        fixed_calendar=fixed_calendar,
-                                        fixed_frequency=fixed_frequency,
-                                        fixed_convention=fixed_convention,
-                                        fixed_day_counter=fixed_day_counter,
-                                        floating_day_counter=floating_day_counter,
-                                        curve_day_counter=curve_day_counter,
-                                    )
-                            except (TypeError, ValueError, RuntimeError):
-                                payload = None
+                else:
+                    configured_keys = {
+                        (quote_node.text or "").strip().upper()
+                        for quote_node in curve_node.findall(".//Quotes/Quote")
+                        if (quote_node.text or "").strip()
+                    }
+                    curve_quotes = [
+                        quote_by_key[name] for name in sorted(configured_keys) if name in quote_by_key
+                    ]
+                    if len(curve_quotes) < 2:
+                        return None
 
-                if payload is None:
-                    try:
-                        payload = self._ore_snapshot_mod.fit_discount_curves_from_programmatic_quotes(
-                            snapshot.config.asof,
-                            curve_quotes,
-                            fit_method="bootstrap_mm_irs_v1",
-                        ).get(str(ccy).upper())
-                    except Exception:
-                        payload = None
-                if not payload:
-                    return None
+                    payload: Dict[str, Any] | None = None
+                    reference_id = (curve_node.findtext("./DiscountCurve") or "").strip().upper()
+                    reference_fit = (
+                        fit_configured_curve(reference_id, ccy, normalized_config_id)
+                        if reference_id
+                        else None
+                    )
+                    ois_segment = next(
+                        (
+                            segment
+                            for segment in curve_node.findall("./Segments/Simple")
+                            if (segment.findtext("./Type") or "").strip().upper() == "OIS"
+                        ),
+                        None,
+                    )
+                    swap_segment = next(
+                        (
+                            segment
+                            for segment in curve_node.findall("./Segments/Simple")
+                            if (segment.findtext("./Type") or "").strip().upper() == "SWAP"
+                        ),
+                        None,
+                    )
+                    if (
+                        normalized_ccy in {"EUR", "USD"}
+                        and ois_segment is not None
+                        and any("/1D/" in str(quote.get("key", "")).upper() for quote in curve_quotes)
+                    ):
+                        try:
+                            payload = self._ore_snapshot_mod.fit_discount_curves_from_programmatic_quotes(
+                                snapshot.config.asof,
+                                curve_quotes,
+                                fit_method="ql_helper_eur_v1",
+                            ).get(str(ccy).upper())
+                        except Exception:
+                            payload = None
+                    if reference_fit is not None and swap_segment is not None and conventions_root is not None:
+                        if payload is None:
+                            convention_id = (swap_segment.findtext("./Conventions") or "").strip()
+                            convention = next(
+                                (
+                                    item
+                                    for item in conventions_root.findall("./Swap")
+                                    if (item.findtext("./Id") or "").strip() == convention_id
+                                ),
+                                None,
+                            )
+                            swap_quote_key = next(
+                                (
+                                    (item.text or "").strip().upper()
+                                    for item in swap_segment.findall(".//Quotes/Quote")
+                                    if (item.text or "").strip().upper().startswith("IR_SWAP/RATE/")
+                                ),
+                                "",
+                            )
+                            quote_parts = swap_quote_key.split("/")
+                            if convention is not None and len(quote_parts) >= 6:
+                                fixed_day_counter = convention.findtext("./FixedDayCounter") or "30/360"
+                                fixed_calendar = convention.findtext("./FixedCalendar") or "TARGET"
+                                fixed_frequency = convention.findtext("./FixedFrequency") or "Annual"
+                                fixed_convention = convention.findtext("./FixedConvention") or "MF"
+                                curve_day_counter = curve_node.findtext("./YieldCurveDayCounter") or "A365"
+                                try:
+                                    if normalized_ccy == "USD":
+                                        index_name = convention.findtext("./Index") or ""
+                                        payload = self._ore_snapshot_mod.fit_projection_curve_with_quantlib_discount_curve(
+                                            snapshot.config.asof,
+                                            curve_quotes,
+                                            reference_fit["payload"],
+                                            index_name=index_name,
+                                            fixed_calendar=fixed_calendar,
+                                            fixed_frequency=fixed_frequency,
+                                            fixed_convention=fixed_convention,
+                                            fixed_day_counter=fixed_day_counter,
+                                            curve_day_counter=curve_day_counter,
+                                        )
+                                    else:
+                                        floating_day_counter = (
+                                            "A360"
+                                            if normalized_ccy in {"EUR", "USD", "CHF", "JPY", "CAD"}
+                                            else "A365"
+                                        )
+                                        payload = self._ore_snapshot_mod.fit_projection_curve_with_discount_curve(
+                                            snapshot.config.asof,
+                                            curve_quotes,
+                                            reference_fit["curve"],
+                                            float_tenor=quote_parts[-2],
+                                            spot_calendar=fixed_calendar,
+                                            fixed_calendar=fixed_calendar,
+                                            fixed_frequency=fixed_frequency,
+                                            fixed_convention=fixed_convention,
+                                            fixed_day_counter=fixed_day_counter,
+                                            floating_day_counter=floating_day_counter,
+                                            curve_day_counter=curve_day_counter,
+                                        )
+                                except (TypeError, ValueError, RuntimeError):
+                                    payload = None
+
+                    if payload is None:
+                        try:
+                            payload = self._ore_snapshot_mod.fit_discount_curves_from_programmatic_quotes(
+                                snapshot.config.asof,
+                                curve_quotes,
+                                fit_method="bootstrap_mm_irs_v1",
+                            ).get(str(ccy).upper())
+                        except Exception:
+                            payload = None
+                    if not payload:
+                        return None
                 curve = self._ore_snapshot_mod.build_discount_curve_from_discount_pairs(
                     list(zip(payload["times"], payload["dfs"]))
                 )
@@ -3369,7 +3542,7 @@ class PythonLgmAdapter:
                     or ""
                 ).strip()
                 curve_id = selected_curve_id(pricing_config_id, ccy) or selected_curve_id(sim_config_id, ccy)
-                configured_fit = fit_configured_curve(curve_id, ccy)
+                configured_fit = fit_configured_curve(curve_id, ccy, pricing_config_id)
                 if configured_fit is not None:
                     payload = configured_fit["payload"]
                     discount_curve_dates[ccy] = tuple(str(d) for d in payload.get("calendar_dates", ()))
@@ -3436,7 +3609,7 @@ class PythonLgmAdapter:
                     configured_index_names = []
                     for index_name in sorted(name for name in candidate_index_names if name):
                         curve_id = selected_index_curve_id(sim_config_id, index_name)
-                        configured_fit = fit_configured_curve(curve_id, ccy)
+                        configured_fit = fit_configured_curve(curve_id, ccy, sim_config_id)
                         if configured_fit is None:
                             continue
                         configured_forward = configured_fit["curve"]
@@ -3479,7 +3652,7 @@ class PythonLgmAdapter:
                     if not family:
                         continue
                     configured_fit = fit_configured_curve(
-                        selected_index_curve_id(sim_config_id, index_name), ccy
+                        selected_index_curve_id(sim_config_id, index_name), ccy, sim_config_id
                     )
                     if configured_fit is not None:
                         forward_curves_by_name[index_name] = configured_fit["curve"]
@@ -4127,16 +4300,34 @@ class PythonLgmAdapter:
             x_paths = all_paths[np.searchsorted(all_times, inputs.times), :]
             shared_fx_sim = None
         else:
-            rng, draw_order = self._build_lgm_rng(inputs.seed, rng_mode)
-            x_paths = self._lgm_mod.simulate_lgm_measure(
-                model,
-                inputs.times,
-                n_paths=n_paths,
-                rng=rng,
-                x0=0.0,
-                draw_order=draw_order,
-            )
-            shared_fx_sim = self._build_shared_fx_simulation(snapshot, inputs, n_paths)
+            if rng_mode == "ore_sobol_bridge" and inputs.stochastic_fx_pairs:
+                shared_fx_sim = self._build_shared_fx_simulation(
+                    snapshot, inputs, n_paths, rng_mode=rng_mode
+                )
+                if shared_fx_sim is None:
+                    raise EngineRunError(
+                        "Configured stochastic FX factors could not be assembled into a shared CAM simulation"
+                    )
+                x_paths = np.asarray(
+                    shared_fx_sim.sim["x"][inputs.model_ccy.upper()], dtype=float
+                )
+            else:
+                rng, draw_order = self._build_lgm_rng(inputs.seed, rng_mode)
+                x_paths = self._lgm_mod.simulate_lgm_measure(
+                    model,
+                    inputs.times,
+                    n_paths=n_paths,
+                    rng=rng,
+                    x0=0.0,
+                    draw_order=draw_order,
+                )
+                shared_fx_sim = self._build_shared_fx_simulation(
+                    snapshot, inputs, n_paths, base_x_paths=x_paths, rng_mode=rng_mode
+                )
+                if shared_fx_sim is not None:
+                    shared_base_paths = shared_fx_sim.sim.get("x", {}).get(inputs.model_ccy.upper())
+                    if shared_base_paths is not None:
+                        x_paths = np.asarray(shared_base_paths, dtype=float)
         if len(self._lgm_path_cache) >= 8:
             self._lgm_path_cache.pop(next(iter(self._lgm_path_cache)))
         self._lgm_path_cache[cache_key] = (x_paths, shared_fx_sim)
@@ -4165,6 +4356,9 @@ class PythonLgmAdapter:
         snapshot: XVASnapshot,
         inputs: _PythonLgmInputs,
         n_paths: int,
+        *,
+        base_x_paths: np.ndarray | None = None,
+        rng_mode: str = "numpy",
     ) -> _SharedFxSimulation | None:
         available_pairs = tuple(str(pair).upper().replace("-", "/") for pair in inputs.stochastic_fx_pairs)
         pair_maturities: Dict[str, float] = {}
@@ -4172,6 +4366,23 @@ class PythonLgmAdapter:
             if spec.kind == "FXForward" and isinstance(spec.trade.product, FXForward):
                 pair = f"{spec.trade.product.pair[:3].upper()}/{spec.trade.product.pair[3:].upper()}"
                 pair_maturities[pair] = max(pair_maturities.get(pair, 0.0), float(spec.trade.product.maturity_years))
+                continue
+            if spec.kind == "IRS" and str(spec.ccy).upper() != inputs.model_ccy.upper():
+                pair = _resolve_fx_pair_name(
+                    inputs.model_ccy.upper(), str(spec.ccy).upper(), available_pairs
+                )
+                if pair is None:
+                    continue
+                legs = spec.legs or {}
+                max_pay = max(
+                    (
+                        float(np.max(np.asarray(legs.get(key, []), dtype=float)))
+                        for key in ("fixed_pay_time", "float_pay_time")
+                        if np.asarray(legs.get(key, []), dtype=float).size
+                    ),
+                    default=0.0,
+                )
+                pair_maturities[pair] = max(pair_maturities.get(pair, 0.0), max_pay)
                 continue
             if spec.kind == "Cashflow":
                 local_ccy = str(spec.ccy).strip().upper()
@@ -4209,48 +4420,247 @@ class PythonLgmAdapter:
                 *[pair.split("/")[1] for pair in fx_pairs],
             }
         )
+        base_ccy = inputs.model_ccy.upper()
+        params_by_ccy: Dict[str, Dict[str, object]] = {base_ccy: inputs.lgm_params}
+        requested_source = str(
+            snapshot.config.params.get(
+                "python.lgm_param_source",
+                snapshot.config.params.get("lgm_param_source", "auto"),
+            )
+            or "auto"
+        ).strip().lower()
+        strict_input_only = str(
+            snapshot.config.params.get("python.strict_ore_inputs", "N")
+        ).strip().upper() in {"Y", "YES", "TRUE", "1"}
+        for ccy in ir_ccys:
+            if ccy == base_ccy:
+                continue
+            ccy_params, ccy_source = self._parse_model_params(
+                dict(snapshot.config.xml_buffers), ccy, snapshot
+            )
+            if (
+                self._is_ore_case_snapshot(snapshot)
+                and strict_input_only
+                and requested_source in {"auto", "python", "ore", "runtime_calibration"}
+                and ccy_source != "calibration"
+            ):
+                raise EngineRunError(
+                    f"Cannot calibrate the {ccy} LGM component from input market quotes; "
+                    "cross-currency exposure requires a currency-specific model"
+                )
+            params_by_ccy[ccy] = ccy_params
         ir_params = {
             ccy: self._fx_utils.build_lgm_params(
                 alpha=(
-                    tuple(float(x) for x in inputs.lgm_params["alpha_times"]),
-                    tuple(float(x) for x in inputs.lgm_params["alpha_values"]),
+                    tuple(float(x) for x in params_by_ccy[ccy]["alpha_times"]),
+                    tuple(float(x) for x in params_by_ccy[ccy]["alpha_values"]),
                 ),
                 kappa=(
-                    tuple(float(x) for x in inputs.lgm_params["kappa_times"]),
-                    tuple(float(x) for x in inputs.lgm_params["kappa_values"]),
+                    tuple(float(x) for x in params_by_ccy[ccy]["kappa_times"]),
+                    tuple(float(x) for x in params_by_ccy[ccy]["kappa_values"]),
                 ),
-                shift=float(inputs.lgm_params["shift"]),
-                scaling=float(inputs.lgm_params["scaling"]),
+                shift=float(params_by_ccy[ccy]["shift"]),
+                scaling=float(params_by_ccy[ccy]["scaling"]),
             )
             for ccy in ir_ccys
         }
         fx_vols = {}
         log_s0 = {}
         rd_minus_rf = {}
+        sim_xml = snapshot.config.xml_buffers.get("simulation.xml", "")
+        try:
+            sim_root = ET.fromstring(sim_xml) if sim_xml else None
+        except ET.ParseError as exc:
+            raise EngineRunError(f"Cannot parse simulation.xml FX calibration grid: {exc}") from exc
         for pair in fx_pairs:
             pair6 = pair.replace("/", "")
             max_maturity = max(float(pair_maturities.get(pair, 0.0)), 1.0 / 365.25)
-            fx_vol = _fx_vol_for_trade(inputs, pair6, max_maturity, default=0.15)
-            fx_vols[pair] = (tuple(), (float(fx_vol),))
+            foreign, _ = pair.split("/", 1)
+            model_node = None
+            if sim_root is not None:
+                fx_models = sim_root.find("./CrossAssetModel/ForeignExchangeModels")
+                if fx_models is not None:
+                    model_node = fx_models.find(f"./CrossCcyLGM[@foreignCcy='{foreign}']")
+                    if model_node is None:
+                        model_node = fx_models.find("./CrossCcyLGM[@foreignCcy='default']")
+            raw_grid = (
+                model_node.findtext("./Sigma/TimeGrid")
+                if model_node is not None
+                else None
+            )
+            sigma_grid = tuple(
+                float(token)
+                for token in str(raw_grid or "").replace(",", " ").split()
+            )
+            market_key = pair6 if pair6 in inputs.fx_vols else pair6[3:] + pair6[:3]
+            atm_quotes = inputs.fx_vols.get(market_key, ())
+            if not atm_quotes:
+                if strict_input_only:
+                    raise EngineRunError(
+                        f"No raw ATM FX volatility quotes for configured CAM factor {pair}"
+                    )
+                fallback_vol = _fx_vol_for_trade(inputs, pair6, max_maturity, default=0.15)
+                fx_vols[pair] = (tuple(), (float(fallback_vol),))
+            else:
+                try:
+                    sigma_times, sigma_values = _piecewise_fx_sigma_from_atm_quotes(
+                        atm_quotes, sigma_grid
+                    )
+                except ValueError as exc:
+                    if strict_input_only:
+                        raise EngineRunError(
+                            f"Cannot build input-only FX sigma curve for {pair}: {exc}"
+                        ) from exc
+                    fallback_vol = _fx_vol_for_trade(inputs, pair6, max_maturity, default=0.15)
+                    fx_vols[pair] = (tuple(), (float(fallback_vol),))
+                else:
+                    fx_vols[pair] = (sigma_times, sigma_values)
             spot = max(_spot_from_quotes(pair6, inputs, default=1.0), 1.0e-12)
             log_s0[pair] = float(np.log(spot))
             rd_minus_rf[pair] = _fx_carry_for_pair(pair, inputs, horizon=max_maturity)
 
+        default_factor_order = tuple(
+            [*(f"IR:{ccy}" for ccy in ir_ccys), *(f"FX:{pair}" for pair in fx_pairs)]
+        )
+        base_factor = f"IR:{base_ccy}"
+        direct_ore_sobol = rng_mode == "ore_sobol_bridge" and base_x_paths is None
+        ore_factor_indices: Dict[str, int] = {}
+        if direct_ore_sobol:
+            layout = self._ore_sobol_direct_factor_layout(snapshot)
+            raw_factor_labels = tuple(str(label) for label in layout["factor_labels"])
+            mapped_labels: List[str] = []
+            for raw_index, raw_label in enumerate(raw_factor_labels):
+                if raw_label.startswith("IR:"):
+                    mapped_label = raw_label
+                elif raw_label.startswith("FX:"):
+                    foreign = raw_label.split(":", 1)[1].strip().upper()
+                    mapped_pair = f"{foreign}/{base_ccy}"
+                    mapped_label = f"FX:{mapped_pair}"
+                else:
+                    continue
+                if mapped_label in default_factor_order:
+                    if mapped_label in ore_factor_indices:
+                        raise EngineRunError(f"Duplicate ORE CAM factor mapping for {mapped_label}")
+                    ore_factor_indices[mapped_label] = raw_index
+                    mapped_labels.append(mapped_label)
+            if set(mapped_labels) != set(default_factor_order):
+                missing_labels = sorted(set(default_factor_order).difference(mapped_labels))
+                raise EngineRunError(
+                    "Cannot map all active Python factors to the ORE CAM Sobol layout: "
+                    + ", ".join(missing_labels)
+                )
+            factor_order = tuple(mapped_labels)
+        elif base_x_paths is not None and base_factor in default_factor_order:
+            factor_order = (base_factor, *(label for label in default_factor_order if label != base_factor))
+        else:
+            factor_order = default_factor_order
         corr = self._build_shared_fx_correlation(snapshot, tuple(ir_ccys), tuple(fx_pairs))
+        if factor_order != default_factor_order:
+            permutation = [default_factor_order.index(label) for label in factor_order]
+            corr = corr[np.ix_(permutation, permutation)]
         hybrid = self._fx_utils.LgmFxHybrid(
             self._fx_utils.MultiCcyLgmParams(
                 ir_params=ir_params,
                 fx_vols=fx_vols,
                 corr=corr,
+                factor_ordering=factor_order,
             )
         )
+        rng = np.random.default_rng(inputs.seed + 17)
+        normal_draws = None
+        if direct_ore_sobol:
+            rng_settings = self._python_lgm_rng_settings(snapshot)
+            process_times = self._lgm_mod.build_ore_process_time_grid(
+                self._ore_sobol_mandatory_times(snapshot),
+                steps_per_year=int(rng_settings["time_steps_per_year"]),
+            )
+            if process_times.shape != np.asarray(inputs.times).shape or not np.allclose(
+                process_times, np.asarray(inputs.times, dtype=float), rtol=0.0, atol=1.0e-12
+            ):
+                raise EngineRunError(
+                    "Multi-factor ORE Sobol simulation requires the Python valuation grid to match "
+                    "the configured ORE process grid"
+                )
+            try:
+                generator = self._lgm_mod.make_ore_gaussian_rng(
+                    inputs.seed,
+                    sequence_type="SobolBrownianBridge",
+                    steps=len(inputs.times) - 1,
+                    factors=int(layout["factor_count"]),
+                    ordering=str(rng_settings["ordering"]),
+                    direction_integers=str(rng_settings["direction_integers"]),
+                )
+            except (ImportError, ValueError, AttributeError) as exc:
+                raise EngineRunError(f"Cannot construct full-factor ORE Sobol generator: {exc}") from exc
+            n_steps = len(inputs.times) - 1
+            normal_draws = np.empty((int(n_paths), n_steps, hybrid.n_factors), dtype=float)
+            for path_index in range(int(n_paths)):
+                full_path = np.asarray(generator.next_path(), dtype=float)
+                if full_path.shape != (n_steps, int(layout["factor_count"])):
+                    raise EngineRunError(
+                        "Full-factor ORE Sobol generator returned an unexpected path shape: "
+                        f"{full_path.shape}"
+                    )
+                for factor_index, label in enumerate(factor_order):
+                    normal_draws[path_index, :, factor_index] = full_path[:, ore_factor_indices[label]]
+            rng = None
+        elif base_x_paths is not None and base_factor in factor_order:
+            base_x = np.asarray(base_x_paths, dtype=float)
+            expected_shape = (len(inputs.times), int(n_paths))
+            if base_x.shape != expected_shape:
+                raise EngineRunError(
+                    "Base-currency LGM paths do not match the shared FX simulation grid: "
+                    f"expected {expected_shape}, got {base_x.shape}"
+                )
+            if factor_order[0] != base_factor:
+                raise EngineRunError(
+                    "Shared FX factor ordering must place the base-currency LGM factor first"
+                )
+            n_steps = len(inputs.times) - 1
+            normal_draws = rng.standard_normal((int(n_paths), n_steps, hybrid.n_factors))
+            zeta_increments = np.diff(hybrid.ir_models[base_ccy].zeta(inputs.times))
+            base_increments = np.diff(base_x, axis=0)
+            base_scales = np.sqrt(np.maximum(zeta_increments, 0.0))
+            base_normals = np.divide(
+                base_increments,
+                base_scales[:, None],
+                out=np.zeros_like(base_increments),
+                where=base_scales[:, None] > 1.0e-15,
+            )
+            # With the base IR factor first, the Cholesky transform leaves its
+            # Brownian shock unchanged. Reusing the primary LGM innovations
+            # keeps domestic rates, foreign rates, and FX on the same paths.
+            normal_draws[:, :, 0] = base_normals.T
         sim = hybrid.simulate_paths(
             times=inputs.times,
             n_paths=n_paths,
-            rng=np.random.default_rng(inputs.seed + 17),
+            rng=rng if normal_draws is None else None,
+            normal_draws=normal_draws,
             log_s0=log_s0,
             rd_minus_rf=rd_minus_rf,
+            cam_domestic_ccy=base_ccy,
+            discount_curves=inputs.discount_curves,
         )
+        cross_rate_targets = set(all_fx_pairs)
+        cross_rate_targets.update(
+            f"{base}/{quote}"
+            for base in ir_ccys
+            for quote in ir_ccys
+            if base != quote
+        )
+        missing_crosses = _add_derived_fx_cross_rates(sim, sorted(cross_rate_targets))
+        if strict_input_only and missing_crosses:
+            required_forward_pairs = {
+                f"{spec.trade.product.pair[:3].upper()}/{spec.trade.product.pair[3:].upper()}"
+                for spec in inputs.trade_specs
+                if spec.kind == "FXForward" and isinstance(spec.trade.product, FXForward)
+            }
+            unsupported = sorted(required_forward_pairs.intersection(missing_crosses))
+            if unsupported:
+                raise EngineRunError(
+                    "Cannot build stochastic cross-FX paths from the configured CAM factors for: "
+                    + ", ".join(unsupported)
+                )
         return _SharedFxSimulation(hybrid=hybrid, sim=sim, pair_keys=tuple(fx_pairs))
 
     def _build_shared_fx_correlation(
@@ -4261,10 +4671,29 @@ class PythonLgmAdapter:
     ) -> np.ndarray:
         labels = [f"IR:{ccy}" for ccy in ir_ccys] + [f"FX:{pair}" for pair in fx_pairs]
         corr = np.eye(len(labels), dtype=float)
-        runtime = snapshot.config.runtime
-        if runtime is None:
-            return corr
-        entries = getattr(runtime.cross_asset_model, "correlations", ())
+        # ORE-backed snapshots often carry the original XML buffers without a
+        # normalized RuntimeConfig.  In that case the configured CAM
+        # correlations still define the model and must not silently become an
+        # identity matrix.
+        entries: Sequence[tuple[str, str, float]] = ()
+        sim_xml = str(snapshot.config.xml_buffers.get("simulation.xml", ""))
+        if sim_xml:
+            try:
+                root = ET.fromstring(sim_xml)
+                xml_entries = []
+                for node in root.findall("./CrossAssetModel/InstantaneousCorrelations/Correlation"):
+                    left = str(node.attrib.get("factor1", "")).strip()
+                    right = str(node.attrib.get("factor2", "")).strip()
+                    value_text = str(node.text or "").strip()
+                    if left and right and value_text:
+                        xml_entries.append((left, right, float(value_text)))
+                entries = tuple(xml_entries)
+            except (ET.ParseError, TypeError, ValueError) as exc:
+                raise EngineRunError(f"Cannot parse CAM correlations from simulation.xml: {exc}") from exc
+        if not entries:
+            runtime = snapshot.config.runtime
+            if runtime is not None:
+                entries = getattr(runtime.cross_asset_model, "correlations", ())
         if not entries:
             return corr
         for raw_left, raw_right, raw_value in entries:
@@ -5375,10 +5804,126 @@ class PythonLgmAdapter:
             ctx.trade_value_cache[trade_cache_key] = result
         return result
 
+    @staticmethod
+    def _model_for_currency(ctx: _PricingContext, currency: str) -> Any:
+        """Return the calibrated rate model used by a currency's simulated state."""
+        ccy = str(currency).strip().upper()
+        shared = ctx.shared_fx_sim
+        if shared is not None:
+            models = getattr(getattr(shared, "hybrid", None), "ir_models", {})
+            if ccy in models:
+                return models[ccy]
+        if ccy != ctx.inputs.model_ccy.upper():
+            raise EngineRunError(
+                f"No calibrated LGM model or simulated state is available for {ccy}"
+            )
+        return ctx.model
+
+    @staticmethod
+    def _paths_for_currency(ctx: _PricingContext, currency: str) -> np.ndarray:
+        """Return the LGM state paths matching a currency-specific rate model."""
+        ccy = str(currency).strip().upper()
+        shared = ctx.shared_fx_sim
+        if shared is not None:
+            paths = shared.sim.get("x", {}).get(ccy)
+            if paths is not None:
+                return np.asarray(paths, dtype=float)
+        if ccy != ctx.inputs.model_ccy.upper():
+            raise EngineRunError(
+                f"No simulated LGM state paths are available for {ccy}"
+            )
+        return np.asarray(ctx.x_paths, dtype=float)
+
+    def _deterministic_irs_t0_value(
+        self, spec: _TradeSpec, ctx: _PricingContext
+    ) -> np.ndarray | None:
+        """Value a vanilla IRS at asof directly from input curves and fixings.
+
+        The cube's t0 value should be a market valuation, not a Monte Carlo
+        estimate of future coupon realizations. This anchors only the first
+        valuation row; later exposure dates continue to use simulated paths.
+        """
+        legs = spec.legs or {}
+        if bool(legs.get("float_overnight_indexed", False)):
+            return None
+        inputs = ctx.inputs
+        ccy = str(spec.ccy).upper()
+        p_disc = inputs.discount_curves.get(ccy)
+        if p_disc is None:
+            return None
+        index_name = str(
+            legs.get("float_index", spec.trade.additional_fields.get("index", _default_index_for_ccy(ccy)))
+        )
+        p_fwd = self._resolve_index_curve(inputs, ccy, index_name)
+
+        fixed_pay = np.asarray(legs.get("fixed_pay_time", []), dtype=float)
+        fixed_amount = np.asarray(legs.get("fixed_amount", []), dtype=float)
+        fixed_live = (fixed_pay >= 0.0) & (fixed_pay > 1.0e-12)
+        pv = float(
+            np.sum(
+                fixed_amount[fixed_live]
+                * np.asarray([float(p_disc(float(t))) for t in fixed_pay[fixed_live]], dtype=float)
+            )
+        )
+
+        pay = np.asarray(legs.get("float_pay_time", []), dtype=float)
+        start = np.asarray(legs.get("float_start_time", []), dtype=float)
+        end = np.asarray(legs.get("float_end_time", []), dtype=float)
+        accrual = np.asarray(legs.get("float_accrual", []), dtype=float)
+        index_accrual = np.asarray(legs.get("float_index_accrual", accrual), dtype=float)
+        notional = np.asarray(legs.get("float_notional", np.ones_like(pay)), dtype=float)
+        sign = np.asarray(legs.get("float_sign", np.ones_like(pay)), dtype=float)
+        spread = np.asarray(legs.get("float_spread", np.zeros_like(pay)), dtype=float)
+        gearing = np.asarray(legs.get("float_gearing", np.ones_like(pay)), dtype=float)
+        fixing_time = np.asarray(legs.get("float_fixing_time", start), dtype=float)
+        coupon = np.asarray(legs.get("float_coupon", np.zeros_like(pay)), dtype=float)
+        fixed_mask = np.asarray(
+            legs.get("float_is_historically_fixed", np.zeros_like(pay, dtype=bool)), dtype=bool
+        )
+        if not pay.size or any(
+            arr.size != pay.size
+            for arr in (start, end, accrual, index_accrual, notional, sign, spread, gearing, fixing_time, coupon, fixed_mask)
+        ):
+            return None
+        live = (pay >= 0.0) & (pay > 1.0e-12)
+        if np.any(live):
+            coupon_at_t0 = np.empty(int(np.sum(live)), dtype=float)
+            live_indices = np.flatnonzero(live)
+            for out_i, i in enumerate(live_indices):
+                if fixed_mask[i]:
+                    coupon_at_t0[out_i] = float(coupon[i])
+                else:
+                    tau = float(index_accrual[i])
+                    if tau <= 0.0:
+                        return None
+                    p_start = float(p_fwd(max(0.0, float(start[i]))))
+                    p_end = float(p_fwd(float(end[i])))
+                    if p_end <= 0.0:
+                        return None
+                    forward = (p_start / p_end - 1.0) / tau
+                    coupon_at_t0[out_i] = float(gearing[i]) * forward + float(spread[i])
+            amounts = sign[live] * notional[live] * accrual[live] * coupon_at_t0
+            pv += float(
+                np.sum(
+                    amounts
+                    * np.asarray([float(p_disc(float(t))) for t in pay[live]], dtype=float)
+                )
+            )
+
+        local_values = np.full((1, ctx.n_paths), pv, dtype=float)
+        converted = self._convert_path_grid_to_reporting_ccy(
+            local_values,
+            local_ccy=ccy,
+            report_ccy=inputs.model_ccy.upper(),
+            inputs=inputs,
+            shared_fx_sim=ctx.shared_fx_sim,
+        )
+        return np.asarray(converted[0], dtype=float)
+
     def _price_trade_irs_paths(self, spec: _TradeSpec, ctx: _PricingContext) -> tuple[np.ndarray, bool]:
         inputs = ctx.inputs
-        model = ctx.model
-        x_paths = ctx.x_paths
+        model = self._model_for_currency(ctx, spec.ccy)
+        x_paths = self._paths_for_currency(ctx, spec.ccy)
         p_disc = inputs.discount_curves[spec.ccy]
         legs = spec.legs or {}
         index_name = str(legs.get("float_index", spec.trade.additional_fields.get("index", _default_index_for_ccy(spec.ccy))))
@@ -5648,12 +6193,10 @@ class PythonLgmAdapter:
         for leg in rate_legs:
             kind = str(leg.get("kind", "")).upper()
             leg_ccy = str(leg.get("ccy", spec.ccy)).upper()
+            leg_model = self._model_for_currency(ctx, leg_ccy)
+            leg_x_paths = self._paths_for_currency(ctx, leg_ccy)
             if kind in {"FIXED", "FLOATING"}:
                 p_disc = inputs.discount_curves[leg_ccy]
-                if ctx.shared_fx_sim is not None and leg_ccy in ctx.shared_fx_sim.sim.get("x", {}):
-                    leg_x_paths = np.asarray(ctx.shared_fx_sim.sim["x"][leg_ccy], dtype=float)
-                else:
-                    leg_x_paths = ctx.x_paths
                 disc_key = ("disc", leg_ccy)
                 disc_curve = ctx.torch_curve_cache.get(disc_key)
                 if disc_curve is None:
@@ -5712,7 +6255,7 @@ class PythonLgmAdapter:
                     live_coupon_grid = np.stack(
                         [
                             self._rate_leg_coupon_paths(
-                                ctx.model,
+                                leg_model,
                                 leg,
                                 leg_ccy,
                                 inputs,
@@ -5725,7 +6268,7 @@ class PythonLgmAdapter:
                         axis=0,
                     )
                 leg_vals = torch_plain_leg_pricer(
-                    ctx.model,
+                    leg_model,
                     disc_curve,
                     leg,
                     np.asarray(inputs.times, dtype=float),
@@ -5762,7 +6305,7 @@ class PythonLgmAdapter:
                             continue
                         x_t = leg_x_paths[i, :]
                         p_t = float(p_disc(float(t)))
-                        disc_principal = ctx.model.discount_bond_paths(
+                        disc_principal = leg_model.discount_bond_paths(
                             float(t),
                             principal_pay[live_principal],
                             x_t,
@@ -5789,9 +6332,9 @@ class PythonLgmAdapter:
                 live = (pay >= 0.0) & (pay > float(t) + 1.0e-12)
                 if not np.any(live):
                     continue
-                x_t = ctx.x_paths[i, :]
+                x_t = leg_x_paths[i, :]
                 p_t = float(p_disc(float(t)))
-                disc = ctx.model.discount_bond_paths(
+                disc = leg_model.discount_bond_paths(
                     float(t),
                     pay[live],
                     x_t,
@@ -5799,7 +6342,7 @@ class PythonLgmAdapter:
                     np.asarray([float(p_disc(float(T))) for T in pay[live]], dtype=float),
                 )
                 coupons = self._rate_leg_coupon_paths_torch(
-                    ctx.model,
+                    leg_model,
                     leg,
                     spec.ccy,
                     inputs,
@@ -6743,8 +7286,13 @@ class PythonLgmAdapter:
                 leg_x_paths = np.asarray(shared_fx_sim.sim["x"][leg_ccy], dtype=float)
             else:
                 leg_x_paths = x_paths
+            leg_model = (
+                shared_fx_sim.hybrid.ir_models.get(leg_ccy, model)
+                if shared_fx_sim is not None
+                else model
+            )
             frozen_coupon_paths[leg_idx] = self._rate_leg_coupon_paths(
-                model,
+                leg_model,
                 leg,
                 leg_ccy,
                 inputs,
@@ -6762,6 +7310,11 @@ class PythonLgmAdapter:
                     leg_x_t = np.asarray(shared_fx_sim.sim["x"][leg_ccy][i, :], dtype=float)
                 else:
                     leg_x_t = x_paths[i, :]
+                leg_model = (
+                    shared_fx_sim.hybrid.ir_models.get(leg_ccy, model)
+                    if shared_fx_sim is not None
+                    else model
+                )
                 pay = np.asarray(leg.get("pay_time", []), dtype=float)
                 start = np.asarray(leg.get("start_time", []), dtype=float)
                 end = np.asarray(leg.get("end_time", []), dtype=float)
@@ -6771,7 +7324,7 @@ class PythonLgmAdapter:
                     continue
                 pay_live = pay[live]
                 p_t = float(p_disc(float(t)))
-                disc = model.discount_bond_paths(
+                disc = leg_model.discount_bond_paths(
                     float(t),
                     pay_live,
                     leg_x_t,
@@ -6961,7 +7514,7 @@ class PythonLgmAdapter:
                 if float(t) > 1.0e-12 and leg_idx in frozen_coupon_paths:
                     coupons = frozen_coupon_paths[leg_idx][live, :]
                 else:
-                    coupons = self._rate_leg_coupon_paths(model, leg, leg_ccy, inputs, float(t), leg_x_t, snapshot=snapshot)[live, :]
+                    coupons = self._rate_leg_coupon_paths(leg_model, leg, leg_ccy, inputs, float(t), leg_x_t, snapshot=snapshot)[live, :]
                 if not np.all(np.isfinite(coupons)):
                     quoted = np.asarray(leg.get("quoted_coupon", np.zeros(pay.shape)), dtype=float)[live]
                     coupons = np.where(np.isfinite(coupons), coupons, quoted[:, None])
@@ -6981,7 +7534,7 @@ class PythonLgmAdapter:
                 if principal_pay.size and principal_amount.size:
                     live_principal = (principal_pay >= 0.0) & (principal_pay > float(t) + 1.0e-12)
                     if np.any(live_principal):
-                        disc_principal = model.discount_bond_paths(
+                        disc_principal = leg_model.discount_bond_paths(
                             float(t),
                             principal_pay[live_principal],
                             leg_x_t,
@@ -7898,6 +8451,9 @@ def _parse_stochastic_fx_pairs_from_simulation_xml_text(
             if spec.kind == "FXForward" and isinstance(spec.trade.product, FXForward)
         }
         for spec in trade_specs:
+            if spec.kind == "IRS" and str(spec.ccy).upper() != str(model_ccy).upper():
+                pairs.add(f"{str(model_ccy).upper()}/{str(spec.ccy).upper()}")
+                continue
             if spec.kind != "RateSwap":
                 continue
             ccys = _rate_leg_currencies(spec.legs, spec.ccy)

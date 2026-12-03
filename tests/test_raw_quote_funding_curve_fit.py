@@ -7,6 +7,8 @@ import math
 from pathlib import Path
 import xml.etree.ElementTree as ET
 
+import numpy as np
+
 from pythonore.io.loader import XVALoader
 from pythonore.io.ore_snapshot import (
     fit_discount_curves_from_programmatic_quotes,
@@ -14,9 +16,27 @@ from pythonore.io.ore_snapshot import (
 )
 from pythonore.mapping.mapper import map_snapshot
 from pythonore.runtime.runtime import PythonLgmAdapter
+from pythonore.runtime.runtime_impl import _piecewise_fx_sigma_from_atm_quotes
 
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
+
+
+def test_piecewise_fx_sigma_fit_matches_atm_total_variance_at_bucket_dates():
+    grid, sigmas = _piecewise_fx_sigma_from_atm_quotes(
+        ((1.0, 0.20), (2.0, 0.18), (4.0, 0.19)),
+        (1.0, 2.0, 4.0),
+    )
+    assert grid == (1.0, 2.0, 4.0)
+    assert len(sigmas) == len(grid) + 1
+    for expiry, market_vol in ((1.0, 0.20), (2.0, 0.18), (4.0, 0.19)):
+        bucket_edges = (0.0, *grid)
+        variance = sum(
+            sigmas[index] ** 2 * (min(expiry, bucket_edges[index + 1]) - bucket_edges[index])
+            for index in range(len(grid))
+            if expiry > bucket_edges[index]
+        )
+        assert math.isclose(variance, market_vol**2 * expiry, rel_tol=0.0, abs_tol=1.0e-14)
 
 
 def test_raw_quote_fit_composes_configured_zero_spread_funding_curves():
@@ -143,3 +163,147 @@ def test_usd_libor_curve_fit_uses_usd_overnight_discount_curve():
         rel_tol=0.0,
         abs_tol=1.0e-8,
     )
+
+
+def test_input_only_runtime_uses_configured_gbp6m_curve():
+    import shutil
+    import tempfile
+
+    examples_dir = REPO_ROOT / "Examples"
+    with tempfile.TemporaryDirectory() as tmp:
+        examples_copy = Path(tmp) / "Examples"
+        case_input = examples_copy / "ExposureWithCollateral" / "Input"
+        case_input.parent.mkdir(parents=True)
+        shutil.copytree(examples_dir / "ExposureWithCollateral" / "Input", case_input)
+        shutil.copytree(examples_dir / "Input", examples_copy / "Input")
+
+        snapshot = XVALoader.from_files(str(case_input), ore_file="ore.xml")
+        snapshot = replace(
+            snapshot,
+            config=replace(
+                snapshot.config,
+                params={
+                    **snapshot.config.params,
+                    "python.curve_fit_mode": "ore_fit",
+                    "python.use_ore_output_curves": "N",
+                    "python.strict_ore_inputs": "Y",
+                },
+            ),
+        )
+
+        adapter = PythonLgmAdapter(fallback_to_swig=False)
+        adapter._ensure_py_lgm_imports()
+        inputs = adapter._extract_inputs(snapshot, map_snapshot(snapshot))
+        curve = inputs.forward_curves_by_name["GBP-LIBOR-6M"]
+
+        # These raw-quote bootstrap nodes match ORE's configured GBP6M curve.
+        # The temporary case contains Inputs only, so runtime cannot read ORE
+        # curves.csv or another generated report.
+        assert inputs.input_provenance["market"] == "ore_quote_fit"
+        assert math.isclose(
+            curve(31.0 / 365.0),
+            0.9994965248477945,
+            rel_tol=0.0,
+            abs_tol=1.0e-12,
+        )
+        assert math.isclose(
+            curve(213.0 / 365.0),
+            0.9953203637792356,
+            rel_tol=0.0,
+            abs_tol=1.0e-12,
+        )
+
+
+def test_shared_fx_paths_reuse_the_primary_base_currency_lgm_state():
+    import shutil
+    import tempfile
+
+    examples_dir = REPO_ROOT / "Examples"
+    with tempfile.TemporaryDirectory() as tmp:
+        examples_copy = Path(tmp) / "Examples"
+        case_input = examples_copy / "ExposureWithCollateral" / "Input"
+        case_input.parent.mkdir(parents=True)
+        shutil.copytree(examples_dir / "ExposureWithCollateral" / "Input", case_input)
+        shutil.copytree(examples_dir / "Input", examples_copy / "Input")
+
+        snapshot = XVALoader.from_files(str(case_input), ore_file="ore.xml")
+        snapshot = replace(
+            snapshot,
+            config=replace(
+                snapshot.config,
+                num_paths=8,
+                params={
+                    **snapshot.config.params,
+                    "python.curve_fit_mode": "ore_fit",
+                    "python.use_ore_output_curves": "N",
+                    "python.strict_ore_inputs": "Y",
+                    "python.lgm_rng_mode": "numpy",
+                },
+            ),
+        )
+
+        adapter = PythonLgmAdapter(fallback_to_swig=False)
+        adapter._ensure_py_lgm_imports()
+        inputs = adapter._extract_inputs(snapshot, map_snapshot(snapshot))
+        model = adapter._lgm_mod.LGM1F(
+            adapter._lgm_mod.LGMParams(
+                alpha_times=tuple(float(x) for x in inputs.lgm_params["alpha_times"]),
+                alpha_values=tuple(float(x) for x in inputs.lgm_params["alpha_values"]),
+                kappa_times=tuple(float(x) for x in inputs.lgm_params["kappa_times"]),
+                kappa_values=tuple(float(x) for x in inputs.lgm_params["kappa_values"]),
+                shift=float(inputs.lgm_params["shift"]),
+                scaling=float(inputs.lgm_params["scaling"]),
+            )
+        )
+
+        base_paths, shared = adapter._simulate_lgm_paths_cached(
+            snapshot, inputs, model, n_paths=8, rng_mode="numpy"
+        )
+
+        assert shared is not None
+        assert shared.hybrid.factor_ordering()[0] == "IR:EUR"
+        np.testing.assert_allclose(shared.sim["x"]["EUR"], base_paths, rtol=0.0, atol=1.0e-14)
+        factor_labels = tuple(shared.hybrid.factor_ordering())
+        corr = shared.hybrid.corr
+        assert math.isclose(
+            corr[factor_labels.index("IR:EUR"), factor_labels.index("IR:USD")],
+            0.3,
+            rel_tol=0.0,
+            abs_tol=1.0e-12,
+        )
+        assert math.isclose(
+            corr[factor_labels.index("IR:EUR"), factor_labels.index("IR:GBP")],
+            0.3,
+            rel_tol=0.0,
+            abs_tol=1.0e-12,
+        )
+        assert "GBP/USD" in shared.sim["s"]
+        cross_spot = (
+            shared.sim["s"]["GBP/EUR"][0, 0]
+            / shared.sim["s"]["USD/EUR"][0, 0]
+        )
+        assert math.isclose(
+            shared.sim["s"]["GBP/USD"][0, 0],
+            cross_spot,
+            rel_tol=0.0,
+            abs_tol=1.0e-12,
+        )
+        assert float(np.std(shared.sim["s"]["GBP/USD"][-1, :])) > 0.0
+
+        # The ORE Sobol route draws the full configured CAM factor layout,
+        # including inactive CHF/JPY factors, then selects the active factors
+        # without reading any generated ORE path or report.
+        sobol_snapshot = replace(
+            snapshot,
+            config=replace(
+                snapshot.config,
+                params={**snapshot.config.params, "python.lgm_rng_mode": "ore_sobol_bridge"},
+            ),
+        )
+        sobol_paths, sobol_shared = adapter._simulate_lgm_paths_cached(
+            sobol_snapshot, inputs, model, n_paths=8, rng_mode="ore_sobol_bridge"
+        )
+        assert sobol_shared is not None
+        assert sobol_shared.hybrid.factor_ordering()[0] == "IR:EUR"
+        np.testing.assert_array_equal(sobol_shared.sim["x"]["EUR"], sobol_paths)
+        assert float(np.std(sobol_shared.sim["s"]["GBP/USD"][-1, :])) > 0.0

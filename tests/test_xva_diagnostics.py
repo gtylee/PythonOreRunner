@@ -1,12 +1,38 @@
 from pathlib import Path
 import sys
 
-from pythonore.runtime.xva_diagnostics import _parse_args, compare_native_exposure_to_ore
+from pythonore.runtime.xva_diagnostics import (
+    _load_ore_rawcube_profile,
+    _parse_args,
+    compare_native_exposure_to_ore,
+)
 
 
 def test_xva_diagnostic_cli_accepts_direct_sobol(monkeypatch):
     monkeypatch.setattr(sys, "argv", ["xva_diagnostics", "/tmp/case", "--rng", "ore_sobol_direct"])
     assert _parse_args().rng == "ore_sobol_direct"
+
+
+def test_rawcube_profile_uses_only_valuation_depth_zero(tmp_path):
+    rawcube = tmp_path / "rawcube.csv"
+    rawcube.write_text(
+        "#Id,NettingSet,DateIndex,Date,Sample,Depth,Value\n"
+        "SWAP,NS,1,2016-02-19,1,0,10\n"
+        "SWAP,NS,1,2016-02-19,1,1,900\n"
+        "SWAP,NS,1,2016-02-19,1,2,0\n"
+        "SWAP,NS,1,2016-02-19,2,0,-5\n"
+        "SWAP,NS,1,2016-02-19,2,1,900\n",
+        encoding="utf-8",
+    )
+
+    profile = _load_ore_rawcube_profile(rawcube, "SWAP")
+
+    assert profile["2016-02-19"] == {
+        "mean": 2.5,
+        "epe": 5.0,
+        "ene": 2.5,
+        "paths": 2,
+    }
 
 
 def test_xva_exposure_diagnostic_splits_formula_from_exposure_shape():
