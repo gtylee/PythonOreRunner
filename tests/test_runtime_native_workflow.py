@@ -53,6 +53,10 @@ from pythonore.runtime.runtime import (
 from pythonore.compute.irs_xva_utils import curve_values
 from pythonore.runtime.lgm import market as lgm_market
 from pythonore.runtime.lgm.market import _forward_index_family as _lgm_forward_index_family
+from pythonore.runtime.lgm.products.capfloor_market import (
+    _market_capfloor_terms,
+    market_capfloor_t0_value,
+)
 from pythonore.mapping.mapper import map_snapshot
 
 TOOLS_DIR = Path(__file__).resolve().parents[1]
@@ -2001,6 +2005,25 @@ def test_input_only_capfloor_loads_named_forward_curve_from_active_market_config
     assert result.metadata["coverage"]["unsupported"] == []
     assert result.metadata["input_provenance"]["market"] == "ore_quote_fit"
     assert "CVA" in result.xva_by_metric
+
+    inputs = adapter._extract_inputs(snapshot, mapped)
+    ctx = SimpleNamespace(snapshot=snapshot, inputs=inputs)
+    cap = next(spec for spec in inputs.trade_specs if spec.trade.trade_id == "cap_01")
+    terms = _market_capfloor_terms(adapter, cap, ctx)
+    assert terms is not None
+    # Independent fresh ORE flow report: fixing 2016-03-21, strike 3%,
+    # normal optionlet vol 0.0074275701 and forward 0.0077250894.
+    assert abs(float(terms["volatilities"][1]) - 0.0074275701) < 3.0e-6
+    assert abs(float(terms["target_forwards"][1]) - 0.0077250894) < 2.0e-7
+    # ORE npv.csv gives -33,040.494949 USD; raw-input-only Python is within $100.
+    assert abs(market_capfloor_t0_value(adapter, cap, ctx) - (-33040.494949)) < 100.0
+
+    with patch(
+        "pythonore.runtime.lgm.products.capfloor_market._stripped_optionlet_surface",
+        return_value=None,
+    ):
+        with pytest.raises(EngineRunError, match="Cannot build optionlet volatilities"):
+            adapter.run(snapshot, mapped=mapped, run_id="capfloor-missing-optionlet-surface")
 
 
 def test_native_runtime_fva_uses_explicit_funding_curves_from_market_overlay():

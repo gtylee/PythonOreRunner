@@ -5,10 +5,12 @@ from typing import Any
 import numpy as np
 
 from pythonore.runtime.lgm.products.capfloor_market import (
+    _has_direct_term_surface,
     market_capfloor_npv_paths,
     market_capfloor_t0_value,
 )
 from pythonore.runtime.lgm.types import _PricingContext, _TradeSpec
+from pythonore.runtime.exceptions import EngineRunError
 
 
 def price_trade_capfloor_paths(
@@ -84,15 +86,27 @@ def price_trade_capfloor_paths(
 
     ctx.last_trade_backend = "capfloor-market-vol"
     ctx.last_trade_backend_detail = "market-optionlet-vol-paths"
+    strict_inputs = str(ctx.snapshot.config.params.get("python.strict_ore_inputs", "N")).strip().upper() in {
+        "Y", "YES", "TRUE", "1"
+    }
+    requires_term_surface = _has_direct_term_surface(ctx.snapshot, index_name)
     try:
         market_vals = market_capfloor_npv_paths(adapter, spec, ctx)
-    except Exception:
+    except Exception as exc:
+        if strict_inputs and requires_term_surface:
+            raise EngineRunError(
+                f"Cannot price {spec.trade.trade_id} from its configured raw cap/floor term-vol surface: {exc}"
+            ) from exc
         market_vals = None
     if market_vals is not None:
         _anchor_market_t0(adapter, spec, ctx, market_vals)
         market_vals = _to_reporting_currency(adapter, spec, ctx, market_vals)
         ctx.capfloor_value_cache[capfloor_cache_key] = market_vals
         return market_vals, False
+    if strict_inputs and requires_term_surface:
+        raise EngineRunError(
+            f"Cannot build optionlet volatilities for {spec.trade.trade_id} from its configured raw cap/floor term-vol surface"
+        )
 
     p_disc = ctx.inputs.discount_curves[spec.ccy]
     p_fwd = adapter._resolve_index_curve(ctx.inputs, spec.ccy, index_name)

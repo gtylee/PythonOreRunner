@@ -26,7 +26,9 @@ def _curve_config(xml: str, index_name: str) -> dict[str, str] | None:
     for node in root.findall("./CapFloorVolatilities/CapFloorVolatility"):
         curve_id = (node.findtext("./CurveId") or "").strip().upper()
         proxy = node.find("./ProxyConfig")
-        configured_index = (node.findtext("./Index") or "").strip().upper()
+        configured_index = (
+            node.findtext("./Index") or node.findtext("./IborIndex") or ""
+        ).strip().upper()
         if curve_id != target and configured_index != target:
             continue
 
@@ -77,6 +79,12 @@ def _curve_config(xml: str, index_name: str) -> dict[str, str] | None:
             out["SourcePeriod"] = out.get("RateComputationPeriod", "")
             out["TargetPeriod"] = out.get("RateComputationPeriod", "")
             out["IsProxy"] = "false"
+        if not out.get("SourcePeriod"):
+            period_match = re.search(r"-([0-9]+[DWMY])$", configured_index, re.IGNORECASE)
+            if period_match:
+                out["SourcePeriod"] = period_match.group(1).upper()
+                if not out.get("TargetPeriod"):
+                    out["TargetPeriod"] = period_match.group(1).upper()
         return out
     return None
 
@@ -107,6 +115,16 @@ def proxy_capfloor_fallback_reason(curve_config_xml: str, index_name: str) -> st
     return None
 
 
+def _has_direct_term_surface(snapshot: Any, index_name: str) -> bool:
+    xml_buffers = getattr(snapshot.config, "xml_buffers", {}) or {}
+    config = _curve_config(str(xml_buffers.get("curveconfig.xml", "")), index_name)
+    if not config or config.get("IsProxy") == "true":
+        return False
+    return config.get("InputType", "TermVolatilities").strip().upper() in {
+        "", "TERMVOLATILITIES", "TERMVOLATILITY"
+    }
+
+
 @lru_cache(maxsize=32)
 def _simulation_capfloor_vol_settings(xml: str) -> tuple[bool, str]:
     if not xml:
@@ -127,12 +145,16 @@ def _simulation_capfloor_vol_settings(xml: str) -> tuple[bool, str]:
 def _surface_quotes(
     raw_quotes: tuple[object, ...], curve_id: str, period: str
 ) -> tuple[tuple[str, tuple[tuple[float, float], ...], float | None], ...]:
-    prefix = f"CAPFLOOR/RATE_NVOL/{curve_id.strip().upper()}/"
+    surface_id = curve_id.strip().upper()
+    quote_ids = {surface_id}
+    if len(surface_id) >= 3 and surface_id[:3].isalpha():
+        quote_ids.add(surface_id[:3])
+    prefixes = tuple(f"CAPFLOOR/RATE_NVOL/{item}/" for item in quote_ids)
     points: dict[str, dict[float, float]] = {}
     atm_points: dict[str, float] = {}
     for quote in raw_quotes:
         key = str(getattr(quote, "key", "")).strip().upper()
-        if not key.startswith(prefix):
+        if not key.startswith(prefixes):
             continue
         parts = key.split("/")
         if len(parts) < 5:
@@ -370,6 +392,140 @@ def _overnight_proxy_source_atm_level(
     return (float(curve(source_start_time)) / float(curve(source_end_time)) - 1.0) / source_accrual
 
 
+def _stripped_optionlet_surface(
+    adapter: Any, ctx: Any, spec: Any, config: dict[str, str]
+) -> Any | None:
+    """Build ORE-style optionlet vols from configured raw term cap/floor quotes."""
+    try:
+        import QuantLib as ql
+        from pythonore.compute.overnight_capfloor_shim import (
+            _curve_handle_from_curve,
+            _ql_business_day_convention,
+            _ql_calendar,
+        )
+    except Exception:
+        return None
+
+    ccy = str(spec.ccy).strip().upper()
+    index_name = str((spec.sticky_state or {}).get("index_name", "")).strip().upper()
+    period = config.get("SourcePeriod", "").strip().upper()
+    curve_id = config.get("SurfaceCurveId", "").strip().upper()
+    # Keep the expensive QuantLib surface scoped to one pricing context. A
+    # process-global cache keyed by id(inputs) can return stale curves after
+    # Python reuses an object id for a later run.
+    cache = getattr(ctx, "stripped_optionlet_surfaces", None)
+    if cache is None:
+        cache = {}
+        setattr(ctx, "stripped_optionlet_surfaces", cache)
+    key = (ccy, index_name, curve_id, period)
+    if key in cache:
+        return cache[key]
+
+    result = None
+    try:
+        points = _surface_quotes(
+            tuple(ctx.snapshot.market.raw_quotes), curve_id, period
+        )
+        if not points or not period:
+            raise ValueError("configured cap/floor term-vol quotes are missing")
+        strikes = sorted({float(k) for _, row, _ in points for k, _ in row})
+        expiries = [tenor for tenor, row, _ in points if row]
+        if not strikes or not expiries:
+            raise ValueError("configured cap/floor surface has no usable strike grid")
+        matrix = ql.Matrix(len(expiries), len(strikes))
+        for i, expiry in enumerate(expiries):
+            row = dict(next(row for tenor, row, _ in points if tenor == expiry))
+            row_strikes = np.asarray(sorted(row), dtype=float)
+            row_vols = np.asarray([row[float(k)] for k in row_strikes], dtype=float)
+            values = np.interp(strikes, row_strikes, row_vols, left=row_vols[0], right=row_vols[-1])
+            for j, vol in enumerate(values):
+                matrix[i][j] = float(vol)
+
+        asof = ql.DateParser.parseISO(adapter._normalized_asof(ctx.snapshot))
+        ql.Settings.instance().evaluationDate = asof
+        calendar = _ql_calendar(config.get("Calendar", ccy))
+        convention = _ql_business_day_convention(config.get("BusinessDayConvention", "Following"))
+        surface = ql.CapFloorTermVolSurface(
+            int(config.get("SettlementDays", "0") or 0),
+            calendar,
+            convention,
+            [ql.Period(tenor) for tenor in expiries],
+            strikes,
+            matrix,
+            ql.Actual365Fixed(),
+        )
+        surface.enableExtrapolation()
+
+        discount_curve = ctx.inputs.discount_curves.get(ccy)
+        forward_curve = adapter._resolve_index_curve(ctx.inputs, ccy, index_name)
+        if discount_curve is None:
+            raise ValueError(f"no active discount curve for {ccy}")
+        discount_dates = ctx.inputs.discount_curve_dates.get(ccy)
+        discount_dfs = ctx.inputs.discount_curve_dfs.get(ccy)
+        discount_handle = _curve_handle_from_curve(
+            asof,
+            discount_curve,
+            extra_times=list(ctx.inputs.times),
+            dates=list(discount_dates) if discount_dates else None,
+            dfs=list(discount_dfs) if discount_dfs else None,
+        )
+        forward_handle = _curve_handle_from_curve(
+            asof, forward_curve, extra_times=list(ctx.inputs.times)
+        )
+        ql_period = ql.Period(period)
+        if index_name.startswith("USD-LIBOR-"):
+            index = ql.USDLibor(ql_period, forward_handle)
+        elif index_name.startswith("GBP-LIBOR-"):
+            index = ql.GBPLibor(ql_period, forward_handle)
+        elif index_name.startswith("EUR-EURIBOR-"):
+            index = ql.Euribor(ql_period, forward_handle)
+        else:
+            raise ValueError(f"unsupported native cap/floor stripping index {index_name}")
+
+        vol_type_name = config.get("VolatilityType", "Normal").strip().upper()
+        if vol_type_name != "NORMAL":
+            raise ValueError(
+                f"market cap/floor path pricing requires Normal volatility; configured {vol_type_name} is unsupported"
+            )
+        stripper = ql.OptionletStripper1(
+            surface,
+            index,
+            ql.nullDouble(),
+            1.0e-12,
+            100,
+            discount_handle,
+            ql.Normal,
+            0.0,
+            True,
+        )
+        result = ql.StrippedOptionletAdapter(stripper)
+        result.enableExtrapolation()
+    except Exception:
+        result = None
+
+    cache[key] = result
+    return result
+
+
+def _stripped_optionlet_volatility(
+    adapter: Any,
+    ctx: Any,
+    spec: Any,
+    config: dict[str, str],
+    fixing_date: date,
+    strike: float,
+) -> float | None:
+    surface = _stripped_optionlet_surface(adapter, ctx, spec, config)
+    if surface is None:
+        return None
+    try:
+        import QuantLib as ql
+        value = float(surface.volatility(ql.Date(fixing_date.day, fixing_date.month, fixing_date.year), float(strike)))
+    except Exception:
+        return None
+    return value if math.isfinite(value) and value >= 0.0 else None
+
+
 def _market_capfloor_terms(adapter: Any, spec: Any, ctx: Any) -> dict[str, Any] | None:
     state = spec.sticky_state
     if not isinstance(state, dict):
@@ -381,13 +537,14 @@ def _market_capfloor_terms(adapter: Any, spec: Any, ctx: Any) -> dict[str, Any] 
 
     xml_buffers = getattr(ctx.snapshot.config, "xml_buffers", {}) or {}
     config = _curve_config(str(xml_buffers.get("curveconfig.xml", "")), index_name)
-    if not config or config.get("IsProxy") != "true":
+    if not config:
         return None
     simulate_capfloor_vols, time_decay = _simulation_capfloor_vol_settings(
         str(xml_buffers.get("simulation.xml", ""))
     )
     source_index = config.get("SourceIndex", "").strip().upper()
-    if not source_index or "SOFR" not in source_index:
+    is_proxy = config.get("IsProxy") == "true"
+    if not source_index:
         return None
     source_period = config.get("SourcePeriod", "").strip()
     target_period = config.get("TargetPeriod", "").strip()
@@ -402,7 +559,11 @@ def _market_capfloor_terms(adapter: Any, spec: Any, ctx: Any) -> dict[str, Any] 
         return None
     try:
         p_target = adapter._resolve_index_curve(ctx.inputs, spec.ccy, index_name)
-        p_source = adapter._resolve_index_curve(ctx.inputs, spec.ccy, source_index)
+        p_source = (
+            adapter._resolve_index_curve(ctx.inputs, spec.ccy, source_index)
+            if is_proxy
+            else p_target
+        )
     except Exception:
         return None
 
@@ -449,16 +610,23 @@ def _market_capfloor_terms(adapter: Any, spec: Any, ctx: Any) -> dict[str, Any] 
         return None
 
     def source_atm_level(source_fixing_date: date) -> float:
-        if source_period.upper() != "1D":
-            raise ValueError("only 1D overnight proxy ATM levels are supported")
-        return _overnight_proxy_source_atm_level(
-            adapter,
-            p_source,
-            fixing_date=source_fixing_date,
-            asof=asof,
-            model_day_counter=model_day_counter,
-            calendar=source_calendar,
-        )
+        if not is_proxy:
+            value = _target_index_atm_forward(
+                adapter,
+                index_name=index_name,
+                period=target_period,
+                fixing_date=source_fixing_date,
+                asof=asof,
+                curve=p_target,
+                model_day_counter=model_day_counter,
+            )
+            if value is None:
+                raise ValueError(f"cannot derive ATM rate for cap/floor index {index_name}")
+            return float(value)
+        if source_period.upper() != "1D" or "SOFR" not in source_index:
+            raise ValueError("only SOFR 1D overnight proxy ATM levels are supported")
+        return _overnight_proxy_source_atm_level(adapter, p_source, fixing_date=source_fixing_date,
+            asof=asof, model_day_counter=model_day_counter, calendar=source_calendar)
 
     target_forwards = np.empty(size, dtype=float)
     target_atm_forwards = np.empty(size, dtype=float)
@@ -517,13 +685,13 @@ def _market_capfloor_terms(adapter: Any, spec: Any, ctx: Any) -> dict[str, Any] 
             target_atm_forward = target_forward
 
         adjusted_strike = (strike - spread) / gearing
-        source_fixing = _lookup_fixing(fixings, source_index, fixing_date)
+        source_fixing = _lookup_fixing(fixings, source_index, fixing_date) if is_proxy else target_atm_forward
         if source_fixing is None:
             try:
                 source_fixing = source_atm_level(fixing_date)
             except Exception:
                 return None
-        proxy_shift = float(source_fixing) - float(target_atm_forward)
+        proxy_shift = float(source_fixing) - float(target_atm_forward) if is_proxy else 0.0
         expiry = max(
             float(
                 irs._time_from_dates(
@@ -538,15 +706,25 @@ def _market_capfloor_terms(adapter: Any, spec: Any, ctx: Any) -> dict[str, Any] 
         if fixing_date <= asof:
             initial_fixing = target_forward if project_current_coupon else fixing
         if initial_fixing is None:
-            volatility = _surface_volatility(
-                adapter,
-                ctx.snapshot,
-                config,
-                asof=asof,
-                fixing_date=fixing_date,
-                strike=adjusted_strike + proxy_shift,
-                atm_strike_for_expiry=source_atm_level,
-            )
+            if is_proxy:
+                volatility = _surface_volatility(
+                    adapter,
+                    ctx.snapshot,
+                    config,
+                    asof=asof,
+                    fixing_date=fixing_date,
+                    strike=adjusted_strike + proxy_shift,
+                    atm_strike_for_expiry=source_atm_level,
+                )
+            else:
+                volatility = _stripped_optionlet_volatility(
+                    adapter,
+                    ctx,
+                    spec,
+                    config,
+                    fixing_date,
+                    adjusted_strike,
+                )
             if volatility is None or not math.isfinite(volatility):
                 return None
         else:
@@ -567,6 +745,7 @@ def _market_capfloor_terms(adapter: Any, spec: Any, ctx: Any) -> dict[str, Any] 
     ).reshape(-1)[:size]
     return {
         "currency": str(spec.ccy).upper(),
+        "is_proxy": is_proxy,
         "config": config,
         "simulate_capfloor_vols": simulate_capfloor_vols,
         "time_decay": time_decay,
@@ -751,16 +930,19 @@ def market_capfloor_npv_paths(adapter: Any, spec: Any, ctx: Any) -> np.ndarray |
                 float(adapter._irs_utils._time_from_dates(valuation_date, fixing_date, vol_day_counter)),
                 0.0,
             )
-            volatility = _surface_volatility(
-                adapter,
-                ctx.snapshot,
-                terms["config"],
-                asof=asof,
-                fixing_date=fixing_date,
-                strike=float(terms["effective_strikes"][i] + terms["proxy_shifts"][i]),
-                option_time=remaining,
-                atm_strike_for_expiry=terms["source_atm_level"],
-            )
+            if terms["is_proxy"]:
+                volatility = _surface_volatility(
+                    adapter,
+                    ctx.snapshot,
+                    terms["config"],
+                    asof=asof,
+                    fixing_date=fixing_date,
+                    strike=float(terms["effective_strikes"][i] + terms["proxy_shifts"][i]),
+                    option_time=remaining,
+                    atm_strike_for_expiry=terms["source_atm_level"],
+                )
+            else:
+                volatility = float(terms["volatilities"][i])
             if volatility is None or not math.isfinite(volatility):
                 return None
             remaining_expiries[time_idx, i] = remaining
