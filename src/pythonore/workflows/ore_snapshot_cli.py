@@ -8009,6 +8009,18 @@ def _write_ore_compatible_reports(case_out_dir: Path, case_summary: dict[str, An
             writer = csv.writer(handle)
             writer.writerow(npv_headers)
             writer.writerows(npv_rows)
+        if pricing.get("input_only_cashflow_rows") is not None:
+            flow_headers = [
+                "#TradeId", "Type", "CashflowNo", "LegNo", "PayDate", "FlowType", "Amount", "Currency",
+                "Coupon", "Accrual", "AccrualStartDate", "AccrualEndDate", "AccruedAmount", "fixingDate",
+                "fixingValue", "Notional", "DiscountFactor", "PresentValue", "FXRate(Local-Base)",
+                "PresentValue(Base)", "BaseCurrency", "FloorStrike", "CapStrike", "FloorVolatility",
+                "CapVolatility", "EffectiveFloorVolatility", "EffectiveCapVolatility",
+            ]
+            with open(case_out_dir / "flows.csv", "w", encoding="utf-8", newline="") as handle:
+                writer = csv.writer(handle)
+                writer.writerow(flow_headers)
+                writer.writerows(pricing["input_only_cashflow_rows"])
     if sensi and str(sensi.get("metric", "")).strip().upper() in {"NPV", "PV"}:
         sensitivity_rows = list(sensi.get("python_rows") or [])
         scenario_rows = list(sensi.get("scenario_rows") or [])
@@ -8191,6 +8203,203 @@ def _write_input_only_npv_to_setup_output(ore_xml: Path, case_out_dir: Path) -> 
     target.parent.mkdir(parents=True, exist_ok=True)
     shutil.copy2(source, target)
     return target
+
+
+def _input_only_swap_cashflow_rows(ore_xml: Path, trade_id: str, curves: dict[str, Any]) -> tuple[list[list[str]], str]:
+    """Build vanilla fixed/float cashflows from the portfolio schedule and raw curves."""
+    portfolio_xml = _resolve_case_portfolio_path(ore_xml)
+    if portfolio_xml is None:
+        raise FileNotFoundError("portfolio file is missing")
+    root = ET.parse(portfolio_xml).getroot()
+    trade = root.find(f"./Trade[@id='{trade_id}']")
+    if trade is None:
+        raise ValueError(f"trade '{trade_id}' not found")
+    legs_xml = trade.findall("./SwapData/LegData")
+    fixed_leg = next((x for x in legs_xml if (x.findtext("./LegType") or "").strip().lower() == "fixed"), None)
+    float_leg = next((x for x in legs_xml if (x.findtext("./LegType") or "").strip().lower() == "floating"), None)
+    if fixed_leg is None or float_leg is None:
+        raise NotImplementedError("input-only swap cashflows require one fixed and one floating leg")
+    asof = _parse_ore_date(ET.parse(ore_xml).getroot().findtext("./Setup/Parameter[@name='asofDate']") or "")
+    legs = load_swap_legs_from_portfolio(str(portfolio_xml), trade_id, asof.isoformat(), "A365F")
+    legs = calibrate_float_spreads_from_coupon(legs, curves["forward_curve"], t0=0.0)
+    disc_ts = curves["discount_term_structure"]
+    report_ccy = (fixed_leg.findtext("./Currency") or "EUR").strip().upper()
+    base_ccy = report_ccy
+    rows: list[tuple[date, list[str]]] = []
+
+    def to_date(t: float) -> date:
+        return asof + timedelta(days=int(round(float(t) * 365.0)))
+
+    def add_flow(leg_no: int, flow_type: str, pay: float, start: float, end: float, accrual: float,
+                 amount: float, coupon: float, notional: float, fixing_date: Any = None,
+                 fixing_value: float | None = None) -> None:
+        pay_date, start_date, end_date = to_date(pay), to_date(start), to_date(end)
+        ql_pay = ql.Date(pay_date.day, pay_date.month, pay_date.year)
+        df = float(disc_ts.discount(ql_pay))
+        pv = amount * df
+        rows.append((pay_date, [
+            trade_id, "Swap", "", str(leg_no), pay_date.isoformat(), flow_type,
+            f"{amount:.4f}", report_ccy, f"{coupon:.10f}", f"{accrual:.10f}",
+            start_date.isoformat(), end_date.isoformat(), "0.0000",
+            fixing_date.isoformat() if fixing_date is not None else "#N/A",
+            f"{fixing_value:.10f}" if fixing_value is not None else "#N/A",
+            f"{notional:.4f}", f"{df:.10f}", f"{pv:.10f}", "1.0000000000",
+            f"{pv:.10f}", base_ccy, "#N/A", "#N/A", "#N/A", "#N/A", "#N/A", "#N/A",
+        ]))
+
+    fixed_leg_no = legs_xml.index(fixed_leg)
+    float_leg_no = legs_xml.index(float_leg)
+    for i in range(len(legs["fixed_pay_time"])):
+        coupon = float(legs["fixed_rate"][i])
+        amount = float(legs["fixed_sign"][i] * legs["fixed_amount"][i])
+        add_flow(fixed_leg_no, "Interest", legs["fixed_pay_time"][i], legs["fixed_start_time"][i],
+                 legs["fixed_end_time"][i], legs["fixed_accrual"][i], amount, coupon,
+                 legs["fixed_notional"][i])
+    for i in range(len(legs["float_pay_time"])):
+        coupon = float(legs["float_coupon"][i])
+        notional = float(legs["float_notional"][i])
+        accrual = float(legs["float_accrual"][i])
+        amount = float(legs["float_sign"][i] * notional * accrual * coupon)
+        fixing_date = legs["float_fixing_date"][i]
+        fixing_value = (coupon - float(legs["float_spread"][i])) / max(float(legs["float_gearing"][i]), 1.0e-12)
+        add_flow(float_leg_no, "InterestProjected", legs["float_pay_time"][i], legs["float_start_time"][i],
+                 legs["float_end_time"][i], accrual, amount, coupon, notional, fixing_date, fixing_value)
+    rows.sort(key=lambda x: (int(x[1][3]), x[0]))
+    counters: dict[int, int] = {}
+    for _, row in rows:
+        leg_no = int(row[3])
+        counters[leg_no] = counters.get(leg_no, 0) + 1
+        row[2] = str(counters[leg_no])
+    return [row for _, row in rows], base_ccy
+
+
+def _write_input_only_swap_flows(ore_xml: Path, case_out_dir: Path) -> Path:
+    root = ET.parse(ore_xml).getroot()
+    name = _configured_analytic_output_filename(root, "cashflow", "flows.csv")
+    source = case_out_dir / "flows.csv"
+    if not source.is_file():
+        raise FileNotFoundError(f"input-only swap cashflow report was not generated: {source}")
+    target = _resolve_case_output_dir(ore_xml) / name
+    if target.exists():
+        raise FileExistsError(f"refusing to overwrite configured cashflow output: {target}")
+    target.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(source, target)
+    return target
+
+
+def _compute_input_only_eur_swap(ore_xml: Path) -> dict[str, Any]:
+    """Price one EUR fixed/6M-float swap from XML and configured raw zero quotes."""
+    root = ET.parse(ore_xml).getroot()
+    setup = {n.get("name", ""): (n.text or "").strip() for n in root.findall("./Setup/Parameter")}
+    markets = {n.get("name", ""): (n.text or "").strip() for n in root.findall("./Markets/Parameter")}
+    input_dir = (ore_xml.resolve().parent.parent / setup.get("inputPath", "Input")).resolve()
+    portfolio_xml = (input_dir / setup.get("portfolioFile", "portfolio.xml")).resolve()
+    portfolio = ET.parse(portfolio_xml).getroot()
+    trades = portfolio.findall("./Trade")
+    if len(trades) != 1 or (trades[0].findtext("./TradeType") or "").strip() != "Swap":
+        raise NotImplementedError("input-only rates pricing supports exactly one vanilla swap")
+    trade = trades[0]
+    trade_id = (trade.get("id") or "").strip()
+    legs = trade.findall("./SwapData/LegData")
+    fixed = next((x for x in legs if (x.findtext("./LegType") or "").strip().lower() == "fixed"), None)
+    floating = next((x for x in legs if (x.findtext("./LegType") or "").strip().lower() == "floating"), None)
+    if fixed is None or floating is None or len(legs) != 2:
+        raise NotImplementedError("input-only rates pricing requires one fixed leg and one floating leg")
+    currency = (fixed.findtext("./Currency") or "").strip().upper()
+    index = (floating.findtext("./FloatingLegData/Index") or "").strip().upper()
+    if currency != "EUR" or (floating.findtext("./Currency") or "").strip().upper() != currency or index != "EUR-EURIBOR-6M":
+        raise NotImplementedError("input-only rates pricing currently supports EUR-EURIBOR-6M swaps")
+    active = {
+        a.get("type", "").strip().lower()
+        for a in root.findall("./Analytics/Analytic")
+        if (a.findtext("./Parameter[@name='active']") or "N").strip().upper() in {"Y", "YES", "TRUE"}
+    }
+    if active != {"npv", "cashflow"}:
+        raise NotImplementedError("input-only EUR swap reports currently support NPV and cashflow analytics only")
+    base_ccy = (root.findtext("./Analytics/Analytic[@type='npv']/Parameter[@name='baseCurrency']") or "").strip().upper()
+    if base_ccy != currency:
+        raise NotImplementedError("input-only EUR swap pricing requires EUR as the NPV base currency")
+    config = markets.get("pricing", "default") or "default"
+    tm_path = (input_dir / setup.get("marketConfigFile", "todaysmarket.xml")).resolve()
+    curve_path = (input_dir / setup.get("curveConfigFile", "curveconfig.xml")).resolve()
+    conventions_path = (input_dir / setup.get("conventionsFile", "conventions.xml")).resolve()
+    snapshot = XVALoader.from_files(str(input_dir), ore_file=ore_xml.name)
+    fitted = ore_snapshot_mod.fit_configured_curves_from_quote_inputs(
+        setup.get("asofDate", ""), snapshot.market.raw_quotes,
+        tm_path.read_text(encoding="utf-8"), curve_path.read_text(encoding="utf-8"),
+        configuration_id=config, currencies=(currency,), forward_tenors={currency: ("6M",)},
+        conventions_xml=conventions_path.read_text(encoding="utf-8"),
+    )
+    tm_root = ET.parse(tm_path).getroot()
+    cfg = tm_root.find(f"./Configuration[@id='{config}']")
+    disc_section_id = (cfg.findtext("./DiscountingCurvesId") or cfg.findtext("./YieldCurvesId") or "default").strip()
+    disc_section = tm_root.find(f"./DiscountingCurves[@id='{disc_section_id}']")
+    disc_ref = (disc_section.findtext(f"./DiscountingCurve[@currency='{currency}']") or "").strip()
+    disc_id = disc_ref.split("/")[-1]
+    fwd_section_id = (cfg.findtext("./IndexForwardingCurvesId") or cfg.findtext("./YieldCurvesId") or "default").strip()
+    fwd_section = tm_root.find(f"./IndexForwardingCurves[@id='{fwd_section_id}']")
+    fwd_ref = (fwd_section.findtext(f"./Index[@name='{index}']") or "").strip()
+    fwd_id = fwd_ref.split("/")[-1]
+    details = dict(fitted["curve_details"])
+    disc_ts = details[disc_id]["term_structure"]
+    fwd_ts = details[fwd_id]["term_structure"]
+    asof_text = setup.get("asofDate", "")
+    built_legs = load_swap_legs_from_portfolio(str(portfolio_xml), trade_id, asof_text, "A365F")
+    asof_date = _parse_ore_date(asof_text)
+
+    def forward_curve_a365(t: float) -> float:
+        d = asof_date + timedelta(days=int(round(max(float(t), 0.0) * 365.0)))
+        qd = ql.Date(d.day, d.month, d.year)
+        return float(fwd_ts.discount(qd))
+
+    built_legs = calibrate_float_spreads_from_coupon(built_legs, forward_curve_a365, t0=0.0)
+    ql_disc = ql.YieldTermStructureHandle(disc_ts)
+    ql_fwd = ql.YieldTermStructureHandle(fwd_ts)
+    npv = _price_plain_vanilla_swap_with_quantlib(
+        ore_xml, {"trade_id": trade_id, "ql_disc_handle": ql_disc, "ql_fwd_handle": ql_fwd}
+    )
+    if npv is None:
+        raise RuntimeError("QuantLib could not price the configured EUR vanilla swap")
+    flow_rows, _ = _input_only_swap_cashflow_rows(
+        ore_xml, trade_id, {"forward_curve": forward_curve_a365, "discount_term_structure": disc_ts}
+    )
+    max_pay = max(float(np.max(built_legs["fixed_pay_time"])), float(np.max(built_legs["float_pay_time"])))
+    asof = _parse_ore_date(asof_text)
+    maturity_date = (asof + timedelta(days=int(round(max_pay * 365.0)))).isoformat()
+    notional = float(fixed.findtext("./Notionals/Notional") or "0")
+    return {
+        "trade_id": trade_id,
+        "trade_type": "Swap",
+        "counterparty": ore_snapshot_mod._get_cpty_from_portfolio(portfolio, trade_id),
+        "netting_set_id": ore_snapshot_mod._get_netting_set_from_portfolio(portfolio, trade_id),
+        "maturity_date": maturity_date,
+        "maturity_time": ore_snapshot_mod._year_fraction_from_day_counter(asof.isoformat(), maturity_date, "ActualActual(ISDA)"),
+        "pricing": {
+            "py_t0_npv": float(npv), "trade_type": "Swap", "report_ccy": currency,
+            "base_currency": currency, "notional": notional, "notional_currency": currency,
+            "notional_base": notional, "input_only_cashflow_rows": flow_rows,
+        },
+        "diagnostics": {"engine": "python_input_only_rates", "input_only": True,
+                        "pricing_mode": "quantlib_configured_discount_and_forward_curves"},
+        "pass_all": None,
+        "parity_status": "not_compared",
+    }
+
+
+def _is_input_only_eur_swap_candidate(ore_xml: Path, portfolio_xml: Path | None) -> bool:
+    """Identify a clean-room EUR swap book before selecting its narrow reports path."""
+    if portfolio_xml is None or not portfolio_xml.is_file():
+        return False
+    portfolio = ET.parse(portfolio_xml).getroot()
+    trades = portfolio.findall("./Trade")
+    if not trades or any((trade.findtext("./TradeType") or "").strip() != "Swap" for trade in trades):
+        return False
+    currencies = {
+        (leg.findtext("./Currency") or "").strip().upper()
+        for trade in trades
+        for leg in trade.findall("./SwapData/LegData")
+    }
+    return bool(currencies) and currencies == {"EUR"}
 
 
 def benchmark_pfe_profile_vs_ore(
@@ -8800,6 +9009,7 @@ def _run_case(
         not (output_dir / _configured_analytic_output_filename(input_ore_root, "curves", "curves.csv")).exists()
         or not (output_dir / _configured_analytic_output_filename(input_ore_root, "npv", "npv.csv")).exists()
     )
+    input_only_rates_swap = False
     if input_only_fx:
         if output_dir.exists() and any(path.is_file() for path in output_dir.rglob("*")):
             raise FileExistsError(
@@ -8823,18 +9033,18 @@ def _run_case(
             (ref_dir / _configured_analytic_output_filename(input_ore_root, "npv", "npv.csv")).is_file()
             for ref_dir in _reference_output_dirs(ore_xml)
         )
-        if (
-            modes.price
-            and not modes.xva
-            and not modes.sensi
+        input_only_rates_candidate = (
+            engine != "ore"
             and not configured_npv.exists()
             and not available_reference_npv
-            and engine != "ore"
-        ):
-            raise NotImplementedError(
-                "input-only domestic swap pricing and cashflow report generation are not supported yet; "
-                "the clean-room runner will not use ORE reference outputs as substitutes"
-            )
+            and _is_input_only_eur_swap_candidate(ore_xml, portfolio_xml)
+        )
+        if input_only_rates_candidate:
+            if output_dir.exists() and any(path.is_file() for path in output_dir.rglob("*")):
+                raise FileExistsError(f"input-only rates pricing requires an empty Setup/outputPath: {output_dir}")
+            if not modes.price or modes.xva or modes.sensi:
+                raise NotImplementedError("input-only EUR swap CLI currently supports NPV and cashflow pricing only")
+            input_only_rates_swap = True
     runtime_artifacts: dict[str, Any] | None = None
     if engine != "ore" and (modes.xva or modes.sensi):
         require_lgm = str(getattr(args, "lgm_param_source", "auto")).strip().lower() not in {
@@ -8975,7 +9185,9 @@ def _run_case(
             )
     elif modes.price:
         try:
-            if engine == "ore":
+            if input_only_rates_swap:
+                price_summary = _compute_input_only_eur_swap(ore_xml)
+            elif engine == "ore":
                 raise FileNotFoundError("ORE reference engine explicitly requested")
             portfolio_mode = False
             portfolio_summary: dict[str, Any] = {}
@@ -8985,7 +9197,9 @@ def _run_case(
                     portfolio_mode = int(portfolio_summary.get("trade_count", 0)) > 1
                 except Exception:
                     portfolio_mode = False
-            if portfolio_mode:
+            if input_only_rates_swap:
+                pass
+            elif portfolio_mode:
                 price_summary = _compute_portfolio_price_case(
                     ore_xml,
                     anchor_t0_npv=args.anchor_t0_npv,
@@ -9011,6 +9225,8 @@ def _run_case(
             else:
                 price_summary = _price_reference_summary(ore_xml)
         except Exception as exc:
+            if input_only_rates_swap:
+                raise
             if engine == "python":
                 raise
             if not _is_reference_fallback_error(exc):
@@ -9170,6 +9386,8 @@ def _run_case(
     _write_ore_compatible_reports(case_out_dir, case_summary)
     if (case_summary.get("diagnostics") or {}).get("input_only"):
         case_summary["generated_output"] = str(_write_input_only_npv_to_setup_output(ore_xml, case_out_dir))
+        if (case_summary.get("diagnostics") or {}).get("engine") == "python_input_only_rates":
+            case_summary["generated_cashflow_output"] = str(_write_input_only_swap_flows(ore_xml, case_out_dir))
         _write_json(case_out_dir / "summary.json", case_summary)
     else:
         _copy_native_ore_reports(ore_xml, case_out_dir)
@@ -9513,15 +9731,34 @@ def _run_pack(args: argparse.Namespace, ore_xmls: list[Path], artifact_root: Pat
     return 0 if not failures else 1
 
 
-def _emit_ore_style_header(modes: ModeSelection, args: argparse.Namespace) -> None:
+def _emit_ore_style_header(
+    modes: ModeSelection,
+    args: argparse.Namespace,
+    *,
+    ore_xml: Path | None = None,
+) -> None:
     _ore_ok("Loading inputs")
-    _ore_status("Requested analytics", _ore_requested_analytics(modes))
+    requested_reports: list[str] | None = None
+    if not bool(args.price or args.xva or args.sensi) and ore_xml is not None:
+        root = ET.parse(ore_xml).getroot()
+        active = {
+            analytic.get("type", "").strip().lower()
+            for analytic in root.findall("./Analytics/Analytic")
+            if (analytic.findtext("./Parameter[@name='active']") or "N").strip().upper() in {"Y", "YES", "TRUE"}
+        }
+        order = ("cashflow", "npv", "curves", "exposure", "xva", "sensitivity")
+        requested_reports = [name.upper() for name in order if name in active]
+    _ore_status("Requested analytics", ",".join(requested_reports) if requested_reports is not None else _ore_requested_analytics(modes))
     if modes.price:
         _ore_ok("Pricing: Build Market")
         _ore_ok("Pricing: Build Portfolio")
-        _ore_ok("Pricing: Cashflow Report")
-        _ore_ok("Pricing: NPV Report")
-        _ore_ok("Pricing: Curves Report")
+        reports = set(requested_reports or ("CASHFLOW", "NPV", "CURVES"))
+        if "CASHFLOW" in reports:
+            _ore_ok("Pricing: Cashflow Report")
+        if "NPV" in reports:
+            _ore_ok("Pricing: NPV Report")
+        if "CURVES" in reports:
+            _ore_ok("Pricing: Curves Report")
     if modes.xva:
         _ore_ok("XVA: Build Today's Market")
         _ore_ok("XVA: Build Portfolio")
@@ -9690,7 +9927,7 @@ def main(argv: list[str] | None = None) -> int:
 
     modes = _infer_modes(args, ore_xmls[0])
     start = time.perf_counter()
-    _emit_ore_style_header(modes, args)
+    _emit_ore_style_header(modes, args, ore_xml=ore_xmls[0])
     case_summary = _run_case(ore_xmls[0], args, artifact_root=artifact_root)
     _emit_ore_style_footer(modes, time.perf_counter() - start)
     if (case_summary.get("diagnostics") or {}).get("input_only"):

@@ -2669,6 +2669,7 @@ def fit_configured_curves_from_quote_inputs(
     configuration_id: str,
     currencies: Sequence[str],
     forward_tenors: Mapping[str, Sequence[str]] | None = None,
+    conventions_xml: str | None = None,
 ) -> Dict[str, object]:
     """Bootstrap active discount and forwarding curves from raw quotes.
 
@@ -2696,7 +2697,11 @@ def fit_configured_curves_from_quote_inputs(
         quote_values[str(key).strip()] = float(value)
 
     active_discount_ids: Dict[str, str] = {}
-    discount_section_id = (cfg.findtext("./DiscountingCurvesId") or "").strip()
+    discount_section_id = (
+        cfg.findtext("./DiscountingCurvesId")
+        or cfg.findtext("./YieldCurvesId")
+        or "default"
+    ).strip()
     discount_section = tm_root.find(f"./DiscountingCurves[@id='{discount_section_id}']")
     if discount_section is None:
         raise ValueError(f"discounting curves '{discount_section_id}' not found")
@@ -2719,7 +2724,11 @@ def fit_configured_curves_from_quote_inputs(
     }
     selected_ids = set(active_discount_ids.values())
     forward_ids: Dict[tuple[str, str], str] = {}
-    fwd_section_id = (cfg.findtext("./IndexForwardingCurvesId") or "").strip()
+    fwd_section_id = (
+        cfg.findtext("./IndexForwardingCurvesId")
+        or cfg.findtext("./YieldCurvesId")
+        or "default"
+    ).strip()
     fwd_section = tm_root.find(f"./IndexForwardingCurves[@id='{fwd_section_id}']")
     if forward_tenors and fwd_section is not None:
         for node in fwd_section.findall("./Index"):
@@ -2774,8 +2783,21 @@ def fit_configured_curves_from_quote_inputs(
             "curve_id": curve_id,
             "currency": (node.findtext("./Currency") or "").strip().upper(),
             "discount_curve_id": (node.findtext("./DiscountCurve") or "").strip(),
+            "interpolation_variable": (node.findtext("./InterpolationVariable") or "Discount").strip(),
+            "interpolation_method": (node.findtext("./InterpolationMethod") or "LogLinear").strip(),
+            "yield_curve_day_counter": (node.findtext("./YieldCurveDayCounter") or "").strip(),
             "instruments": instruments,
+            "zero_conventions_id": next(
+                (
+                    (segment.findtext("./Conventions") or "").strip()
+                    for segment in node.findall("./Segments/Direct")
+                    if (segment.findtext("./Type") or "").strip().lower() == "zero"
+                ),
+                "",
+            ),
         }
+
+    conventions_root = ET.fromstring(conventions_xml) if conventions_xml else None
 
     year, month, day = (int(x) for x in asof_date.split("-"))
     ref = ql.Date(day, month, year)
@@ -2787,10 +2809,77 @@ def fit_configured_curves_from_quote_inputs(
         progressed = False
         for curve_id, payload in list(pending.items()):
             dependency_id = str(payload["discount_curve_id"])
-            if dependency_id != curve_id and dependency_id not in term_structures:
+            if dependency_id and dependency_id != curve_id and dependency_id not in term_structures:
                 continue
-            dependency = term_structures.get(dependency_id) if dependency_id != curve_id else None
-            if curve_id.startswith("EUR"):
+            dependency = term_structures.get(dependency_id) if dependency_id and dependency_id != curve_id else None
+            zero_instruments = [x for x in payload["instruments"] if str(x["instrument_type"]).upper() == "ZERO"]
+            if zero_instruments and len(zero_instruments) != len(payload["instruments"]):
+                raise NotImplementedError(f"curve {curve_id} mixes direct ZERO quotes with other helper instruments")
+            if len(zero_instruments) == len(payload["instruments"]) and zero_instruments:
+                convention = None
+                if conventions_root is not None:
+                    convention = next(
+                        (
+                            item for item in conventions_root.findall("./Zero")
+                            if (item.findtext("./Id") or "").strip() == payload["zero_conventions_id"]
+                        ),
+                        None,
+                    )
+                if convention is None:
+                    raise ValueError(f"curve {curve_id} requires its configured Zero convention")
+                if (convention.findtext("./TenorBased") or "false").strip().lower() != "true":
+                    raise NotImplementedError(f"curve {curve_id} requires tenor-based Zero conventions")
+                if str(payload["interpolation_variable"]).lower() != "discount":
+                    raise NotImplementedError(f"curve {curve_id} supports Discount interpolation only")
+                if str(payload["interpolation_method"]).lower() != "loglinear":
+                    raise NotImplementedError(f"curve {curve_id} supports LogLinear interpolation only")
+                def _calendar(name: str):
+                    normalized = str(name or "TARGET").strip().upper()
+                    if normalized == "TARGET":
+                        return ql.TARGET()
+                    if normalized in {"NULL", "NULLCALENDAR"}:
+                        return ql.NullCalendar()
+                    raise NotImplementedError(f"curve {curve_id} uses unsupported Zero convention calendar {name}")
+
+                spot_calendar = _calendar(convention.findtext("./SpotCalendar") or convention.findtext("./TenorCalendar") or "TARGET")
+                tenor_calendar = _calendar(convention.findtext("./TenorCalendar") or "TARGET")
+                day_counter_name = (convention.findtext("./DayCounter") or "A365F").strip().upper()
+                day_counter = {
+                    "A360": ql.Actual360(),
+                    "A365": ql.Actual365Fixed(),
+                    "A365F": ql.Actual365Fixed(),
+                }.get(day_counter_name)
+                if day_counter is None:
+                    raise NotImplementedError(f"unsupported zero curve day counter {day_counter_name}")
+                spot_lag = int(convention.findtext("./SpotLag") or "0")
+                spot = spot_calendar.advance(ref, spot_lag, ql.Days, ql.Following)
+                end_of_month = (convention.findtext("./EOM") or "false").strip().lower() == "true"
+                dates = [ref]
+                dfs = [1.0]
+                for instrument in sorted(zero_instruments, key=lambda x: float(x["maturity"])):
+                    tenor = str(instrument["tenor"])
+                    maturity = tenor_calendar.advance(spot, ql.Period(tenor), ql.Following, end_of_month)
+                    tau = float(day_counter.yearFraction(ref, maturity))
+                    rate = float(instrument["quote_value"])
+                    compounding = (convention.findtext("./Compounding") or "Simple").strip().lower()
+                    if compounding == "simple":
+                        discount = 1.0 / (1.0 + rate * tau)
+                    elif compounding == "continuous":
+                        discount = float(np.exp(-rate * tau))
+                    else:
+                        raise NotImplementedError(f"unsupported zero curve compounding {compounding}")
+                    dates.append(maturity)
+                    dfs.append(discount)
+                curve_day_counter_name = (str(payload["yield_curve_day_counter"]) or day_counter_name).strip().upper()
+                curve_day_counter = {
+                    "A360": ql.Actual360(),
+                    "A365": ql.Actual365Fixed(),
+                    "A365F": ql.Actual365Fixed(),
+                }.get(curve_day_counter_name)
+                if curve_day_counter is None:
+                    raise NotImplementedError(f"unsupported curve day counter {curve_day_counter_name}")
+                ts = ql.DiscountCurve(dates, dfs, curve_day_counter, tenor_calendar, ql.LogLinear())
+            elif curve_id.startswith("EUR"):
                 times, zeros = _fit_quantlib_helper_eur_nodes(asof_date, payload["instruments"])
                 dates = [ref + int(round(float(t) * 365.0)) for t in times]
                 dfs = [float(np.exp(-float(z) * float(t))) for t, z in zip(times, zeros)]

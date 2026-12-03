@@ -157,6 +157,22 @@ def _make_clean_room_gbpusd_fx_case(
     return input_dir / "ore.xml"
 
 
+def _make_clean_room_eur_swap_case(root: Path) -> Path:
+    case_root = root / "case"
+    input_dir = case_root / "Input"
+    shutil.copytree(TOOLS_DIR / "Examples" / "MinimalSetup" / "Input", input_dir)
+    ore_xml = input_dir / "ore.xml"
+    tree = ET.parse(ore_xml)
+    ore = tree.getroot()
+    ore.find("./Setup/Parameter[@name='outputPath']").text = "Output"
+    for analytic in ore.findall("./Analytics/Analytic"):
+        active = analytic.find("./Parameter[@name='active']")
+        if active is not None:
+            active.text = "Y" if analytic.get("type") in {"npv", "cashflow"} else "N"
+    tree.write(ore_xml, encoding="utf-8", xml_declaration=True)
+    return ore_xml
+
+
 def test_fingerprint_path_or_resource_changes_when_file_content_changes(tmp_path):
     path = tmp_path / "market.xml"
     path.write_text("<Market><Quote>1</Quote></Market>", encoding="utf-8")
@@ -1358,24 +1374,74 @@ class TestOreSnapshotCli(unittest.TestCase):
             with self.assertRaisesRegex(FileExistsError, "empty Setup/outputPath"):
                 ore_snapshot_cli._run_case(ore_xml, args, artifact_root=root / "artifacts")
 
-    def test_clean_room_domestic_swap_fails_closed_instead_of_reference_success(self):
+    def test_input_only_eur_swap_generates_npv_and_cashflows(self):
+        expected_root = TOOLS_DIR / "Examples" / "MinimalSetup" / "ExpectedOutput"
         with tempfile.TemporaryDirectory() as tmp:
-            case = Path(tmp) / "Rates"
-            input_dir = case / "Input"
-            shutil.copytree(TOOLS_DIR / "Examples" / "MinimalSetup" / "Input", input_dir)
-            ore_xml = input_dir / "ore.xml"
-            tree = ET.parse(ore_xml)
-            root = tree.getroot()
-            root.find("./Setup/Parameter[@name='outputPath']").text = "Output"
-            for analytic in root.findall("./Analytics/Analytic"):
-                active = analytic.find("./Parameter[@name='active']")
-                if active is not None:
-                    active.text = "Y" if analytic.get("type") in {"npv", "cashflow"} else "N"
-            tree.write(ore_xml, encoding="utf-8", xml_declaration=True)
+            root = Path(tmp)
+            ore_xml = _make_clean_room_eur_swap_case(root)
+            artifact_root = root / "Artifacts"
+            with patch(
+                "py_ore_tools.ore_snapshot_cli._find_reference_npv_file",
+                side_effect=AssertionError("input-only swap attempted an ORE NPV lookup"),
+            ), patch(
+                "py_ore_tools.ore_snapshot_cli._find_reference_output_file",
+                side_effect=AssertionError("input-only swap attempted an ORE output lookup"),
+            ), patch(
+                "py_ore_tools.ore_snapshot_cli._copy_native_ore_reports",
+                side_effect=AssertionError("input-only swap attempted to copy native reports"),
+            ):
+                rc = ore_snapshot_cli.main([str(ore_xml), "--output-root", str(artifact_root)])
+            self.assertEqual(rc, 0)
+            output_dir = root / "case" / "Output"
+            for name in ("npv.csv", "flows.csv"):
+                with (output_dir / name).open(newline="", encoding="utf-8") as actual_handle:
+                    actual = list(csv.DictReader(actual_handle))
+                with (expected_root / name).open(newline="", encoding="utf-8") as expected_handle:
+                    expected = list(csv.DictReader(expected_handle))
+                self.assertEqual(len(actual), len(expected), name)
+                expected_fields = list(expected[0])
+                if name == "flows.csv":
+                    self.assertEqual(list(actual[0])[:-2], expected_fields)
+                    self.assertEqual(list(actual[0])[-2:], ["EffectiveFloorVolatility", "EffectiveCapVolatility"])
+                else:
+                    self.assertEqual(list(actual[0]), expected_fields, name)
+                for actual_row, expected_row in zip(actual, expected):
+                    self.assertTrue(set(expected_row).issubset(actual_row), name)
+                    for field in expected_fields:
+                        try:
+                            self.assertLessEqual(abs(float(actual_row[field]) - float(expected_row[field])), 1.0e-6, (name, field))
+                        except ValueError:
+                            self.assertEqual(actual_row[field], expected_row[field], (name, field))
+                    if name == "flows.csv":
+                        self.assertEqual(actual_row["EffectiveFloorVolatility"], "#N/A")
+                        self.assertEqual(actual_row["EffectiveCapVolatility"], "#N/A")
+            summary = json.loads((artifact_root / "case" / "summary.json").read_text(encoding="utf-8"))
+            self.assertEqual(summary["diagnostics"]["engine"], "python_input_only_rates")
+            self.assertEqual(summary["parity_status"], "not_compared")
 
-            with self.assertRaisesRegex(NotImplementedError, "will not use ORE reference outputs"):
-                ore_snapshot_cli.main([str(ore_xml), "--output-root", str(case / "Artifacts")])
-            self.assertFalse((case / "Output").exists())
+    def test_input_only_eur_swap_rejects_unsupported_index(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ore_xml = _make_clean_room_eur_swap_case(root)
+            portfolio_xml = ore_snapshot_cli._resolve_case_portfolio_path(ore_xml)
+            self.assertIsNotNone(portfolio_xml)
+            portfolio = ET.parse(portfolio_xml)
+            index_node = portfolio.getroot().find(".//FloatingLegData/Index")
+            self.assertIsNotNone(index_node)
+            self.assertEqual(index_node.text, "EUR-EURIBOR-6M")
+            index_node.text = "EUR-EURIBOR-3M"
+            portfolio.write(portfolio_xml, encoding="utf-8", xml_declaration=True)
+            with self.assertRaisesRegex(NotImplementedError, "supports EUR-EURIBOR-6M swaps"):
+                ore_snapshot_cli.main([str(ore_xml), "--output-root", str(root / "Artifacts")])
+            self.assertFalse((root / "case" / "Output").exists())
+
+    def test_input_only_eur_swap_rejects_xva_request(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ore_xml = _make_clean_room_eur_swap_case(root)
+            with self.assertRaisesRegex(NotImplementedError, "supports NPV and cashflow pricing only"):
+                ore_snapshot_cli.main([str(ore_xml), "--xva", "--output-root", str(root / "Artifacts")])
+            self.assertFalse((root / "case" / "Output").exists())
 
     def test_preflight_mode_writes_support_summary(self):
         with tempfile.TemporaryDirectory() as tmp:
