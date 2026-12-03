@@ -173,6 +173,45 @@ def _make_clean_room_eur_swap_case(root: Path) -> Path:
     return ore_xml
 
 
+def _make_input_only_mixed_rates_fx_xva_case(root: Path) -> Path:
+    """Copy only the collateral example's inputs and add a same-netting-set FX forward."""
+    examples_root = root / "Examples"
+    case_root = examples_root / "ExposureWithCollateral"
+    input_dir = case_root / "Input"
+    shutil.copytree(TOOLS_DIR / "Examples" / "ExposureWithCollateral" / "Input", input_dir)
+    shutil.copytree(TOOLS_DIR / "Examples" / "Input", examples_root / "Input")
+
+    ore_xml = input_dir / "ore.xml"
+    tree = ET.parse(ore_xml)
+    output_path = tree.getroot().find("./Setup/Parameter[@name='outputPath']")
+    assert output_path is not None
+    output_path.text = "Output/python-only"
+    tree.write(ore_xml, encoding="utf-8", xml_declaration=True)
+
+    portfolio_path = input_dir / "portfolio.xml"
+    portfolio_tree = ET.parse(portfolio_path)
+    portfolio = portfolio_tree.getroot()
+    for swap in portfolio.findall("./Trade"):
+        for trade_actions in list(swap.findall("./TradeActions")):
+            swap.remove(trade_actions)
+    trade = ET.SubElement(portfolio, "Trade", {"id": "GBPUSD_FWD_1Y"})
+    ET.SubElement(trade, "TradeType").text = "FxForward"
+    envelope = ET.SubElement(trade, "Envelope")
+    ET.SubElement(envelope, "CounterParty").text = "CPTY_A"
+    ET.SubElement(envelope, "NettingSetId").text = "CPTY_A"
+    forward = ET.SubElement(trade, "FxForwardData")
+    for name, value in (
+        ("ValueDate", "2017-02-06"),
+        ("BoughtCurrency", "GBP"),
+        ("BoughtAmount", "10000000"),
+        ("SoldCurrency", "USD"),
+        ("SoldAmount", "12850000"),
+    ):
+        ET.SubElement(forward, name).text = value
+    portfolio_tree.write(portfolio_path, encoding="utf-8", xml_declaration=True)
+    return ore_xml
+
+
 def test_fingerprint_path_or_resource_changes_when_file_content_changes(tmp_path):
     path = tmp_path / "market.xml"
     path.write_text("<Market><Quote>1</Quote></Market>", encoding="utf-8")
@@ -355,24 +394,27 @@ class TestOreSnapshotCli(unittest.TestCase):
             self.assertTrue((Path(td) / "Output" / "curves.csv").exists())
             self.assertTrue((Path(td) / "Output" / "calibration.xml").exists())
 
-    def test_cli_python_xva_preflight_builds_missing_runtime_artifacts_before_pricing(self):
+    def test_cli_python_xva_does_not_build_runtime_artifacts_with_native_ore(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             ore_xml = self._write_runtime_artifact_case(
                 root,
                 marketdata="2026-03-08,BMA_SWAP/RATIO/USD/3M/2Y,0.72\n",
             )
-            fake_ore, fake_run = self._install_fake_ore_artifact_builder(root)
             captured = {}
 
             def fake_compute(case_ore_xml, **_kwargs):
                 output_dir = root / "Output"
-                self.assertTrue((output_dir / "curves.csv").exists())
-                self.assertTrue((output_dir / "calibration.xml").exists())
+                self.assertFalse((output_dir / "curves.csv").exists())
+                self.assertFalse((output_dir / "calibration.xml").exists())
                 return self._fake_snapshot_computation(Path(case_ore_xml))
 
-            with patch.object(ore_snapshot_cli, "default_ore_bin", return_value=fake_ore), patch.object(
-                ore_snapshot_cli.subprocess, "run", side_effect=fake_run
+            with patch.object(
+                ore_snapshot_cli, "_ensure_ore_snapshot_runtime_artifacts",
+                side_effect=AssertionError("Python CLI must not construct ORE runtime artifacts"),
+            ), patch.object(
+                ore_snapshot_cli.subprocess, "run",
+                side_effect=AssertionError("Python CLI must not invoke native ORE"),
             ), patch.object(
                 ore_snapshot_cli, "validate_ore_input_snapshot", return_value={}
             ), patch.object(
@@ -398,9 +440,9 @@ class TestOreSnapshotCli(unittest.TestCase):
 
             self.assertEqual(rc, 0)
             self.assertEqual(compute_mock.call_count, 1)
-            self.assertTrue(captured["summary"]["runtime_artifacts"]["constructed"])
-            self.assertIn("missing_curves_csv", ",".join(captured["summary"]["runtime_artifacts"]["initial_errors"]))
-            self.assertIn("missing_lgm_calibration", ",".join(captured["summary"]["runtime_artifacts"]["initial_errors"]))
+            self.assertFalse(captured["summary"]["runtime_artifacts"]["constructed"])
+            self.assertFalse(captured["summary"]["runtime_artifacts"]["native_ore_invoked"])
+            self.assertFalse(captured["summary"]["runtime_artifacts"]["ore_output_artifacts_used"])
 
     def test_runtime_artifact_preflight_fails_sifma_without_bma_ratio_quote(self):
         with tempfile.TemporaryDirectory() as td:
@@ -461,10 +503,13 @@ class TestOreSnapshotCli(unittest.TestCase):
             root = Path(td)
             case_root = root / "GeneratedSifmaCutoff"
             ore_xml, _ = broad_rates_example._write_files(case_root, count_per_type=1)
-            fake_ore, fake_run = self._install_fake_ore_artifact_builder(case_root)
 
-            with patch.object(ore_snapshot_cli, "default_ore_bin", return_value=fake_ore), patch.object(
-                ore_snapshot_cli.subprocess, "run", side_effect=fake_run
+            with patch.object(
+                ore_snapshot_cli, "_ensure_ore_snapshot_runtime_artifacts",
+                side_effect=AssertionError("Python CLI must not construct ORE runtime artifacts"),
+            ), patch.object(
+                ore_snapshot_cli.subprocess, "run",
+                side_effect=AssertionError("Python CLI must not invoke native ORE"),
             ), patch.object(
                 ore_snapshot_cli, "validate_ore_input_snapshot", return_value={}
             ), patch.object(
@@ -489,7 +534,9 @@ class TestOreSnapshotCli(unittest.TestCase):
             self.assertEqual(rc, 0)
             self.assertEqual(compute_mock.call_count, 1)
             self.assertEqual(summary["trade_id"], "IRS_USD_SIFMA_AVG_CUTOFF_0001")
-            self.assertTrue(summary["runtime_artifacts"]["constructed"])
+            self.assertFalse(summary["runtime_artifacts"]["constructed"])
+            self.assertFalse(summary["runtime_artifacts"]["native_ore_invoked"])
+            self.assertFalse(summary["runtime_artifacts"]["ore_output_artifacts_used"])
 
     def test_resolve_case_portfolio_path_uses_setup_portfolio_file(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -1442,6 +1489,89 @@ class TestOreSnapshotCli(unittest.TestCase):
             with self.assertRaisesRegex(NotImplementedError, "supports NPV and cashflow pricing only"):
                 ore_snapshot_cli.main([str(ore_xml), "--xva", "--output-root", str(root / "Artifacts")])
             self.assertFalse((root / "case" / "Output").exists())
+
+    def test_python_mixed_rates_fx_xva_is_input_only_and_fails_closed_without_baseline(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ore_xml = _make_input_only_mixed_rates_fx_xva_case(root)
+            setup_output = root / "Examples" / "ExposureWithCollateral" / "Output" / "python-only"
+            artifact_root = root / "Artifacts"
+
+            # The disposable case contains copied Input directories only. Make
+            # every output or native-ORE escape hatch fail immediately so this
+            # test guards the regular CLI, not just a helper's metadata.
+            with patch(
+                "py_ore_tools.ore_snapshot_cli._ensure_ore_snapshot_runtime_artifacts",
+                side_effect=AssertionError("Python XVA attempted to create native ORE artifacts"),
+            ), patch(
+                "py_ore_tools.ore_snapshot_cli.ore_snapshot_mod.calibrate_lgm_params_via_ore",
+                side_effect=AssertionError("Python XVA attempted ORE calibration"),
+            ), patch(
+                "py_ore_tools.ore_snapshot_cli._find_reference_output_file",
+                side_effect=AssertionError("Python XVA attempted to read ORE reference reports"),
+            ), patch(
+                "py_ore_tools.ore_snapshot_cli._copy_native_ore_reports",
+                side_effect=AssertionError("Python XVA attempted to copy ORE reports"),
+            ):
+                rc = ore_snapshot_cli.main(
+                    [
+                        str(ore_xml),
+                        "--price",
+                        "--xva",
+                        "--paths",
+                        "16",
+                        "--seed",
+                        "42",
+                        "--engine",
+                        "python",
+                        "--output-root",
+                        str(artifact_root),
+                    ]
+                )
+
+            self.assertEqual(rc, 1, "uncompared XVA must not be reported as a parity pass")
+            self.assertFalse(setup_output.exists(), "Python CLI must not create ORE's configured output tree")
+            summary_path = artifact_root / "ore" / "summary.json"
+            if not summary_path.is_file():
+                summary_path = artifact_root / "ExposureWithCollateral" / "summary.json"
+            summary = json.loads(summary_path.read_text(encoding="utf-8"))
+            self.assertIsNone(summary["pass_all"])
+            self.assertEqual(summary["parity_status"], "not_compared")
+            self.assertTrue(summary["diagnostics"]["parity_not_compared"])
+            self.assertFalse(summary["diagnostics"]["ore_output_artifacts_used_by_runtime"])
+            self.assertFalse(summary["runtime_artifacts"]["native_ore_invoked"])
+            self.assertIsNone(summary["pricing"]["ore_t0_npv"])
+            self.assertIsNone(summary["xva"]["ore_cva"])
+            self.assertEqual(
+                set(summary["diagnostics"]["python_trade_t0_npv_base"]),
+                {"Swap_1", "Swap_2", "Swap_3", "GBPUSD_FWD_1Y"},
+            )
+            self.assertLess(summary["diagnostics"]["pv_total_trade_cube_abs_diff"], 1.0e-6)
+
+    def test_python_portfolio_xva_rejects_unmodeled_break_actions(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ore_xml = _make_input_only_mixed_rates_fx_xva_case(root)
+            portfolio_path = ore_snapshot_cli._resolve_case_portfolio_path(ore_xml)
+            self.assertIsNotNone(portfolio_path)
+            tree = ET.parse(portfolio_path)
+            swap = tree.getroot().find("./Trade[@id='Swap_1']")
+            self.assertIsNotNone(swap)
+            actions = ET.SubElement(swap, "TradeActions")
+            action = ET.SubElement(actions, "TradeAction")
+            ET.SubElement(action, "Type").text = "Break"
+            tree.write(portfolio_path, encoding="utf-8", xml_declaration=True)
+            args = ore_snapshot_cli.build_parser().parse_args(
+                [
+                    str(ore_xml),
+                    "--xva",
+                    "--engine",
+                    "python",
+                    "--skip-input-validation",
+                ]
+            )
+            with self.assertRaisesRegex(NotImplementedError, "does not support Break trade actions: Swap_1"):
+                ore_snapshot_cli._run_case(ore_xml, args, artifact_root=root / "Artifacts")
 
     def test_preflight_mode_writes_support_summary(self):
         with tempfile.TemporaryDirectory() as tmp:

@@ -1257,7 +1257,12 @@ class PythonLgmAdapter:
                         pv_total_native += float(np.mean(capfloor_pv))
                         capfloor_pv_accounted = True
             if not capfloor_pv_accounted:
-                if use_flow_amounts_t0 and spec.kind == "IRS" and spec.legs is not None:
+                if (
+                    use_flow_amounts_t0
+                    and spec.kind == "IRS"
+                    and spec.legs is not None
+                    and spec.ccy.upper() == inputs.model_ccy.upper()
+                ):
                     p_disc = inputs.discount_curves[spec.ccy]
                     anchored = _price_irs_t0_from_flow_amounts(spec.legs, p_disc)
                     pv_total_native += anchored if anchored is not None else float(np.mean(vals[valuation_idx[0], :]))
@@ -7171,7 +7176,12 @@ class PythonLgmAdapter:
                 v = npv_by_trade.get(spec.trade.trade_id)
                 if v is None:
                     continue
-                if use_flow_amounts_t0 and spec.kind == "IRS" and spec.legs is not None:
+                if (
+                    use_flow_amounts_t0
+                    and spec.kind == "IRS"
+                    and spec.legs is not None
+                    and spec.ccy.upper() == inputs.model_ccy.upper()
+                ):
                     p_disc = inputs.discount_curves[spec.ccy]
                     anchored = _price_irs_t0_from_flow_amounts(spec.legs, p_disc)
                     if anchored is not None:

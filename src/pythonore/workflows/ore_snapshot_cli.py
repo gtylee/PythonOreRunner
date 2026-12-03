@@ -6631,9 +6631,24 @@ def _compute_portfolio_xva_case(
     seed: int,
     rng_mode: str,
     xva_mode: str,
+    lgm_param_source: str = "auto",
+    use_reference_artifacts: bool = True,
 ) -> SnapshotComputation:
     ore_xml_path = ore_xml.resolve()
     portfolio_root, trade_ids, counterparty, netting_set_id = _portfolio_trade_context(ore_xml_path)
+    unsupported_break_trade_ids = sorted(
+        str(trade.attrib.get("id", ""))
+        for trade in portfolio_root.findall("./Trade")
+        if any(
+            (action.findtext("./Type") or "").strip().lower() == "break"
+            for action in trade.findall("./TradeActions/TradeAction")
+        )
+    )
+    if unsupported_break_trade_ids:
+        raise NotImplementedError(
+            "Python portfolio XVA does not support Break trade actions: "
+            + ", ".join(unsupported_break_trade_ids)
+        )
     portfolio_summary = _portfolio_trade_summary(ore_xml_path)
     netting_set_ids = list(portfolio_summary.get("netting_sets", []))
     counterparties = list(portfolio_summary.get("counterparties", []))
@@ -6642,8 +6657,17 @@ def _compute_portfolio_xva_case(
     effective_paths = int(paths) if paths is not None else int(getattr(snapshot.config, "num_paths", 500) or 500)
     config_params = dict(snapshot.config.params)
     config_params["python.lgm_rng_mode"] = str(rng_mode)
-    config_params["python.use_ore_flow_amounts_t0"] = "Y" if str(xva_mode).strip().lower() == "ore" else "N"
+    # Portfolio XVA's t0 PV comes from the same Python-valued trade paths as
+    # the exposure cube. Replaying local-currency cashflows here can mix
+    # currencies in ``pv_total`` and can depend on ORE report data.
+    config_params["python.use_ore_flow_amounts_t0"] = "N"
     config_params["python.strict_ore_inputs"] = "Y"
+    config_params["python.use_ore_output_curves"] = "N"
+    config_params["python.use_ore_output_lgm_params"] = "N"
+    source = str(lgm_param_source or "auto").strip().lower()
+    if source in {"ore", "runtime_calibration", "calibration_xml"}:
+        raise NotImplementedError("Python portfolio XVA cannot use ORE calibration output at runtime")
+    config_params["python.lgm_param_source"] = "python" if source == "auto" else source
     runtime = snapshot.config.runtime
     if runtime is not None:
         simulation = runtime.simulation
@@ -6657,8 +6681,16 @@ def _compute_portfolio_xva_case(
             runtime=runtime,
         ),
     )
-    engine = XVAEngine.python_lgm_default(fallback_to_swig=True)
+    engine = XVAEngine.python_lgm_default(fallback_to_swig=False)
     result = engine.create_session(snapshot).run(return_cubes=True)
+    npv_cube = result.cubes.get("npv_cube")
+    npv_cube_payload = getattr(npv_cube, "payload", {}) if npv_cube is not None else {}
+    per_trade_t0_npv = {
+        str(trade_id): float(payload["npv_mean"][0])
+        for trade_id, payload in dict(npv_cube_payload or {}).items()
+        if payload.get("npv_mean")
+    }
+    cube_t0_npv_total = float(sum(per_trade_t0_npv.values()))
     netting_profiles = {
         ns: dict(result.exposure_profiles_by_netting_set.get(ns) or {})
         for ns in netting_set_ids
@@ -6673,15 +6705,20 @@ def _compute_portfolio_xva_case(
     py_epe = [float(x) for x in portfolio_profile.get("closeout_epe", [])]
     py_ene = [float(x) for x in portfolio_profile.get("closeout_ene", [])]
     py_pfe = [float(x) for x in portfolio_profile.get("pfe", [])]
-    npv_csv = _find_reference_output_file(ore_xml, "npv.csv")
-    xva_csv = _find_reference_output_file(ore_xml, "xva.csv")
+    # The Python engine must produce values only from input files. ORE output
+    # files are useful to the compare engine as references, but are never
+    # runtime inputs to the Python calculation.
+    npv_csv = _find_reference_output_file(ore_xml, "npv.csv") if use_reference_artifacts else None
+    xva_csv = _find_reference_output_file(ore_xml, "xva.csv") if use_reference_artifacts else None
     ore_npv = _load_portfolio_npv_summary(npv_csv, None) if npv_csv is not None else None
     ore_xva = _load_portfolio_xva_summary(xva_csv, None) if xva_csv is not None else None
     pricing = {
         "trade_type": "Portfolio",
         "py_t0_npv": float(result.pv_total),
-        "ore_t0_npv": float((ore_npv or {}).get("npv", result.pv_total)),
-        "t0_npv_abs_diff": abs(float(result.pv_total) - float((ore_npv or {}).get("npv", result.pv_total))),
+        "ore_t0_npv": float(ore_npv["npv"]) if ore_npv is not None else None,
+        "t0_npv_abs_diff": (
+            abs(float(result.pv_total) - float(ore_npv["npv"])) if ore_npv is not None else None
+        ),
         "report_ccy": str(snapshot.config.base_currency).upper(),
         "currency": str(snapshot.config.base_currency).upper(),
         "leg_source": "portfolio",
@@ -6689,32 +6726,50 @@ def _compute_portfolio_xva_case(
         "portfolio_netting_set_count": len(netting_set_ids),
     }
     xva_summary = {
-        "ore_cva": float((ore_xva or {}).get("cva", result.xva_by_metric.get("CVA", 0.0))),
+        "ore_cva": float(ore_xva["cva"]) if ore_xva is not None and "cva" in ore_xva else None,
         "py_cva": float(result.xva_by_metric.get("CVA", 0.0)),
-        "cva_rel_diff": _safe_rel_diff(float(result.xva_by_metric.get("CVA", 0.0)), float((ore_xva or {}).get("cva", result.xva_by_metric.get("CVA", 0.0)))),
-        "ore_dva": float((ore_xva or {}).get("dva", result.xva_by_metric.get("DVA", 0.0))),
+        "cva_rel_diff": (
+            _safe_rel_diff(float(result.xva_by_metric.get("CVA", 0.0)), float(ore_xva["cva"]))
+            if ore_xva is not None and "cva" in ore_xva else None
+        ),
+        "ore_dva": float(ore_xva["dva"]) if ore_xva is not None and "dva" in ore_xva else None,
         "py_dva": float(result.xva_by_metric.get("DVA", 0.0)),
-        "dva_rel_diff": _safe_rel_diff(float(result.xva_by_metric.get("DVA", 0.0)), float((ore_xva or {}).get("dva", result.xva_by_metric.get("DVA", 0.0)))),
-        "ore_fba": float((ore_xva or {}).get("fba", result.xva_by_metric.get("FBA", 0.0))),
+        "dva_rel_diff": (
+            _safe_rel_diff(float(result.xva_by_metric.get("DVA", 0.0)), float(ore_xva["dva"]))
+            if ore_xva is not None and "dva" in ore_xva else None
+        ),
+        "ore_fba": float(ore_xva["fba"]) if ore_xva is not None and "fba" in ore_xva else None,
         "py_fba": float(result.xva_by_metric.get("FBA", 0.0)),
-        "fba_rel_diff": _safe_rel_diff(float(result.xva_by_metric.get("FBA", 0.0)), float((ore_xva or {}).get("fba", result.xva_by_metric.get("FBA", 0.0)))),
-        "ore_fca": float((ore_xva or {}).get("fca", result.xva_by_metric.get("FCA", 0.0))),
+        "fba_rel_diff": (
+            _safe_rel_diff(float(result.xva_by_metric.get("FBA", 0.0)), float(ore_xva["fba"]))
+            if ore_xva is not None and "fba" in ore_xva else None
+        ),
+        "ore_fca": float(ore_xva["fca"]) if ore_xva is not None and "fca" in ore_xva else None,
         "py_fca": float(result.xva_by_metric.get("FCA", 0.0)),
-        "fca_rel_diff": _safe_rel_diff(float(result.xva_by_metric.get("FCA", 0.0)), float((ore_xva or {}).get("fca", result.xva_by_metric.get("FCA", 0.0)))),
+        "fca_rel_diff": (
+            _safe_rel_diff(float(result.xva_by_metric.get("FCA", 0.0)), float(ore_xva["fca"]))
+            if ore_xva is not None and "fca" in ore_xva else None
+        ),
         "py_fva": float(result.xva_by_metric.get("FVA", 0.0)),
         "own_credit_source": "portfolio_runtime",
-        "ore_basel_epe": float(portfolio_profile.get("basel_epe", 0.0) or 0.0),
-        "ore_basel_eepe": float(portfolio_profile.get("basel_eepe", 0.0) or 0.0),
+        "ore_basel_epe": (
+            float(ore_xva["basel_epe"]) if ore_xva is not None and "basel_epe" in ore_xva else None
+        ),
+        "ore_basel_eepe": (
+            float(ore_xva["basel_eepe"]) if ore_xva is not None and "basel_eepe" in ore_xva else None
+        ),
         "py_basel_epe": float(portfolio_profile.get("basel_epe", 0.0) or 0.0),
         "py_basel_eepe": float(portfolio_profile.get("basel_eepe", 0.0) or 0.0),
     }
     parity = {
-        "parity_ready": True,
+        "parity_ready": npv_csv is not None and xva_csv is not None,
         "summary": {
             "requested_xva_metrics": list(result.xva_by_metric.keys()),
             "portfolio_mode": True,
             "portfolio_trade_count": len(trade_ids),
             "portfolio_netting_set_count": len(netting_set_ids),
+            "reference_npv_available": npv_csv is not None,
+            "reference_xva_available": xva_csv is not None,
         },
     }
     diagnostics = {
@@ -6727,6 +6782,11 @@ def _compute_portfolio_xva_case(
         "portfolio_counterparty_count": len(counterparties),
         "portfolio_paths": effective_paths,
         "xva_mode": str(xva_mode).strip().lower(),
+        "python_trade_t0_npv_base": per_trade_t0_npv,
+        "python_trade_t0_npv_base_sum": cube_t0_npv_total,
+        "pv_total_trade_cube_abs_diff": abs(float(result.pv_total) - cube_t0_npv_total),
+        "parity_not_compared": npv_csv is None or xva_csv is None,
+        "ore_output_artifacts_used_by_runtime": False,
         "portfolio_trade_ids_by_netting_set": portfolio_summary.get("trade_ids_by_netting_set", {}),
     }
     return SnapshotComputation(
@@ -9005,6 +9065,23 @@ def _run_case(
     case_summary["input_validation"] = validation
     output_dir = _resolve_case_output_dir(ore_xml)
     input_ore_root = ET.parse(ore_xml).getroot()
+    runtime_lgm_source = str(getattr(args, "lgm_param_source", "auto") or "auto").strip().lower()
+    if engine != "ore" and (modes.xva or modes.sensi):
+        if runtime_lgm_source in {"ore", "runtime_calibration", "calibration_xml", "provided"}:
+            raise NotImplementedError(
+                "PythonORE runtime accepts only XML or Python-calibrated LGM parameters; "
+                "ORE calibration output is not a runtime input"
+            )
+        if runtime_lgm_source == "auto":
+            runtime_lgm_source = "python"
+    if engine != "ore" and modes.xva:
+        sifma_ccys = _case_uses_sifma_or_bma(ore_xml)
+        missing_bma = sorted(ccy for ccy in sifma_ccys if not _market_data_contains_bma_ratio(ore_xml, ccy))
+        if missing_bma:
+            raise RuntimeError(
+                "SIFMA/BMA trades require BMA ratio market quotes; refusing to construct proxy curves. "
+                + ", ".join(f"missing_bma_ratio_curve:{ccy}-SIFMA" for ccy in missing_bma)
+            )
     input_only_fx = first_trade_type == "FxForward" and (
         not (output_dir / _configured_analytic_output_filename(input_ore_root, "curves", "curves.csv")).exists()
         or not (output_dir / _configured_analytic_output_filename(input_ore_root, "npv", "npv.csv")).exists()
@@ -9047,29 +9124,13 @@ def _run_case(
             input_only_rates_swap = True
     runtime_artifacts: dict[str, Any] | None = None
     if engine != "ore" and (modes.xva or modes.sensi):
-        require_lgm = str(getattr(args, "lgm_param_source", "auto")).strip().lower() not in {
-            "simulation_xml",
-            "provided",
+        runtime_artifacts = {
+            "constructed": False,
+            "source": "xml_and_market_inputs",
+            "native_ore_invoked": False,
+            "ore_output_artifacts_used": False,
         }
-        try:
-            runtime_artifacts = _ensure_ore_snapshot_runtime_artifacts(
-                ore_xml,
-                model_ccy=_ore_snapshot_model_ccy(ore_xml),
-                require_lgm_calibration=require_lgm,
-            )
-            case_summary["runtime_artifacts"] = {
-                "curves_csv": str(runtime_artifacts["curves_csv"]),
-                "calibration_xml": str(runtime_artifacts["calibration_xml"]),
-                "constructed": bool(runtime_artifacts.get("constructed", False)),
-                "initial_errors": list(runtime_artifacts.get("initial_errors", ())),
-            }
-        except Exception as exc:
-            if engine == "python":
-                raise
-            case_summary["runtime_artifacts"] = {
-                "constructed": False,
-                "error": str(exc),
-            }
+        case_summary["runtime_artifacts"] = runtime_artifacts
 
     if modes.xva:
         try:
@@ -9085,6 +9146,8 @@ def _run_case(
                     seed=args.seed,
                     rng_mode=args.rng,
                     xva_mode=args.xva_mode,
+                    lgm_param_source=runtime_lgm_source,
+                    use_reference_artifacts=(engine == "compare"),
                 )
             elif first_trade_type == "FxOption":
                 base_summary = _compute_fx_option_snapshot_case(
@@ -9141,7 +9204,7 @@ def _run_case(
                     own_hazard=args.own_hazard,
                     own_recovery=args.own_recovery,
                     xva_mode=args.xva_mode,
-                    lgm_param_source=args.lgm_param_source,
+                    lgm_param_source=runtime_lgm_source,
                 )
         except Exception as exc:
             if engine == "python":
@@ -9287,7 +9350,7 @@ def _run_case(
                 metric=args.sensi_metric,
                 netting_set=args.netting_set,
                 top=args.top,
-                lgm_param_source=args.lgm_param_source,
+                lgm_param_source=runtime_lgm_source,
                 progress_callback=None if sensi_progress is None else sensi_progress.update,
             )
         except Exception as exc:
@@ -9352,30 +9415,33 @@ def _run_case(
         "pricing": (
             None
             if (case_summary.get("diagnostics") or {}).get("input_only")
+            or (case_summary.get("diagnostics") or {}).get("parity_not_compared")
             else True if (not modes.price or pricing_diff is None) else pricing_diff <= args.max_npv_abs_diff
         ),
         "xva_cva": (
             True
-            if (not modes.xva or "CVA" not in requested_xva_metrics or cva_diff is None)
-            else cva_diff <= args.max_cva_rel
+            if (not modes.xva or "CVA" not in requested_xva_metrics)
+            else None if cva_diff is None else cva_diff <= args.max_cva_rel
         ),
         "xva_dva": (
             True
-            if (not modes.xva or "DVA" not in requested_xva_metrics or dva_diff is None)
-            else dva_diff <= args.max_dva_rel
+            if (not modes.xva or "DVA" not in requested_xva_metrics)
+            else None if dva_diff is None else dva_diff <= args.max_dva_rel
         ),
         "xva_fba": (
             True
-            if (not modes.xva or "FVA" not in requested_xva_metrics or fba_diff is None)
-            else fba_diff <= args.max_fba_rel
+            if (not modes.xva or "FVA" not in requested_xva_metrics)
+            else None if fba_diff is None else fba_diff <= args.max_fba_rel
         ),
         "xva_fca": (
             True
-            if (not modes.xva or "FVA" not in requested_xva_metrics or fca_diff is None)
-            else fca_diff <= args.max_fca_rel
+            if (not modes.xva or "FVA" not in requested_xva_metrics)
+            else None if fca_diff is None else fca_diff <= args.max_fca_rel
         ),
     }
-    if (case_summary.get("diagnostics") or {}).get("input_only"):
+    if (case_summary.get("diagnostics") or {}).get("input_only") or (
+        case_summary.get("diagnostics") or {}
+    ).get("parity_not_compared"):
         case_summary["pass_all"] = None
         case_summary["parity_status"] = "not_compared"
     else:
@@ -9389,7 +9455,10 @@ def _run_case(
         if (case_summary.get("diagnostics") or {}).get("engine") == "python_input_only_rates":
             case_summary["generated_cashflow_output"] = str(_write_input_only_swap_flows(ore_xml, case_out_dir))
         _write_json(case_out_dir / "summary.json", case_summary)
-    else:
+    elif not (
+        engine == "python"
+        or (case_summary.get("diagnostics") or {}).get("parity_not_compared")
+    ):
         _copy_native_ore_reports(ore_xml, case_out_dir)
     if not args.ore_output_only:
         _write_json(case_out_dir / "summary.json", case_summary)
@@ -9412,24 +9481,33 @@ def _render_terminal_case_summary(case_summary: dict[str, Any]) -> str:
     ]
     pricing = case_summary.get("pricing")
     if pricing:
-        if "py_t0_npv" in pricing and "t0_npv_abs_diff" in pricing:
+        if "py_t0_npv" in pricing and pricing.get("t0_npv_abs_diff") is not None:
             lines.append(
                 "pricing "
                 f"py_t0_npv={pricing['py_t0_npv']:.6f} "
                 f"ore_t0_npv={pricing['ore_t0_npv']:.6f} "
                 f"abs_diff={pricing['t0_npv_abs_diff']:.6f}"
             )
-        else:
+        elif pricing.get("ore_t0_npv") is not None:
             lines.append(f"pricing ore_t0_npv={pricing['ore_t0_npv']:.6f} reference_only=true")
+        elif pricing.get("py_t0_npv") is not None:
+            lines.append(f"pricing py_t0_npv={pricing['py_t0_npv']:.6f} parity=not_compared")
     xva = case_summary.get("xva")
     if xva:
-        lines.append(
-            "xva "
-            f"cva_rel={xva['cva_rel_diff']:.2%} "
-            f"dva_rel={xva['dva_rel_diff']:.2%} "
-            f"fba_rel={xva['fba_rel_diff']:.2%} "
-            f"fca_rel={xva['fca_rel_diff']:.2%}"
-        )
+        if xva.get("cva_rel_diff") is None:
+            lines.append(f"xva py_cva={xva.get('py_cva', 0.0):.2f} parity=not_compared")
+        else:
+            def _format_rel_diff(key: str) -> str:
+                value = xva.get(key)
+                return "n/a" if value is None else f"{float(value):.2%}"
+
+            lines.append(
+                "xva "
+                f"cva_rel={_format_rel_diff('cva_rel_diff')} "
+                f"dva_rel={_format_rel_diff('dva_rel_diff')} "
+                f"fba_rel={_format_rel_diff('fba_rel_diff')} "
+                f"fca_rel={_format_rel_diff('fca_rel_diff')}"
+            )
     sensi = case_summary.get("sensitivity")
     if sensi:
         lines.append(
