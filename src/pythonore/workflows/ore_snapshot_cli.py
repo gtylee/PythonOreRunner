@@ -8823,7 +8823,14 @@ def _run_case(
             (ref_dir / _configured_analytic_output_filename(input_ore_root, "npv", "npv.csv")).is_file()
             for ref_dir in _reference_output_dirs(ore_xml)
         )
-        if not configured_npv.exists() and not available_reference_npv and engine != "ore":
+        if (
+            modes.price
+            and not modes.xva
+            and not modes.sensi
+            and not configured_npv.exists()
+            and not available_reference_npv
+            and engine != "ore"
+        ):
             raise NotImplementedError(
                 "input-only domestic swap pricing and cashflow report generation are not supported yet; "
                 "the clean-room runner will not use ORE reference outputs as substitutes"
