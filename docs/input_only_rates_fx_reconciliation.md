@@ -1,9 +1,9 @@
 # Input-only rates/FX reconciliation
 
-Status: diagnostic only. The no-collateral rates/FX case now has close XVA
-aggregate agreement, but exposure and valuation parity are not accepted. The
-active-collateral / MPOR case remains gated because the Python ORE Sobol process
-grid cannot yet represent its extended closeout grid.
+Status: diagnostic only. The no-collateral rates/FX case has close aggregate XVA
+agreement, but exposure and valuation parity are not accepted. The active CSA
+MPOR process grid is now aligned with ORE; path-level closeout marks still have
+material valuation residuals, so active-CSA parity is not accepted.
 
 ## Clean-room case and command
 
@@ -97,20 +97,25 @@ also has one report-field difference at t0: ORE's `ExpectedCollateral` equals
 its €2,196,799.75 EPE while Python reports zero; both report zero on later
 sampled dates. This needs a separate report-convention check.
 
-I also prepared fresh, separate input trees using `netting_mpor.xml`, where
-`ActiveCSAFlag=true` and MPOR is two weeks. The Python CLI failed closed before
-producing a report:
+For `netting_mpor.xml`, `ActiveCSAFlag=true` and MPOR is two weeks. Python now
+uses ORE's calendar advance (`2W`, Following) for closeout dates. The process
+grid contains the 291 valuation dates plus calendar closeout dates, for 308
+points total. This matches ORE source: its sticky-date AMC path generator
+builds its state path on the union of valuation and closeout dates, while the
+cube reports 290 post-asof valuation dates. The previous 291-point count was
+only the reporting grid; it omitted closeout dates.
 
-```text
-Multi-factor ORE Sobol simulation requires the Python valuation grid to match
-the configured ORE process grid
-```
-
-Python had 291 valuation dates while the closeout/process grid required a
-larger grid (581 points). Native ORE then ran successfully from its independent
-copy and built its 4 x 290 x 1024 cube in 39.58 seconds. There is no active-CSA
-Python report to compare yet. Do not treat the primary no-CSA case as collateral
-acceptance.
+An independent 8-path ORE baseline ran with the same seed, active CSA,
+`CloseOutLag=2W`, `MporMode=StickyDate`, and `calculationType=NoLag` (ORE requires
+NoLag when active CSA and a simulation closeout grid are configured). The
+Python input-only CLI completed on 308 points. Comparing Python path marks at
+mapped closeout indices to ORE rawcube depth 1 showed very high correlations
+but material level differences. At 2016-02-19, correlations were 1.000 for
+Swap_1, 1.000 for Swap_2, 1.000 for Swap_3 and 1.000 for the FX forward; mean
+Python-minus-ORE residuals were respectively -€29,760, +€24,989, +€84,803 and
+-€12,142. On 2017-01-20, residuals were -€33,928, +€38,753, -€60,503 and
+-€8,865. These eight-path checks confirm path ordering and date mapping, not
+closeout value parity. Active-CSA XVA remains diagnostic only.
 
 ## Verification
 
@@ -128,23 +133,22 @@ PYTHONPATH=src /private/tmp/pythonore-venv/bin/python -m pytest -q \
 
 Result: 11 passed, 72 subtests passed. The two fresh 1,024-path CLI comparisons
 used seed 42 and `ore_sobol_bridge`; one was the ordinary no-CSA diagnostic, and
-the second used an active two-week MPOR CSA and stopped at the documented grid
-gate. This is a focused regression run, not the full repository test suite.
+the active-CSA follow-up used a separate 8-path ORE/Python pair. This is a
+focused regression run, not the full repository test suite.
 
 I also ran the full `test_runtime_native_workflow.py`,
 `test_irs_xva_utils.py`, `test_lgm_input_only_calibration_curve_parity.py`, and the
-input-only CLI regression together. The feature worktree had 114 passed, 10
+input-only CLI regression together. The feature worktree had 116 passed, 10
 failed, 19 skipped and 72 subtests passed. The same command at clean base
 `534e8549c` had 109 passed, the same 10 failures, 19 skipped and 69 subtests
-passed. No failure was introduced by this pass. The existing failures cover
+passed. This pass adds two MPOR grid tests; no failure was introduced. The existing failures cover
 synthetic shared-FX test fixtures, unavailable model states / simulation XML in
 tests, and Torch/runtime cases outside this reconciliation change.
 
 ## Remaining work
 
-1. Extend the Python full-factor ORE Sobol simulator to consume the same process
-   grid and map valuation and closeout dates onto it; add an active-CSA/MPOR
-   clean-room regression before claiming collateral support.
+1. Reconcile Python and ORE active-CSA closeout marks before claiming collateral
+   support; the process-date union now matches, but path mark levels still differ.
 2. Reconcile the remaining swap pricing/cube differences, especially Swap_3's
    ORE t0 cube-versus-pricing wedge and its €61,570 maximum EPE residual.
 3. Reduce the measurable USD/EUR scenario-path difference and quantify paired

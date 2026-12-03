@@ -73,6 +73,7 @@ from pythonore.domain.dataclasses import (
 from pythonore.mapping.mapper import (
     MappedInputs,
     _default_index_for_ccy,
+    _apply_mpor_to_simulation_xml,
     _resolve_mpor_config,
     build_input_parameters,
     map_snapshot,
@@ -3018,8 +3019,28 @@ class PythonLgmAdapter:
         if valuation_times.size < 2:
             valuation_times = np.array([0.0, max(float(snapshot.config.horizon_years), 1.0)], dtype=float)
 
-        closeout_times = _build_sticky_closeout_times(valuation_times, mpor.mpor_years)
-        observation_closeout_times = _build_sticky_closeout_times(observation_times, mpor.mpor_years)
+        if self._is_ore_case_snapshot(snapshot) and mpor.closeout_lag_period:
+            closeout_times = _build_ore_calendar_closeout_times(
+                valuation_times,
+                observation_dates,
+                self._normalized_asof(snapshot),
+                mpor.closeout_lag_period,
+                mpor.mpor_years,
+                xml.get("simulation.xml", ""),
+                self._irs_utils,
+            )
+            observation_closeout_times = _build_ore_calendar_closeout_times(
+                observation_times,
+                observation_dates,
+                self._normalized_asof(snapshot),
+                mpor.closeout_lag_period,
+                mpor.mpor_years,
+                xml.get("simulation.xml", ""),
+                self._irs_utils,
+            )
+        else:
+            closeout_times = _build_sticky_closeout_times(valuation_times, mpor.mpor_years)
+            observation_closeout_times = _build_sticky_closeout_times(observation_times, mpor.mpor_years)
         times = np.asarray(
             sorted(set(float(x) for x in np.concatenate((valuation_times, closeout_times)))),
             dtype=float,
@@ -4021,6 +4042,13 @@ class PythonLgmAdapter:
     def _ore_sobol_mandatory_times(self, snapshot: XVASnapshot) -> np.ndarray:
         """Recreate ORE's simulation and close-out dates in model year units."""
         sim_xml = snapshot.config.xml_buffers.get("simulation.xml", "")
+        # ORE's AMC path grid is the union of valuation and MPOR close-out
+        # dates. The loader keeps simulation.xml input-only and does not bake
+        # the CSA-derived lag into the source XML, so reproduce that mapping
+        # here before constructing the Sobol dimensions.
+        mpor = _resolve_mpor_config(snapshot, dict(snapshot.config.xml_buffers))
+        if mpor.enabled:
+            sim_xml = _apply_mpor_to_simulation_xml(sim_xml, mpor)
         try:
             params = ET.fromstring(sim_xml).find("./Parameters") if sim_xml else None
         except ET.ParseError as exc:
@@ -8743,6 +8771,69 @@ def _build_sticky_closeout_times(times: np.ndarray, mpor_years: float) -> np.nda
     if mpor <= 1.0e-15:
         return t.copy()
     return np.minimum(t + mpor, float(t[-1]))
+
+
+def _build_ore_calendar_closeout_times(
+    times: np.ndarray,
+    dates: Sequence[str],
+    asof: str,
+    period_text: str,
+    mpor_years: float,
+    simulation_xml: str,
+    irs_utils: Any,
+) -> np.ndarray:
+    """Map sticky MPOR closeout dates using ORE's configured calendar rule."""
+    t = np.asarray(times, dtype=float)
+    if t.size == 0:
+        return t.copy()
+    if not period_text:
+        return _build_sticky_closeout_times(t, mpor_years)
+    if len(dates) != t.size:
+        raise EngineRunError("MPOR calendar mapping requires one ORE date per valuation time")
+    ql = irs_utils.ql
+    if ql is None:
+        raise EngineRunError("QuantLib is required to apply ORE calendar-based MPOR dates")
+    match = re.fullmatch(r"\s*(\d+)\s*([DWMY])\s*", str(period_text).upper())
+    if match is None:
+        raise EngineRunError(f"Unsupported ORE MPOR period '{period_text}'")
+    amount = int(match.group(1))
+    unit = {"D": ql.Days, "W": ql.Weeks, "M": ql.Months, "Y": ql.Years}[match.group(2)]
+    try:
+        sim_root = ET.fromstring(simulation_xml) if simulation_xml else None
+        params = sim_root.find("./Parameters") if sim_root is not None else None
+        calendar_text = (params.findtext("./Calendar") if params is not None else "") or "TARGET"
+        names = [part.strip() for part in calendar_text.split(",") if part.strip()]
+        calendar_map = {
+            "EUR": lambda: ql.TARGET(),
+            "TARGET": lambda: ql.TARGET(),
+            "USD": lambda: ql.UnitedStates(ql.UnitedStates.Settlement),
+            "US": lambda: ql.UnitedStates(ql.UnitedStates.Settlement),
+            "GBP": lambda: ql.UnitedKingdom(ql.UnitedKingdom.Settlement),
+            "GB": lambda: ql.UnitedKingdom(ql.UnitedKingdom.Settlement),
+            "CHF": lambda: ql.Switzerland(),
+            "JPY": lambda: ql.Japan(),
+        }
+        calendars = [calendar_map[name.upper()]() for name in names]
+        if not calendars:
+            calendars = [ql.TARGET()]
+        grid_calendar = calendars[0]
+        for cal in calendars[1:]:
+            grid_calendar = ql.JointCalendar(grid_calendar, cal)
+        day_counter = (params.findtext("./DayCounter") if params is not None else "") or "ActualActual(ISDA)"
+        asof_date = irs_utils._parse_yyyymmdd(_normalize_asof_date(asof))
+        ql_period = ql.Period(amount, unit)
+        closeout_dates = []
+        for iso_date in dates:
+            py_date = irs_utils._parse_yyyymmdd(str(iso_date).replace("-", ""))
+            ql_date = irs_utils._ql_date_from_py(py_date)
+            closeout = grid_calendar.adjust(ql_date + ql_period, ql.Following) if match.group(2) == "D" else grid_calendar.advance(ql_date, ql_period, ql.Following, False)
+            closeout_py = date(int(closeout.year()), int(closeout.month()), int(closeout.dayOfMonth()))
+            closeout_dates.append(irs_utils._time_from_dates(asof_date, closeout_py, day_counter))
+        return np.asarray(closeout_dates, dtype=float)
+    except EngineRunError:
+        raise
+    except Exception as exc:
+        raise EngineRunError(f"Failed to construct ORE calendar MPOR dates: {exc}") from exc
 
 
 def _parse_zero_quote_time(token: str, asof_date: str | None, day_counter: str = "A365F") -> float | None:

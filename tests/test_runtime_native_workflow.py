@@ -4113,6 +4113,77 @@ def test_native_observation_grid_honors_configured_day_counter():
     np.testing.assert_allclose(times, [0.0, 31.0 / 365.0, 60.0 / 365.0])
 
 
+def test_mpor_closeout_times_follow_ore_calendar_period_advance():
+    from pythonore.compute import irs_xva_utils
+    from pythonore.runtime.runtime_impl import _build_ore_calendar_closeout_times
+
+    dates = ("2016-02-05", "2016-02-19", "2016-03-04")
+    times = np.asarray([0.0, 14.0 / 366.0, 28.0 / 366.0])
+    simulation_xml = """
+<Simulation><Parameters>
+  <Calendar>EUR,USD,GBP,CHF</Calendar>
+  <DayCounter>ActualActual(ISDA)</DayCounter>
+</Parameters></Simulation>
+"""
+    actual = _build_ore_calendar_closeout_times(
+        times,
+        dates,
+        "2016-02-05",
+        "2W",
+        14.0 / 365.25,
+        simulation_xml,
+        irs_xva_utils,
+    )
+    expected_dates = ("2016-02-19", "2016-03-04", "2016-03-18")
+    expected = np.asarray(
+        [
+            irs_xva_utils._time_from_dates(
+                irs_xva_utils._parse_yyyymmdd("2016-02-05"),
+                irs_xva_utils._parse_yyyymmdd(day),
+                "ActualActual(ISDA)",
+            )
+            for day in expected_dates
+        ]
+    )
+
+    np.testing.assert_allclose(actual, expected, rtol=0.0, atol=1.0e-12)
+
+
+def test_ore_sobol_process_grid_includes_calendar_mpor_dates():
+    from pythonore.io.loader import XVALoader
+    from pythonore.mapping.mapper import _resolve_mpor_config
+    from pythonore.runtime.runtime_impl import _build_ore_calendar_closeout_times
+
+    example_input = Path(__file__).resolve().parents[1] / "Examples" / "ExposureWithCollateral" / "Input"
+    snapshot = XVALoader.from_files(str(example_input), ore_file="ore_mpor.xml")
+    adapter = PythonLgmAdapter(fallback_to_swig=False)
+    adapter._ensure_py_lgm_imports()
+    xml = snapshot.config.xml_buffers
+    valuation_times, _, dates, _ = adapter._build_exposure_grid(snapshot, xml)
+    mpor = _resolve_mpor_config(snapshot, xml)
+    closeout_times = _build_ore_calendar_closeout_times(
+        valuation_times,
+        dates,
+        snapshot.config.asof,
+        mpor.closeout_lag_period,
+        mpor.mpor_years,
+        xml["simulation.xml"],
+        adapter._irs_utils,
+    )
+    expected = np.unique(np.concatenate((valuation_times, closeout_times)))
+    mandatory = adapter._ore_sobol_mandatory_times(snapshot)
+    settings = adapter._python_lgm_rng_settings(snapshot)
+    process = adapter._lgm_mod.build_ore_process_time_grid(
+        mandatory,
+        steps_per_year=int(settings["time_steps_per_year"]),
+    )
+
+    assert mpor.closeout_lag_period == "2W"
+    assert valuation_times.size == 291
+    assert expected.size > valuation_times.size
+    np.testing.assert_allclose(process, expected, rtol=0.0, atol=1.0e-12)
+
+
 def test_native_observation_grid_matches_ore_joint_currency_calendar():
     from pythonore.compute import irs_xva_utils
 
