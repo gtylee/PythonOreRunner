@@ -2378,7 +2378,11 @@ def test_zero_threshold_csa_uses_sticky_mpor_closeout_not_same_day_valuation():
         base_snapshot,
         config=replace(
             base_snapshot.config,
-            params={**base_snapshot.config.params, "python.mpor_source_override": "1Y"},
+            params={
+                **base_snapshot.config.params,
+                "python.mpor_source_override": "1Y",
+                "python.store_npv_cube_paths": "Y",
+            },
         ),
     )
     mapped_mpor = XVAEngine(adapter=DeterministicToyAdapter()).create_session(mpor_snapshot).state.mapped_inputs
@@ -2391,6 +2395,20 @@ def test_zero_threshold_csa_uses_sticky_mpor_closeout_not_same_day_valuation():
     assert with_mpor.metadata["mpor_days"] == 252
     assert max(abs(float(x)) for x in mpor_profile["valuation_epe"]) <= 1.0e-10
     assert max(float(x) for x in mpor_profile["closeout_epe"]) > 1.0
+    npv_cube = with_mpor.cube("npv_cube").payload[trade.trade_id]
+    closeout_npv_paths = np.asarray(npv_cube["closeout_npv_paths"], dtype=float)
+    closeout_npv_xva_paths = np.asarray(npv_cube["closeout_npv_xva_paths"], dtype=float)
+    assert closeout_npv_paths.shape == closeout_npv_xva_paths.shape == (
+        len(npv_cube["dates"]),
+        base_snapshot.config.num_paths,
+    )
+    assert npv_cube["closeout_dates"] == npv_cube["dates"]
+    np.testing.assert_allclose(
+        np.asarray(npv_cube["closeout_npv_mean"], dtype=float),
+        np.mean(closeout_npv_paths, axis=1),
+        rtol=0.0,
+        atol=1.0e-12,
+    )
     assert np.allclose(
         np.asarray(mpor_profile["closeout_times"], dtype=float),
         np.minimum(

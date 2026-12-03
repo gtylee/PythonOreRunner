@@ -1,8 +1,14 @@
 from pathlib import Path
 import sys
+from types import SimpleNamespace
+
+import numpy as np
+import pytest
 
 from pythonore.runtime.xva_diagnostics import (
+    _load_ore_rawcube_paths,
     _load_ore_rawcube_profile,
+    _native_cube_split,
     _parse_args,
     compare_native_exposure_to_ore,
 )
@@ -33,6 +39,52 @@ def test_rawcube_profile_uses_only_valuation_depth_zero(tmp_path):
         "ene": 2.5,
         "paths": 2,
     }
+
+
+def test_rawcube_closeout_paths_are_ordered_by_ore_sample_number(tmp_path):
+    rawcube = tmp_path / "rawcube.csv"
+    rawcube.write_text(
+        "#Id,NettingSet,DateIndex,Date,Sample,Depth,Value\n"
+        "SWAP,NS,1,2016-02-19,2,1,20\n"
+        "SWAP,NS,1,2016-02-19,1,1,10\n"
+        "SWAP,NS,1,2016-02-19,1,0,100\n",
+        encoding="utf-8",
+    )
+
+    paths = _load_ore_rawcube_paths(rawcube, "SWAP", depth=1)
+
+    np.testing.assert_array_equal(paths["2016-02-19"], [10.0, 20.0])
+
+
+def test_native_cube_split_compares_paired_closeout_paths():
+    result = SimpleNamespace(
+        cubes={
+            "npv_cube": SimpleNamespace(
+                payload={
+                    "SWAP": {
+                        "dates": ["2016-02-19"],
+                        "npv_paths": [[1.0, 2.0]],
+                        "npv_xva_paths": [[1.0, 2.0]],
+                        "closeout_dates": ["2016-02-19"],
+                        "closeout_npv_xva_paths": [[11.0, 19.0]],
+                    }
+                }
+            )
+        }
+    )
+
+    summary = _native_cube_split(
+        result,
+        "SWAP",
+        ["2016-02-19"],
+        {"2016-02-19": {"mean": 1.5, "epe": 1.5, "ene": 0.0, "paths": 2}},
+        {"2016-02-19": np.asarray([10.0, 20.0])},
+    )
+
+    assert summary["closeout_cube_comparison_points"] == 1
+    assert summary["native_closeout_vs_ore_first_date"]["mean_bias"] == 0.0
+    assert summary["native_closeout_vs_ore_first_date"]["rmse"] == 1.0
+    assert summary["native_closeout_vs_ore_first_date"]["correlation"] == pytest.approx(1.0)
 
 
 def test_xva_exposure_diagnostic_splits_formula_from_exposure_shape():

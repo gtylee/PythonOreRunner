@@ -1621,8 +1621,8 @@ class PythonLgmAdapter:
                 "times": inputs.valuation_times.tolist(),
                 "npv_mean": np.mean(vals[valuation_idx, :], axis=1).tolist(),
                 "npv_xva_mean": np.mean(vals_xva[valuation_idx, :], axis=1).tolist(),
-                "closeout_times": _build_sticky_closeout_times(inputs.valuation_times, inputs.mpor.mpor_years).tolist(),
-                "closeout_npv_mean": np.mean(vals[np.searchsorted(inputs.times, _build_sticky_closeout_times(inputs.valuation_times, inputs.mpor.mpor_years)), :], axis=1).tolist(),
+                "closeout_times": inputs.observation_closeout_times.tolist(),
+                "closeout_npv_mean": np.mean(vals[obs_closeout_idx, :], axis=1).tolist(),
                 "valuation_epe": np.mean(np.maximum(vals_xva_val, 0.0), axis=1).tolist(),
                 "valuation_ene": np.mean(np.maximum(-vals_xva_val, 0.0), axis=1).tolist(),
                 "closeout_epe": np.mean(np.maximum(vals_xva_obs, 0.0), axis=1).tolist(),
@@ -1636,7 +1636,10 @@ class PythonLgmAdapter:
             if store_npv_cube_paths:
                 cube_payload["npv_paths"] = vals[valuation_idx, :].tolist()
                 cube_payload["npv_xva_paths"] = vals_xva[valuation_idx, :].tolist()
+                cube_payload["closeout_npv_paths"] = vals[obs_closeout_idx, :].tolist()
+                cube_payload["closeout_npv_xva_paths"] = vals_xva_obs.tolist()
                 cube_payload["dates"] = obs_dates
+                cube_payload["closeout_dates"] = obs_dates
             npv_cube_payload[spec.trade.trade_id] = cube_payload
             ns = spec.trade.netting_set
             ns_valuation_paths[ns] = ns_valuation_paths.get(ns, np.zeros_like(vals_xva_val)) + vals_xva_val

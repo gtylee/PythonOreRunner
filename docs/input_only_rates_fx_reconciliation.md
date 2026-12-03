@@ -107,15 +107,58 @@ only the reporting grid; it omitted closeout dates.
 
 An independent 8-path ORE baseline ran with the same seed, active CSA,
 `CloseOutLag=2W`, `MporMode=StickyDate`, and `calculationType=NoLag` (ORE requires
-NoLag when active CSA and a simulation closeout grid are configured). The
-Python input-only CLI completed on 308 points. Comparing Python path marks at
-mapped closeout indices to ORE rawcube depth 1 showed very high correlations
-but material level differences. At 2016-02-19, correlations were 1.000 for
-Swap_1, 1.000 for Swap_2, 1.000 for Swap_3 and 1.000 for the FX forward; mean
-Python-minus-ORE residuals were respectively -€29,760, +€24,989, +€84,803 and
--€12,142. On 2017-01-20, residuals were -€33,928, +€38,753, -€60,503 and
--€8,865. These eight-path checks confirm path ordering and date mapping, not
-closeout value parity. Active-CSA XVA remains diagnostic only.
+NoLag when active CSA and a simulation closeout grid are configured). The Python input-only CLI completed on 308 process points. Comparing Python
+path marks at mapped closeout indices to ORE rawcube depth 1 showed very high
+correlations but material level differences. On 2016-02-19, correlations were
+above 0.99999 for all four trades. Python-minus-ORE mean residuals / paired
+RMSEs were: Swap_1 -€30,031 / €30,363; Swap_2 +€25,198 / €25,213; Swap_3
++€85,046 / €85,155; GBPUSD_FWD_1Y -€12,056 / €12,105. Across all 290 future
+valuation dates, the worst per-date RMSE was €517,706 for Swap_1, €465,356 for
+Swap_2, €430,832 for Swap_3, and €555,723 for the FX forward. These checks
+confirm path ordering and date mapping, not closeout value parity. Active-CSA
+XVA remains diagnostic only.
+
+### Paired path and leg investigation
+
+I reran a separate four-trade input-only Python case and a fresh native ORE
+baseline at 8 paths, seed 42. The Python process had only its input tree; the
+native run wrote its own simulation and XVA output in the separate ORE tree.
+The first future valuation row is 2016-02-19. Comparing paired sample columns
+to ORE `rawcube.csv` at `Depth=1` gives:
+
+| Trade | Existing closeout mark: mean bias | RMSE | Candidate sticky-state mark: mean bias | RMSE |
+| --- | ---: | ---: | ---: | ---: |
+| Swap_1 | -€30,031 | €30,363 | -€43,746 | €43,774 |
+| Swap_2 | +€25,198 | €25,213 | +€32,005 | €32,019 |
+| Swap_3 | +€85,046 | €85,155 | +€92,942 | €93,044 |
+
+All three swap path correlations exceed 0.99999. The candidate used the closeout-date
+state when evaluating at the valuation time, following ORE's
+`simulatePathInterface2(pathIdx=closeOutTimeIdx, timeIdx=valuationTimeIdx)`
+and `stickyCloseOutFactors` construction in
+`OREAnalytics/orea/engine/amcvaluationengine.cpp`. This simple remapping
+increased the first-date RMSE for all three swaps, so it is not a supported
+production fix. No 1,024-path rerun was warranted.
+
+The raw input fixing file and ORE cashflow report agree on the first relevant
+historical fixings: Swap_1's GBP-LIBOR-6M fixing is 0.0074063 on 2015-09-07;
+Swap_3's USD-LIBOR-3M fixing is 0.006213 on 2016-01-20. Python minus ORE
+deterministic leg PV differences at as-of are small relative to closeout
+residuals: Swap_1 fixed -€595 and floating -€6,869; Swap_2 fixed +€113 and
+floating +€4,151; Swap_3 fixed +€650 and floating +€6,318. Those remaining
+leg-level differences deserve investigation, but they do not explain the
+larger closeout marks by themselves. The diagnostic now records paired
+closeout path vectors for every trade and reports first-date and worst-date
+bias, RMSE, maximum absolute error and correlation. It does not modify values
+to fit the ORE cube. The repeated diagnostic from current code took 5.57s for
+four trades, 8 paths, and 291 reported dates, with the same metrics above.
+
+The opt-in `python.store_npv_cube_paths=Y` diagnostic payload now carries the
+paired `closeout_npv_paths` and `closeout_npv_xva_paths`, labeled with the
+valuation dates and actual calendar-adjusted closeout times. The aggregate
+closeout means now use those same closeout indices. This makes the next
+path-level comparison reproducible without exposing ORE outputs to the Python
+runtime.
 
 ## Verification
 
@@ -148,7 +191,7 @@ tests, and Torch/runtime cases outside this reconciliation change.
 ## Remaining work
 
 1. Reconcile Python and ORE active-CSA closeout marks before claiming collateral
-   support; the process-date union now matches, but path mark levels still differ.
+   support; the process-date union matches, but path mark levels still differ.
 2. Reconcile the remaining swap pricing/cube differences, especially Swap_3's
    ORE t0 cube-versus-pricing wedge and its €61,570 maximum EPE residual.
 3. Reduce the measurable USD/EUR scenario-path difference and quantify paired

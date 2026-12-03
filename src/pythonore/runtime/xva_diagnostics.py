@@ -25,9 +25,11 @@ from pythonore.runtime.runtime import PythonLgmAdapter, XVAEngine
 def compare_native_exposure_to_ore(
     case_dir: str | Path,
     *,
+    ore_output_dir: str | Path | None = None,
     paths: int | None = None,
     seed: int | None = None,
     rng_mode: str = "ore_parity",
+    lgm_param_source: str = "auto",
     use_ore_output_curves: bool = True,
     compare_backends: bool = True,
     abs_threshold: float = 1000.0,
@@ -40,7 +42,7 @@ def compare_native_exposure_to_ore(
     """
     case_root = Path(case_dir).resolve()
     input_dir = case_root / "Input"
-    output_dir = case_root / "Output"
+    output_dir = Path(ore_output_dir).resolve() if ore_output_dir is not None else case_root / "Output"
     ore_xml = input_dir / "ore.xml"
     if not ore_xml.exists():
         raise FileNotFoundError(f"ORE input not found: {ore_xml}")
@@ -51,8 +53,20 @@ def compare_native_exposure_to_ore(
         if runtime is not None and runtime.simulation is not None and seed is not None:
             runtime = replace(runtime, simulation=replace(runtime.simulation, seed=int(seed)))
         params = {**snapshot.config.params, "python.lgm_rng_mode": str(rng_mode)}
-        if use_ore_output_curves and (output_dir / "curves.csv").exists():
+        source = str(lgm_param_source or "auto").strip().lower()
+        params["python.lgm_param_source"] = "python" if source == "auto" else source
+        params.setdefault("python.curve_fit_mode", "ore_fit")
+        params["python.strict_ore_inputs"] = "Y"
+        params["python.use_ore_flow_amounts_t0"] = "N"
+        params["python.use_ore_output_lgm_params"] = "N"
+        if ore_output_dir is not None:
+            # A separate comparison directory is strictly post-run data. Never
+            # let its curves leak into the Python runtime, even if requested.
+            params["python.use_ore_output_curves"] = "N"
+        elif use_ore_output_curves and (output_dir / "curves.csv").exists():
             params["python.use_ore_output_curves"] = "Y"
+        elif not use_ore_output_curves:
+            params["python.use_ore_output_curves"] = "N"
         params["python.store_npv_cube_paths"] = "Y"
         snapshot = replace(
             snapshot,
@@ -81,6 +95,7 @@ def compare_native_exposure_to_ore(
         exposure_csv = matches[0]
     ore_profile = load_ore_exposure_profile(str(exposure_csv))
     ore_rawcube = _load_ore_rawcube_profile(output_dir / "rawcube.csv", trade_id)
+    ore_closeout_paths = _load_ore_rawcube_paths(output_dir / "rawcube.csv", trade_id, depth=1)
 
     ore_dates = [str(x) for x in ore_profile.get("date", [])]
     ore_times = np.asarray(ore_profile.get("time", []), dtype=float)
@@ -114,8 +129,14 @@ def compare_native_exposure_to_ore(
     first_idx = int(np.argmax(material)) if np.any(material) else None
     worst_idx = int(np.argmax(epe_abs)) if epe_abs.size else None
 
-    ore_snap = load_from_ore_xml(ore_xml, anchor_t0_npv=False)
-    xva_split = _xva_formula_split(ore_snap, ore_times, ore_epe, ore_ene, py_epe, py_ene)
+    if ore_output_dir is None:
+        ore_snap = load_from_ore_xml(ore_xml, anchor_t0_npv=False)
+        xva_split = _xva_formula_split(ore_snap, ore_times, ore_epe, ore_ene, py_epe, py_ene)
+    else:
+        # Keep the runtime input tree input-only. The separate-output mode is
+        # for post-run comparison and intentionally omits loader diagnostics
+        # that reopen ORE output through Setup/outputPath.
+        xva_split = {"ore_formula_split_available": False}
 
     pointwise = [
         {
@@ -160,9 +181,31 @@ def compare_native_exposure_to_ore(
         "p95_ene_rel_diff": float(np.percentile(ene_rel, 95.0)) if ene_rel.size else 0.0,
         "max_ene_abs_diff": float(np.max(ene_abs)) if ene_abs.size else 0.0,
         **xva_split,
-        **_native_cube_split(result, trade_id, ore_dates, ore_rawcube),
+        **_native_cube_split(result, trade_id, ore_dates, ore_rawcube, ore_closeout_paths),
         **t0_diagnostics,
     }
+    per_trade_closeout: dict[str, Any] = {}
+    for trade in snapshot.portfolio.trades:
+        trade_key = str(trade.trade_id)
+        trade_rawcube = _load_ore_rawcube_profile(output_dir / "rawcube.csv", trade_key)
+        trade_closeout_paths = _load_ore_rawcube_paths(output_dir / "rawcube.csv", trade_key, depth=1)
+        comparison = _native_cube_split(
+            result,
+            trade_key,
+            ore_dates,
+            trade_rawcube,
+            trade_closeout_paths,
+        )
+        if "native_closeout_vs_ore_first_date" in comparison:
+            per_trade_closeout[trade_key] = {
+                "points": comparison["closeout_cube_comparison_points"],
+                "first_date": comparison["native_closeout_vs_ore_first_date"],
+                "worst_rmse": comparison["native_closeout_vs_ore_worst_rmse"],
+                "max_rmse": comparison["native_closeout_vs_ore_max_rmse"],
+                "mean_bias": comparison["native_closeout_vs_ore_mean_bias"],
+            }
+    if per_trade_closeout:
+        summary["per_trade_closeout_path_comparisons"] = per_trade_closeout
     if compare_backends:
         summary["backend_comparison"] = _compare_numpy_torch_backends(snapshot)
     return {"summary": summary, "pointwise": pointwise, "floating_coupon_comparison": floating_coupon_comparison}
@@ -355,6 +398,32 @@ def _load_ore_rawcube_profile(path: Path, trade_id: str) -> dict[str, dict[str, 
     return out
 
 
+def _load_ore_rawcube_paths(path: Path, trade_id: str, *, depth: int) -> dict[str, np.ndarray]:
+    """Load one ordered path vector per date from an ORE rawcube depth."""
+    if not path.exists():
+        return {}
+    grouped: dict[str, list[tuple[int, float]]] = {}
+    with open(path, newline="", encoding="utf-8") as handle:
+        reader = csv.DictReader(handle)
+        for row in reader:
+            row_trade = row.get("#Id") or row.get("Id") or ""
+            if row_trade != trade_id or str(row.get("Depth", "0")).strip() != str(int(depth)):
+                continue
+            date = str(row.get("Date", "")).strip()
+            if not date:
+                continue
+            try:
+                sample = int(row.get("Sample", "0"))
+                value = float(row.get("Value", "0") or 0.0)
+            except ValueError:
+                continue
+            grouped.setdefault(date, []).append((sample, value))
+    return {
+        date: np.asarray([value for _, value in sorted(values)], dtype=float)
+        for date, values in grouped.items()
+    }
+
+
 def _profile_from_matrix(dates: Sequence[str], matrix: Any) -> dict[str, dict[str, float]]:
     arr = np.asarray(matrix, dtype=float)
     if arr.ndim != 2:
@@ -378,6 +447,7 @@ def _native_cube_split(
     trade_id: str,
     ore_dates: Sequence[str],
     ore_rawcube: Mapping[str, Mapping[str, float]],
+    ore_closeout_paths: Mapping[str, np.ndarray] | None = None,
 ) -> dict[str, Any]:
     npv_cube = result.cubes.get("npv_cube") if getattr(result, "cubes", None) else None
     payload = npv_cube.payload.get(trade_id, {}) if npv_cube is not None else {}
@@ -402,7 +472,7 @@ def _native_cube_split(
             "diff": float(native[d][field]) - float(ore_rawcube[d][field]),
         }
 
-    return {
+    out = {
         "ore_rawcube_points": int(len(ore_rawcube)),
         "cube_comparison_points": int(len(common)),
         "native_raw_cube_paths": int(native_raw[common[0]]["paths"]),
@@ -412,6 +482,46 @@ def _native_cube_split(
         "native_raw_vs_ore_t0_mean": first_row(native_raw, "mean"),
         "native_xva_vs_ore_t0_mean": first_row(native_xva, "mean"),
     }
+    closeout_paths = ore_closeout_paths or {}
+    closeout_dates = [str(x) for x in payload.get("closeout_dates", [])]
+    closeout_matrix = np.asarray(payload.get("closeout_npv_xva_paths", []), dtype=float)
+    paired: list[tuple[str, np.ndarray, np.ndarray]] = []
+    if closeout_matrix.ndim == 2 and closeout_dates:
+        for index, date in enumerate(closeout_dates):
+            ore_values = closeout_paths.get(date)
+            if index >= closeout_matrix.shape[0] or ore_values is None:
+                continue
+            python_values = closeout_matrix[index, :]
+            ore_values = np.asarray(ore_values, dtype=float)
+            if python_values.size == ore_values.size and python_values.size:
+                paired.append((date, python_values, ore_values))
+    if paired:
+        metrics = []
+        for date, python_values, ore_values in paired:
+            diff = python_values - ore_values
+            correlation = (
+                float(np.corrcoef(python_values, ore_values)[0, 1])
+                if python_values.size > 1 and np.std(python_values) > 0.0 and np.std(ore_values) > 0.0
+                else None
+            )
+            metrics.append({
+                "date": date,
+                "paths": int(diff.size),
+                "mean_bias": float(np.mean(diff)),
+                "rmse": float(np.sqrt(np.mean(diff * diff))),
+                "max_abs_difference": float(np.max(np.abs(diff))),
+                "correlation": correlation,
+            })
+        out.update({
+            "closeout_cube_comparison_points": len(metrics),
+            "native_closeout_raw_cube_paths": metrics[0]["paths"],
+            "ore_closeout_raw_cube_paths_first_point": int(paired[0][2].size),
+            "native_closeout_vs_ore_first_date": metrics[0],
+            "native_closeout_vs_ore_worst_rmse": max(metrics, key=lambda point: point["rmse"]),
+            "native_closeout_vs_ore_max_rmse": max(point["rmse"] for point in metrics),
+            "native_closeout_vs_ore_mean_bias": float(np.mean([point["mean_bias"] for point in metrics])),
+        })
+    return out
 
 
 def _t0_leg_split(snapshot: Any, output_dir: Path, trade_id: str) -> dict[str, Any]:
@@ -430,7 +540,12 @@ def _t0_leg_split(snapshot: Any, output_dir: Path, trade_id: str) -> dict[str, A
 
         fixed_pay = np.asarray(legs.get("fixed_pay_time", []), dtype=float)
         fixed_amount = np.asarray(legs.get("fixed_amount", []), dtype=float)
-        fixed_pv = float(np.sum(fixed_amount * np.asarray(curve_values(p_disc, fixed_pay), dtype=float))) if fixed_pay.size else 0.0
+        fixed_live = (fixed_pay >= 0.0) & (fixed_pay > 1.0e-12)
+        fixed_pv_local = (
+            float(np.sum(fixed_amount[fixed_live] * np.asarray(curve_values(p_disc, fixed_pay[fixed_live]), dtype=float)))
+            if fixed_pay.size
+            else 0.0
+        )
 
         start = np.asarray(legs.get("float_start_time", []), dtype=float)
         end = np.asarray(legs.get("float_end_time", []), dtype=float)
@@ -442,17 +557,43 @@ def _t0_leg_split(snapshot: Any, output_dir: Path, trade_id: str) -> dict[str, A
         spread = np.nan_to_num(np.asarray(legs.get("float_spread", np.zeros_like(tau)), dtype=float), nan=0.0)
         native_coupon = np.asarray([], dtype=float)
         native_amount = np.asarray([], dtype=float)
-        native_pv = np.asarray([], dtype=float)
-        float_pv = 0.0
-        if pay.size:
+        native_pv_local = np.asarray([], dtype=float)
+        float_pv_local = 0.0
+        float_live = (pay >= 0.0) & (pay > 1.0e-12)
+        if np.any(float_live):
+            live_start = start[float_live]
+            live_end = end[float_live]
+            live_pay = pay[float_live]
+            live_index_tau = index_tau[float_live]
+            live_tau = tau[float_live]
+            live_notional = notional[float_live]
+            live_sign = sign[float_live]
+            live_spread = spread[float_live]
             gearing = np.asarray(legs.get("float_gearing", np.ones_like(tau)), dtype=float)
-            p_s = np.asarray(curve_values(p_fwd, start), dtype=float)
-            p_e = np.asarray(curve_values(p_fwd, end), dtype=float)
-            fwd = np.nan_to_num((p_s / p_e - 1.0) / np.maximum(index_tau, 1.0e-18), nan=0.0)
-            native_coupon = np.nan_to_num(gearing * fwd + spread, nan=0.0)
-            native_amount = sign * notional * native_coupon * tau
-            native_pv = native_amount * np.asarray(curve_values(p_disc, pay), dtype=float)
-            float_pv = float(np.sum(native_pv))
+            live_gearing = gearing[float_live]
+            p_s = np.asarray(curve_values(p_fwd, live_start), dtype=float)
+            p_e = np.asarray(curve_values(p_fwd, live_end), dtype=float)
+            fwd = np.nan_to_num((p_s / p_e - 1.0) / np.maximum(live_index_tau, 1.0e-18), nan=0.0)
+            native_coupon = np.nan_to_num(live_gearing * fwd + live_spread, nan=0.0)
+            fixed_mask = np.asarray(legs.get("float_is_historically_fixed", np.zeros_like(pay, dtype=bool)), dtype=bool)[float_live]
+            quoted_coupon = np.asarray(legs.get("float_coupon", np.zeros_like(pay)), dtype=float)[float_live]
+            native_coupon[fixed_mask] = quoted_coupon[fixed_mask]
+            native_amount = live_sign * live_notional * native_coupon * live_tau
+            native_pv_local = native_amount * np.asarray(curve_values(p_disc, live_pay), dtype=float)
+            float_pv_local = float(np.sum(native_pv_local))
+        report_ccy = inputs.model_ccy.upper()
+        fixed_pv = float(adapter._convert_amount_to_reporting_ccy(
+            np.asarray([fixed_pv_local]), local_ccy=spec.ccy, report_ccy=report_ccy,
+            inputs=inputs, shared_fx_sim=None, time_index=0,
+        )[0])
+        float_pv = float(adapter._convert_amount_to_reporting_ccy(
+            np.asarray([float_pv_local]), local_ccy=spec.ccy, report_ccy=report_ccy,
+            inputs=inputs, shared_fx_sim=None, time_index=0,
+        )[0])
+        native_pv = adapter._convert_amount_to_reporting_ccy(
+            native_pv_local, local_ccy=spec.ccy, report_ccy=report_ccy,
+            inputs=inputs, shared_fx_sim=None, time_index=0,
+        )
         native = {
             "fixed_pv": fixed_pv,
             "float_pv": float_pv,
@@ -548,11 +689,29 @@ def _float_or_nan(value: Any) -> float:
 def _parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser(description="Compare native Python XVA exposure rows against ORE exposure reports.")
     p.add_argument("case_dir", type=Path)
+    p.add_argument(
+        "--ore-output-dir",
+        type=Path,
+        default=None,
+        help="Read ORE reports from a separate tree, leaving case_dir as inputs-only.",
+    )
     p.add_argument("--paths", type=int, default=None)
     p.add_argument("--seed", type=int, default=None)
     p.add_argument(
+        "--lgm-param-source",
+        choices=["auto", "python", "calibration_xml", "simulation_xml", "ore", "provided"],
+        default="auto",
+    )
+    p.add_argument(
         "--rng",
-        choices=["numpy", "ore_parity", "ore_sobol_direct"],
+        choices=[
+            "numpy",
+            "ore_parity",
+            "ore_parity_antithetic",
+            "ore_sobol",
+            "ore_sobol_bridge",
+            "ore_sobol_direct",
+        ],
         default="ore_parity",
         help=(
             "RNG mode; ore_sobol_direct requires QuantLib and base-currency IR trades "
@@ -573,9 +732,11 @@ def main() -> None:
     args = _parse_args()
     result = compare_native_exposure_to_ore(
         args.case_dir,
+        ore_output_dir=args.ore_output_dir,
         paths=args.paths,
         seed=args.seed,
         rng_mode=args.rng,
+        lgm_param_source=args.lgm_param_source,
         use_ore_output_curves=not bool(args.fit_market_quotes),
         compare_backends=not bool(args.skip_backend_compare),
     )
