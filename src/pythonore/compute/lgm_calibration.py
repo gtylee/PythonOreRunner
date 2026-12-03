@@ -18,6 +18,7 @@ usable native Python calibration path without invoking ``ore``.
 
 from __future__ import annotations
 
+from bisect import bisect_right
 from dataclasses import dataclass, field
 from enum import Enum
 import math
@@ -914,9 +915,29 @@ class QuantLibGsrCalibrationBackend:
         # QuantLib's Gsr backend calibrates the stepwise sigma/kappa blocks
         # directly. ORE cases often label these blocks as "Hagan" even when the
         # practical external calibration workflow is still a piecewise
-        # sigma/reversion fit that can be represented in Gsr. Keep the original
-        # labels for reporting, but do not reject the calibration path.
-        return None
+        # sigma/reversion fit that can be represented in Gsr. For ORE's Hagan
+        # volatility / Hull-White reversion parametrization, the calibrated GSR
+        # sigma must be converted to the equivalent piecewise LGM alpha before
+        # it is used by the Python exposure runtime. The Hagan/Hagan
+        # (piecewise-linear) parametrization is a different model and is not
+        # represented by this conversion.
+        if (
+            self.config.volatility.type == VolatilityType.HAGAN
+            and self.config.reversion.type != ReversionType.HULL_WHITE
+        ):
+            raise NotImplementedError(
+                "QuantLib GSR calibration supports ORE Hagan volatility only "
+                "with Hull-White reversion"
+            )
+        if (
+            self.config.volatility.type == VolatilityType.HAGAN
+            and self.config.volatility.calibrate
+            and self.config.volatility.param_type != ParamType.PIECEWISE
+        ):
+            raise NotImplementedError(
+                "QuantLib GSR calibration requires piecewise parameters to reproduce "
+                "ORE Hagan volatility buckets"
+            )
 
     def _build_gsr(self):
         self._check_support()
@@ -1063,8 +1084,84 @@ class QuantLibGsrCalibrationBackend:
         self,
         calibrated_sigma: Sequence[float],
         calibrated_reversion: Sequence[float],
+        effective_vol_times: Sequence[float],
+        effective_rev_times: Sequence[float],
     ) -> tuple[float, ...]:
-        return tuple(float(v) for v in calibrated_sigma)
+        sigma = tuple(float(v) for v in calibrated_sigma)
+        if self.config.volatility.type != VolatilityType.HAGAN or not self.config.volatility.calibrate:
+            return sigma
+
+        # A GSR short-rate process has diffusion sigma(t) in
+        #   dr = -kappa(t) r dt + sigma(t) dW.
+        # In ORE's Hagan LGM parametrization, the equivalent Brownian state is
+        # x(t) = exp(integral kappa) r(t), so its diffusion is
+        #   alpha(t) = sigma(t) exp(integral_0^t kappa).
+        # ORE stores alpha piecewise-constant, while the transformed GSR
+        # diffusion varies inside each bucket. Match the integrated state
+        # variance exactly at every calibration expiry by averaging
+        # sigma^2 exp(2 integral kappa) over each bucket.
+        if len(sigma) != len(effective_vol_times) + 1:
+            raise LgmCalibrationError(
+                "Hagan alpha conversion requires one more GSR sigma value than volatility grid points"
+            )
+        if len(calibrated_reversion) != len(effective_rev_times) + 1:
+            raise LgmCalibrationError(
+                "Hagan alpha conversion received an invalid reversion parameter block"
+            )
+        if not self.basket:
+            raise LgmCalibrationError("Hagan alpha conversion requires calibration expiries")
+
+        boundaries = [0.0, *(float(t) for t in effective_vol_times)]
+        terminal_time = max(float(inst.expiry_time) for inst in self.basket)
+        if terminal_time <= boundaries[-1]:
+            raise LgmCalibrationError(
+                "Hagan alpha conversion requires the last calibration expiry after the last volatility knot"
+            )
+        ends = [*boundaries[1:], terminal_time]
+        rev_times = tuple(float(t) for t in effective_rev_times)
+        rev_values = tuple(float(v) for v in calibrated_reversion)
+
+        def int_kappa(t: float) -> float:
+            total = 0.0
+            left = 0.0
+            for i, kappa in enumerate(rev_values):
+                right = min(t, rev_times[i] if i < len(rev_times) else t)
+                if right > left:
+                    total += kappa * (right - left)
+                    left = right
+                if left >= t:
+                    break
+            return total
+
+        def int_exp_twice_kappa(left: float, right: float) -> float:
+            cursor = left
+            integrated_kappa = int_kappa(left)
+            rev_index = bisect_right(rev_times, cursor)
+            total = 0.0
+            while cursor < right:
+                next_knot = rev_times[rev_index] if rev_index < len(rev_times) else right
+                stop = min(right, next_knot)
+                dt = stop - cursor
+                kappa = rev_values[rev_index]
+                leading = math.exp(2.0 * integrated_kappa)
+                if abs(kappa) < 1.0e-14:
+                    total += leading * dt
+                else:
+                    total += leading * math.expm1(2.0 * kappa * dt) / (2.0 * kappa)
+                integrated_kappa += kappa * dt
+                cursor = stop
+                if cursor >= next_knot and rev_index < len(rev_times):
+                    rev_index += 1
+            return total
+
+        alpha = []
+        for sigma_i, left, right in zip(sigma, boundaries, ends):
+            dt = right - left
+            if dt <= 0.0:
+                raise LgmCalibrationError("Hagan alpha conversion encountered an empty volatility bucket")
+            state_variance = sigma_i * sigma_i * int_exp_twice_kappa(left, right)
+            alpha.append(math.sqrt(state_variance / dt))
+        return tuple(alpha)
 
     def calibrate(self) -> LgmCalibrationResult:
         if not self.basket:
@@ -1157,7 +1254,12 @@ class QuantLibGsrCalibrationBackend:
                 type=str(self.config.volatility.type.value),
                 param_type=str(self.config.volatility.param_type.value),
                 time_grid=tuple(float(v) for v in effective_vol_times),
-                values=self._reported_volatility_values(calibrated_sigma, calibrated_reversion),
+                values=self._reported_volatility_values(
+                    calibrated_sigma,
+                    calibrated_reversion,
+                    effective_vol_times,
+                    effective_rev_times,
+                ),
             ),
             reversion=CalibratedParameterBlock(
                 type=str(self.config.reversion.type.value),

@@ -139,6 +139,62 @@ def _compare_exposure(python_csv: Path, ore_csv: Path) -> dict[str, Any]:
     }
 
 
+def _compare_trade_exposures(python_artifacts: Path, ore_output: Path) -> dict[str, Any]:
+    summary = json.loads((python_artifacts / "summary.json").read_text(encoding="utf-8"))
+    profiles = dict(summary.get("diagnostics", {}).get("python_trade_exposure_profiles", {}))
+    metrics = (
+        "Time",
+        "EPE",
+        "ENE",
+        "PFE",
+        "BaselEE",
+        "BaselEEE",
+        "TimeWeightedBaselEPE",
+        "TimeWeightedBaselEEPE",
+    )
+    comparisons: dict[str, Any] = {}
+    for trade_id in sorted(profiles):
+        py_path = python_artifacts / f"exposure_trade_{trade_id}.csv"
+        ore_path = ore_output / f"exposure_trade_{trade_id}.csv"
+        if not py_path.is_file() or not ore_path.is_file():
+            comparisons[trade_id] = {
+                "available": False,
+                "python_report": py_path.is_file(),
+                "ore_report": ore_path.is_file(),
+            }
+            continue
+        py_fields, py_rows = _read_csv(py_path)
+        ore_fields, ore_rows = _read_csv(ore_path)
+        py_by_date = {row["Date"]: row for row in py_rows}
+        ore_by_date = {row["Date"]: row for row in ore_rows}
+        dates = sorted(py_by_date.keys() & ore_by_date.keys())
+        diff_values: dict[str, list[float]] = {field: [] for field in metrics}
+        for day in dates:
+            for field in metrics:
+                py_value = _number(py_by_date[day], field)
+                ore_value = _number(ore_by_date[day], field)
+                if py_value is not None and ore_value is not None:
+                    diff_values[field].append(abs(py_value - ore_value))
+        comparisons[trade_id] = {
+            "available": True,
+            "schema_equal": py_fields == ore_fields,
+            "python_rows": len(py_rows),
+            "ore_rows": len(ore_rows),
+            "common_dates": len(dates),
+            "python_only_dates": len(py_by_date.keys() - ore_by_date.keys()),
+            "ore_only_dates": len(ore_by_date.keys() - py_by_date.keys()),
+            "t0_epe_python": _number(py_by_date[dates[0]], "EPE") if dates else None,
+            "t0_epe_ore": _number(ore_by_date[dates[0]], "EPE") if dates else None,
+            "max_abs_difference_by_field": {
+                field: max(values) if values else None for field, values in diff_values.items()
+            },
+        }
+    return {
+        "trade_count": len(profiles),
+        "trades": comparisons,
+    }
+
+
 def _build_diagnostic(python_artifacts: Path, ore_output: Path) -> dict[str, Any]:
     py_npv_path = python_artifacts / "npv.csv"
     ore_npv_path = ore_output / "npv.csv"
@@ -226,6 +282,7 @@ def _build_diagnostic(python_artifacts: Path, ore_output: Path) -> dict[str, Any
             },
         },
         "netting_set_exposure": _compare_exposure(py_exposure, ore_exposure),
+        "trade_exposure": _compare_trade_exposures(python_artifacts, ore_output),
     }
     for metric in ("CVA", "DVA", "FBA", "FCA"):
         py_value = result["xva"]["aggregate_fields"][metric]["python"]
@@ -294,7 +351,7 @@ def main() -> int:
             str(python_artifact_root),
         ]
         python_run = subprocess.run(python_command, cwd=ROOT, env=env, capture_output=True, text=True, check=False)
-        if python_run.returncode not in {0, 1}:
+        if python_run.returncode != 0:
             raise RuntimeError(f"PythonORE failed:\n{python_run.stdout}\n{python_run.stderr}")
         if python_setup_output.exists():
             raise AssertionError("PythonORE created an ORE Setup/outputPath tree")

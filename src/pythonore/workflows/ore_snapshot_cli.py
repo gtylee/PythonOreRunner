@@ -6631,6 +6631,18 @@ def _compute_snapshot_case(
     )
 
 
+def _python_cube_npv_overlay_setting(ore_xml: Path) -> str:
+    root = ET.parse(ore_xml).getroot()
+    params = ore_snapshot_mod._analytic_params(root, "simulation")
+    value = str(params.get("cubeNpvOverlay", "N")).strip().upper()
+    if value not in {"Y", "N"}:
+        raise ValueError(
+            "Python portfolio XVA supports simulation cubeNpvOverlay values Y or N; "
+            f"got {value!r}"
+        )
+    return value
+
+
 def _compute_portfolio_xva_case(
     ore_xml: Path,
     *,
@@ -6664,6 +6676,8 @@ def _compute_portfolio_xva_case(
     effective_paths = int(paths) if paths is not None else int(getattr(snapshot.config, "num_paths", 500) or 500)
     config_params = dict(snapshot.config.params)
     config_params["python.lgm_rng_mode"] = str(rng_mode)
+    cube_npv_overlay = _python_cube_npv_overlay_setting(ore_xml_path)
+    config_params["python.cube_npv_overlay"] = cube_npv_overlay
     # Portfolio XVA's t0 PV comes from the same Python-valued trade paths as
     # the exposure cube. Replaying local-currency cashflows here can mix
     # currencies in ``pv_total`` and can depend on ORE report data.
@@ -6703,12 +6717,38 @@ def _compute_portfolio_xva_case(
     result = engine.create_session(snapshot).run(return_cubes=True)
     npv_cube = result.cubes.get("npv_cube")
     npv_cube_payload = getattr(npv_cube, "payload", {}) if npv_cube is not None else {}
-    per_trade_t0_npv = {
+    per_trade_cube_t0_npv = {
         str(trade_id): float(payload["npv_mean"][0])
         for trade_id, payload in dict(npv_cube_payload or {}).items()
         if payload.get("npv_mean")
     }
-    cube_t0_npv_total = float(sum(per_trade_t0_npv.values()))
+    per_trade_pricing_npv = {
+        str(trade_id): float(value)
+        for trade_id, value in dict(result.metadata.get("python_pricing_npv_by_trade", {})).items()
+    }
+    if not per_trade_pricing_npv:
+        per_trade_pricing_npv = dict(per_trade_cube_t0_npv)
+    cube_t0_npv_total = float(sum(per_trade_cube_t0_npv.values()))
+    pricing_t0_npv_total = float(sum(per_trade_pricing_npv.values()))
+    per_trade_exposure_profiles = {
+        str(trade_key): {
+            key: list(value)
+            for key, value in dict(profile).items()
+            if key in {
+                "dates",
+                "times",
+                "closeout_epe",
+                "closeout_ene",
+                "pfe",
+                "basel_ee",
+                "basel_eee",
+                "time_weighted_basel_epe",
+                "time_weighted_basel_eepe",
+            }
+            and isinstance(value, (list, tuple))
+        }
+        for trade_key, profile in dict(result.exposure_profiles_by_trade or {}).items()
+    }
     netting_profiles = {
         ns: dict(result.exposure_profiles_by_netting_set.get(ns) or {})
         for ns in netting_set_ids
@@ -6732,10 +6772,10 @@ def _compute_portfolio_xva_case(
     ore_xva = _load_portfolio_xva_summary(xva_csv, None) if xva_csv is not None else None
     pricing = {
         "trade_type": "Portfolio",
-        "py_t0_npv": float(result.pv_total),
+        "py_t0_npv": pricing_t0_npv_total,
         "ore_t0_npv": float(ore_npv["npv"]) if ore_npv is not None else None,
         "t0_npv_abs_diff": (
-            abs(float(result.pv_total) - float(ore_npv["npv"])) if ore_npv is not None else None
+            abs(pricing_t0_npv_total - float(ore_npv["npv"])) if ore_npv is not None else None
         ),
         "report_ccy": str(snapshot.config.base_currency).upper(),
         "currency": str(snapshot.config.base_currency).upper(),
@@ -6800,9 +6840,14 @@ def _compute_portfolio_xva_case(
         "portfolio_counterparty_count": len(counterparties),
         "portfolio_paths": effective_paths,
         "xva_mode": str(xva_mode).strip().lower(),
-        "python_trade_t0_npv_base": per_trade_t0_npv,
-        "python_trade_t0_npv_base_sum": cube_t0_npv_total,
-        "pv_total_trade_cube_abs_diff": abs(float(result.pv_total) - cube_t0_npv_total),
+        "python_cube_npv_overlay": cube_npv_overlay,
+        "python_trade_t0_npv_base": per_trade_pricing_npv,
+        "python_trade_t0_npv_base_sum": pricing_t0_npv_total,
+        "python_trade_t0_cube_npv_base": per_trade_cube_t0_npv,
+        "python_trade_t0_cube_npv_base_sum": cube_t0_npv_total,
+        "pv_total_trade_cube_abs_diff": abs(pricing_t0_npv_total - cube_t0_npv_total),
+        "pv_total_trade_pricing_abs_diff": abs(float(result.pv_total) - pricing_t0_npv_total),
+        "python_trade_exposure_profiles": per_trade_exposure_profiles,
         "parity_not_compared": npv_csv is None or xva_csv is None,
         "ore_output_artifacts_used_by_runtime": False,
         "portfolio_trade_ids_by_netting_set": portfolio_summary.get("trade_ids_by_netting_set", {}),
@@ -8253,6 +8298,54 @@ def _write_ore_compatible_reports(case_out_dir: Path, case_summary: dict[str, An
             writer.writerow(ns_headers)
             writer.writerows(ns_rows)
 
+    trade_exposure_profiles = dict(
+        (case_summary.get("diagnostics") or {}).get("python_trade_exposure_profiles") or {}
+    )
+    trade_exposure_headers = [
+        "#TradeId", "Date", "Time", "EPE", "ENE", "AllocatedEPE", "AllocatedENE", "PFE",
+        "BaselEE", "BaselEEE", "TimeWeightedBaselEPE", "TimeWeightedBaselEEPE",
+    ]
+    for trade_id, profile in trade_exposure_profiles.items():
+        dates = list(profile.get("dates") or [])
+        fields = {
+            name: list(profile.get(key) or [])
+            for name, key in (
+                ("times", "times"),
+                ("epe", "closeout_epe"),
+                ("ene", "closeout_ene"),
+                ("pfe", "pfe"),
+                ("basel_ee", "basel_ee"),
+                ("basel_eee", "basel_eee"),
+                ("time_weighted_basel_epe", "time_weighted_basel_epe"),
+                ("time_weighted_basel_eepe", "time_weighted_basel_eepe"),
+            )
+        }
+        n_rows = len(dates)
+        if n_rows == 0 or any(len(values) != n_rows for values in fields.values()):
+            raise ValueError(f"invalid Python per-trade exposure profile for '{trade_id}'")
+        rows = []
+        for i, day in enumerate(dates):
+            rows.append(
+                [
+                    str(trade_id),
+                    str(day),
+                    _fmt_float(float(fields["times"][i])),
+                    f"{float(fields['epe'][i]):.0f}",
+                    f"{float(fields['ene'][i]):.0f}",
+                    "#N/A",
+                    "#N/A",
+                    f"{float(fields['pfe'][i]):.0f}",
+                    f"{float(fields['basel_ee'][i]):.0f}",
+                    f"{float(fields['basel_eee'][i]):.0f}",
+                    f"{float(fields['time_weighted_basel_epe'][i]):.2f}",
+                    f"{float(fields['time_weighted_basel_eepe'][i]):.2f}",
+                ]
+            )
+        with open(case_out_dir / f"exposure_trade_{trade_id}.csv", "w", encoding="utf-8", newline="") as handle:
+            writer = csv.writer(handle)
+            writer.writerow(trade_exposure_headers)
+            writer.writerows(rows)
+
 
 def _copy_native_ore_reports(ore_xml: Path, case_out_dir: Path) -> None:
     for source_dir in _reference_output_dirs(ore_xml):
@@ -9474,7 +9567,7 @@ def _run_case(
             case_summary["generated_cashflow_output"] = str(_write_input_only_swap_flows(ore_xml, case_out_dir))
         _write_json(case_out_dir / "summary.json", case_summary)
     elif not (
-        engine == "python"
+        str(getattr(args, "engine", "compare")).strip().lower() == "python"
         or (case_summary.get("diagnostics") or {}).get("parity_not_compared")
     ):
         _copy_native_ore_reports(ore_xml, case_out_dir)
@@ -10026,7 +10119,10 @@ def main(argv: list[str] | None = None) -> int:
     _emit_ore_style_header(modes, args, ore_xml=ore_xmls[0])
     case_summary = _run_case(ore_xmls[0], args, artifact_root=artifact_root)
     _emit_ore_style_footer(modes, time.perf_counter() - start)
-    if (case_summary.get("diagnostics") or {}).get("input_only"):
+    if (case_summary.get("diagnostics") or {}).get("input_only") or (
+        str(getattr(args, "engine", "compare")).strip().lower() == "python"
+        and (case_summary.get("diagnostics") or {}).get("parity_not_compared")
+    ):
         return 0
     return 0 if case_summary["pass_all"] else 1
 

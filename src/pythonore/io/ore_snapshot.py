@@ -119,6 +119,7 @@ _RUNTIME_LGM_CALIBRATION_CACHE: dict[tuple[str, ...], dict[str, object]] = {}
 _RUNTIME_LGM_CALIBRATION_LOCK = threading.Lock()
 _PORTFOLIO_TRADE_LOOKUP_CACHE: dict[int, tuple[ET.Element, Dict[str, ET.Element]]] = {}
 _CONVENTIONS_SWAP_INDEX_TENOR_CACHE: dict[str, Dict[str, str]] = {}
+_CONVENTIONS_SWAP_INDEX_SPEC_CACHE: dict[str, Dict[str, Dict[str, str]]] = {}
 
 
 # ---------------------------------------------------------------------------
@@ -1010,26 +1011,72 @@ def _build_ql_curve_handle_from_fit(asof_date: str, fit: Dict[str, object]):
     return ql.YieldTermStructureHandle(curve)
 
 
+def _swap_index_calibration_specs_from_conventions(
+    conventions_path: str | Path,
+) -> Dict[str, Dict[str, str]]:
+    """Return the swap-index helper conventions used by ORE's LGM builder.
+
+    ORE constructs calibration helpers from the swap index's underlying swap
+    convention. In particular, fixed-leg frequency can differ by currency
+    (and between the short and long indices), so it must not be inferred from
+    a generic annual-swap default.
+    """
+    path = str(Path(conventions_path).resolve())
+    cached = _CONVENTIONS_SWAP_INDEX_SPEC_CACHE.get(path)
+    if cached is not None:
+        return cached
+    root = ET.parse(path).getroot()
+    swap_conventions = {}
+    for node in root.findall("./Swap"):
+        conv_id = (node.findtext("./Id") or "").strip()
+        if conv_id:
+            swap_conventions[conv_id] = node
+
+    out: Dict[str, Dict[str, str]] = {}
+    for node in root.findall("./SwapIndex"):
+        index_id = (node.findtext("./Id") or "").strip().upper()
+        conv_id = (node.findtext("./Conventions") or "").strip()
+        swap = swap_conventions.get(conv_id)
+        if not index_id or swap is None:
+            continue
+        ibor_index = (swap.findtext("./Index") or "").strip().upper()
+        match = re.search(r"(\d+[YMWD])$", ibor_index)
+        if match is None:
+            continue
+        frequency = (swap.findtext("./FixedFrequency") or "Annual").strip().upper()
+        fixed_leg_tenor = {
+            "ANNUAL": "1Y",
+            "SEMIANNUAL": "6M",
+            "QUARTERLY": "3M",
+            "BIMONTHLY": "2M",
+            "MONTHLY": "1M",
+            "WEEKLY": "1W",
+            "DAILY": "1D",
+        }.get(frequency)
+        if fixed_leg_tenor is None:
+            raise NotImplementedError(
+                f"unsupported fixed-leg frequency {frequency!r} for swap index {index_id}"
+            )
+        out[index_id] = {
+            "forward_index": ibor_index,
+            "forward_tenor": match.group(1).upper(),
+            "fixed_leg_tenor": fixed_leg_tenor,
+            "fixed_calendar": (swap.findtext("./FixedCalendar") or "").strip(),
+            "fixed_convention": (swap.findtext("./FixedConvention") or "Following").strip(),
+            "fixed_day_counter": (swap.findtext("./FixedDayCounter") or "Actual/365 (Fixed)").strip(),
+            "fixing_calendar": (node.findtext("./FixingCalendar") or "").strip(),
+        }
+    _CONVENTIONS_SWAP_INDEX_SPEC_CACHE[path] = out
+    return out
+
+
 def _swap_index_forward_tenors_from_conventions(conventions_path: str | Path) -> Dict[str, str]:
     path = str(Path(conventions_path).resolve())
     cached = _CONVENTIONS_SWAP_INDEX_TENOR_CACHE.get(path)
     if cached is not None:
         return cached
-    out: Dict[str, str] = {}
-    root = ET.parse(path).getroot()
-    swap_conv_to_tenor: Dict[str, str] = {}
-    for node in root.findall("./Swap"):
-        conv_id = (node.findtext("./Id") or "").strip()
-        ibor_index = (node.findtext("./Index") or "").strip().upper()
-        match = re.search(r"(\d+[YMWD])$", ibor_index)
-        if conv_id and match is not None:
-            swap_conv_to_tenor[conv_id] = match.group(1).upper()
-    for node in root.findall("./SwapIndex"):
-        index_id = (node.findtext("./Id") or "").strip().upper()
-        conv_id = (node.findtext("./Conventions") or "").strip()
-        tenor = swap_conv_to_tenor.get(conv_id, "")
-        if index_id and tenor:
-            out[index_id] = tenor
+    specs = _swap_index_calibration_specs_from_conventions(path)
+    out = {index: spec["forward_tenor"] for index, spec in specs.items()}
     _CONVENTIONS_SWAP_INDEX_TENOR_CACHE[path] = out
     return out
 
@@ -1236,30 +1283,229 @@ def _build_python_lgm_market_inputs(
     if str(spec.get("dimension", "ATM")).strip().upper() != "ATM":
         raise NotImplementedError("Python LGM calibration currently supports ATM swaption surfaces only")
 
-    swap_index_tenors = _swap_index_forward_tenors_from_conventions(conventions_path)
+    swap_index_specs = _swap_index_calibration_specs_from_conventions(conventions_path)
     long_base = str(spec.get("swap_index_base", "") or "").strip().upper()
     short_base = str(spec.get("short_swap_index_base", "") or "").strip().upper()
-    long_fwd_tenor = swap_index_tenors.get(long_base, "6M")
-    short_fwd_tenor = swap_index_tenors.get(short_base, long_fwd_tenor or "6M")
+    long_spec = swap_index_specs.get(long_base)
+    short_spec = swap_index_specs.get(short_base)
+    if long_spec is None or short_spec is None:
+        missing = [name for name, value in ((long_base, long_spec), (short_base, short_spec)) if value is None]
+        raise ValueError(f"conventions.xml is missing LGM swap-index conventions for {missing}")
+    long_fwd_tenor = str(long_spec["forward_tenor"])
+    short_fwd_tenor = str(short_spec["forward_tenor"])
     long_swap_tenor = (long_base.split("-")[-1] if long_base else "30Y").strip()
     short_swap_tenor = (short_base.split("-")[-1] if short_base else "1Y").strip()
 
-    long_curve_fit = _fit_discount_and_forward_curves_from_market(
-        ore_xml_path,
-        asof_date=asof_date,
-        currency=ccy_key,
-        forward_index=f"{ccy_key}-{long_fwd_tenor}",
+    # Match the market configuration used by ORE's IrModelBuilder. The LGM
+    # calibration helpers use the configured swap-index forwarding curves and
+    # the discounting curve attached to the long swap index. A generic fit of
+    # all quotes by currency silently substitutes different curves (and can
+    # materially move the helper ATM forwards and annuities).
+    tm_root = ET.parse(todaysmarket_xml_path).getroot()
+    calibration_config_id = markets_params.get("lgmcalibration", "default") or "default"
+    swap_index_curve_section_id = _resolve_todaysmarket_section_id(
+        tm_root,
+        calibration_config_id,
+        "SwapIndexCurvesId",
+        "SwapIndexCurves",
+    ) or "default"
+    swap_index_curve_section = tm_root.find(
+        f"./SwapIndexCurves[@id='{swap_index_curve_section_id}']"
     )
-    short_curve_fit = _fit_discount_and_forward_curves_from_market(
-        ore_xml_path,
-        asof_date=asof_date,
-        currency=ccy_key,
-        forward_index=f"{ccy_key}-{short_fwd_tenor}",
+    if swap_index_curve_section is None:
+        raise ValueError(
+            f"todaysmarket.xml is missing SwapIndexCurves '{swap_index_curve_section_id}'"
+        )
+    long_swap_curve_node = swap_index_curve_section.find(
+        f"./SwapIndex[@name='{long_base}']/Discounting"
     )
+    if long_swap_curve_node is None or not (long_swap_curve_node.text or "").strip():
+        raise ValueError(f"todaysmarket.xml has no discounting index for {long_base}")
+    calibration_discount_index = (long_swap_curve_node.text or "").strip()
 
-    discount_curve = _build_ql_curve_handle_from_fit(asof_date, long_curve_fit["discount_fit"])
-    long_forward_curve = _build_ql_curve_handle_from_fit(asof_date, long_curve_fit["forward_fit"])
-    short_forward_curve = _build_ql_curve_handle_from_fit(asof_date, short_curve_fit["forward_fit"])
+    index_curve_section_id = _resolve_todaysmarket_section_id(
+        tm_root,
+        calibration_config_id,
+        "IndexForwardingCurvesId",
+        "IndexForwardingCurves",
+    ) or "default"
+    index_curve_section = tm_root.find(
+        f"./IndexForwardingCurves[@id='{index_curve_section_id}']"
+    )
+    if index_curve_section is None:
+        raise ValueError(
+            f"todaysmarket.xml is missing IndexForwardingCurves '{index_curve_section_id}'"
+        )
+
+    def _mapped_curve_id(index_name: str) -> str:
+        node = index_curve_section.find(f"./Index[@name='{index_name}']")
+        if node is None or not (node.text or "").strip():
+            raise ValueError(
+                f"todaysmarket configuration '{calibration_config_id}' has no forwarding curve for {index_name}"
+            )
+        parts = [part for part in (node.text or "").strip().split("/") if part]
+        if len(parts) < 3 or parts[0] != "Yield":
+            raise NotImplementedError(
+                f"unsupported LGM index curve mapping for {index_name}: {node.text!r}"
+            )
+        return parts[-1]
+
+    calibration_curve_id = _mapped_curve_id(calibration_discount_index)
+    # This bounded Python calibrator bootstraps the active domestic rates
+    # curves below. If the swap index's discounting curve is a different curve
+    # from the active currency discount curve, reject it rather than silently
+    # calibrating against a proxy curve.
+    active_discount_section_id = _resolve_todaysmarket_section_id(
+        tm_root,
+        calibration_config_id,
+        "DiscountingCurvesId",
+        "DiscountingCurves",
+    ) or _resolve_todaysmarket_section_id(
+        tm_root,
+        calibration_config_id,
+        "YieldCurvesId",
+        "YieldCurves",
+    ) or "default"
+    active_discount_section = tm_root.find(
+        f"./DiscountingCurves[@id='{active_discount_section_id}']"
+    )
+    active_discount_node = (
+        active_discount_section.find(f"./DiscountingCurve[@currency='{ccy_key.upper()}']")
+        if active_discount_section is not None
+        else None
+    )
+    if active_discount_node is None or not (active_discount_node.text or "").strip():
+        raise ValueError(
+            f"todaysmarket configuration '{calibration_config_id}' has no discounting curve for {ccy_key}"
+        )
+    active_discount_curve_id = (active_discount_node.text or "").strip().split("/")[-1]
+    use_configured_curve_fit = ccy_key.upper() in {"EUR", "USD", "GBP"}
+    if use_configured_curve_fit and calibration_curve_id != active_discount_curve_id:
+        raise NotImplementedError(
+            "Python LGM calibration currently requires the long swap index discounting curve "
+            f"({calibration_curve_id}) to match the active {ccy_key} discount curve "
+            f"({active_discount_curve_id})"
+        )
+
+    # The Python bootstrap consumes only the raw market-data file and active
+    # XML configuration. It never consults an ORE curve, calibration, or cube
+    # output.
+    market_quotes = []
+    asof_tokens = _market_data_date_tokens(asof_date)
+    with open(market_data_path, "r", encoding="utf-8") as market_file:
+        for line in market_file:
+            parts = line.strip().split()
+            if len(parts) < 3 or parts[0] not in asof_tokens:
+                continue
+            try:
+                market_quotes.append({"key": parts[1], "value": float(parts[2])})
+            except ValueError:
+                continue
+    if not market_quotes:
+        raise ValueError(f"market data file contains no quotes for as-of date {asof_date}")
+
+    configured_details: Dict[str, Dict[str, object]] = {}
+    legacy_forward_curves: Dict[str, object] = {}
+    if use_configured_curve_fit:
+        configured_curves = fit_configured_curves_from_quote_inputs(
+            asof_date,
+            market_quotes,
+            Path(todaysmarket_xml_path).read_text(encoding="utf-8"),
+            Path(curve_config_path).read_text(encoding="utf-8"),
+            configuration_id=calibration_config_id,
+            currencies=[ccy_key.upper()],
+            forward_tenors={ccy_key.upper(): sorted({long_fwd_tenor, short_fwd_tenor})},
+            conventions_xml=Path(conventions_path).read_text(encoding="utf-8"),
+        )
+        configured_details = configured_curves["curve_details"]
+        if calibration_curve_id not in configured_details:
+            raise NotImplementedError(
+                f"configured calibration curve {calibration_curve_id} was not built from raw inputs"
+            )
+        discount_curve = ql.YieldTermStructureHandle(
+            configured_details[calibration_curve_id]["term_structure"]
+        )
+    else:
+        # Preserve the existing calibration route for currencies outside the
+        # bounded EUR/USD/GBP input-only curve bootstrap. They remain outside
+        # this parity claim and must not be mistaken for configured-curve
+        # calibration.
+        long_curve_fit = _fit_discount_and_forward_curves_from_market(
+            ore_xml_path,
+            asof_date=asof_date,
+            currency=ccy_key,
+            forward_index=f"{ccy_key}-{long_fwd_tenor}",
+        )
+        short_curve_fit = _fit_discount_and_forward_curves_from_market(
+            ore_xml_path,
+            asof_date=asof_date,
+            currency=ccy_key,
+            forward_index=f"{ccy_key}-{short_fwd_tenor}",
+        )
+        discount_curve = _build_ql_curve_handle_from_fit(
+            asof_date, long_curve_fit["discount_fit"]
+        )
+        legacy_forward_curves = {
+            long_fwd_tenor: _build_ql_curve_handle_from_fit(
+                asof_date, long_curve_fit["forward_fit"]
+            ),
+            short_fwd_tenor: _build_ql_curve_handle_from_fit(
+                asof_date, short_curve_fit["forward_fit"]
+            ),
+        }
+
+    def _build_configured_ibor(index_name: str, tenor: str):
+        if use_configured_curve_fit:
+            expected_family = {
+                "EUR": "EUR-EURIBOR-",
+                "USD": "USD-LIBOR-",
+                "GBP": "GBP-LIBOR-",
+            }.get(ccy_key.upper())
+            if expected_family is None or not index_name.upper().startswith(expected_family):
+                raise NotImplementedError(
+                    f"Python input-only LGM calibration does not support forwarding index {index_name}"
+                )
+            curve_id = _mapped_curve_id(index_name)
+            if curve_id not in configured_details:
+                raise NotImplementedError(
+                    f"configured forwarding curve {curve_id} for {index_name} was not built from raw inputs"
+                )
+            forward_curve = ql.YieldTermStructureHandle(
+                configured_details[curve_id]["term_structure"]
+            )
+        else:
+            forward_curve = legacy_forward_curves.get(tenor)
+            if forward_curve is None:
+                raise NotImplementedError(
+                    f"no legacy forward curve was fitted for {index_name}"
+                )
+        return _ql_ibor_index_for_currency(ccy_key, tenor, forward_curve)
+
+    def _build_swap_index(index_name: str, index_spec: Mapping[str, str]):
+        ibor = _build_configured_ibor(
+            str(index_spec["forward_index"]), str(index_spec["forward_tenor"])
+        )
+        index_tenor = index_name.split("-")[-1]
+        fixing_calendar_name = (
+            index_spec.get("fixing_calendar") or index_spec.get("fixed_calendar") or ""
+        )
+        fixing_calendar = (
+            _ql_ore_joint_calendar(fixing_calendar_name)
+            if use_configured_curve_fit
+            else ibor.fixingCalendar()
+        )
+        return ql.SwapIndex(
+            index_name,
+            ql.Period(index_tenor),
+            ibor.fixingDays(),
+            _ql_currency_from_code(ccy_key),
+            fixing_calendar,
+            ql.Period(str(index_spec["fixed_leg_tenor"])),
+            _ql_bdc_from_name(str(index_spec["fixed_convention"])),
+            _ql_day_counter_from_name(str(index_spec["fixed_day_counter"])),
+            ibor,
+            discount_curve,
+        )
 
     option_tenors = list(spec.get("option_tenors", []))
     swap_tenors = list(spec.get("swap_tenors", []))
@@ -1293,39 +1539,8 @@ def _build_python_lgm_market_inputs(
         vol_type,
     )
 
-    long_ibor = _ql_ibor_index_for_currency(ccy_key, long_fwd_tenor, long_forward_curve)
-    short_ibor = _ql_ibor_index_for_currency(ccy_key, short_fwd_tenor, short_forward_curve)
-    fixed_leg_tenor = ql.Period("1Y")
-    fixed_bdc = ql.ModifiedFollowing
-    fixed_day_counter = ql.Thirty360(ql.Thirty360.BondBasis)
-    currency = _ql_currency_from_code(ccy_key)
-    calendar = long_ibor.fixingCalendar()
-    settlement_days = int(long_ibor.fixingDays())
-
-    long_swap_index = ql.SwapIndex(
-        f"{ccy_key}-PY-LGM-{long_swap_tenor}",
-        ql.Period(long_swap_tenor),
-        settlement_days,
-        currency,
-        calendar,
-        fixed_leg_tenor,
-        fixed_bdc,
-        fixed_day_counter,
-        long_ibor,
-        discount_curve,
-    )
-    short_swap_index = ql.SwapIndex(
-        f"{ccy_key}-PY-LGM-{short_swap_tenor}",
-        ql.Period(short_swap_tenor),
-        settlement_days,
-        currency,
-        short_ibor.fixingCalendar(),
-        fixed_leg_tenor,
-        fixed_bdc,
-        fixed_day_counter,
-        short_ibor,
-        discount_curve,
-    )
+    long_swap_index = _build_swap_index(long_base, long_spec)
+    short_swap_index = _build_swap_index(short_base, short_spec)
 
     return config, LgmMarketInputs(
         swaption_vol_surface=ql.SwaptionVolatilityStructureHandle(vol_surface),
@@ -2583,7 +2798,11 @@ def _load_ore_csv_keys_by_date(path: Path) -> dict[str, set[str]]:
             tokens = _split_ore_loader_line(line)
             if len(tokens) < 3:
                 continue
-            by_date[tokens[0]].add(tokens[1])
+            try:
+                date_key = _normalize_date_input(tokens[0]).isoformat()
+            except ValueError:
+                date_key = tokens[0]
+            by_date[date_key].add(tokens[1])
     return by_date
 
 

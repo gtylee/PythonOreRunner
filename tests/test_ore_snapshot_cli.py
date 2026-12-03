@@ -1490,7 +1490,7 @@ class TestOreSnapshotCli(unittest.TestCase):
                 ore_snapshot_cli.main([str(ore_xml), "--xva", "--output-root", str(root / "Artifacts")])
             self.assertFalse((root / "case" / "Output").exists())
 
-    def test_python_mixed_rates_fx_xva_is_input_only_and_fails_closed_without_baseline(self):
+    def test_python_mixed_rates_fx_xva_is_input_only_without_claiming_parity(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             ore_xml = _make_input_only_mixed_rates_fx_xva_case(root)
@@ -1529,7 +1529,7 @@ class TestOreSnapshotCli(unittest.TestCase):
                     ]
                 )
 
-            self.assertEqual(rc, 1, "uncompared XVA must not be reported as a parity pass")
+            self.assertEqual(rc, 0, "a successful Python-only run should exit successfully without a parity claim")
             self.assertFalse(setup_output.exists(), "Python CLI must not create ORE's configured output tree")
             summary_path = artifact_root / "ore" / "summary.json"
             if not summary_path.is_file():

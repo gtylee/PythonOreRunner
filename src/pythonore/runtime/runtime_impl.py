@@ -146,6 +146,37 @@ def _normalize_curve_lookup_key(name: str) -> str:
     return token.replace("ESTER", "ESTR")
 
 
+def _apply_cube_npv_overlay(
+    npv_paths: np.ndarray,
+    *,
+    t0_index: int,
+    pricing_t0_value: np.ndarray | float,
+) -> np.ndarray:
+    """Apply ORE's additive pricing-versus-simulation t0 correction to a cube.
+
+    ORE adds this trade-specific correction to every date/sample in the raw
+    NPV cube, not only to the t0 cell. Callers keep standalone pricing values
+    separately for the NPV report.
+    """
+    values = np.asarray(npv_paths, dtype=float)
+    if values.ndim != 2:
+        raise ValueError("NPV cube paths must have shape (dates, paths)")
+    index = int(t0_index)
+    if index < 0 or index >= values.shape[0]:
+        raise ValueError(f"t0_index {index} is outside the NPV cube date dimension")
+    pricing_value = np.asarray(pricing_t0_value, dtype=float)
+    if pricing_value.ndim == 0:
+        correction = float(pricing_value) - values[index]
+    elif pricing_value.shape == (values.shape[1],):
+        correction = pricing_value - values[index]
+    else:
+        raise ValueError(
+            "pricing_t0_value must be scalar or have one value per NPV cube path"
+        )
+    values += correction[np.newaxis, :]
+    return values
+
+
 def _content_fingerprint(value: object) -> str:
     normalized = _fingerprint_normalize(value)
     blob = json.dumps(normalized, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
@@ -1377,8 +1408,10 @@ class PythonLgmAdapter:
         base_numeraire_paths: np.ndarray | None = None
         pfe_quantile = _pfe_quantile(snapshot)
         use_flow_amounts_t0 = str(snapshot.config.params.get("python.use_ore_flow_amounts_t0", "N")).strip().upper() in {"Y", "YES", "TRUE", "1"}
+        cube_npv_overlay = str(snapshot.config.params.get("python.cube_npv_overlay", "N")).strip().upper() in {"Y", "YES", "TRUE", "1"}
         store_npv_cube_paths = str(snapshot.config.params.get("python.store_npv_cube_paths", "N")).strip().upper() in {"Y", "YES", "TRUE", "1"}
         pv_total_native = 0.0
+        pricing_npv_by_trade: Dict[str, float] = {}
         ns_valuation_paths: Dict[str, np.ndarray] = {}
         ns_closeout_paths: Dict[str, np.ndarray] = {}
         xva_deflated_by_ns: Dict[str, bool] = {}
@@ -1413,10 +1446,27 @@ class PythonLgmAdapter:
             if vals is None:
                 unsupported.append(spec.trade)
                 continue
+            standalone_t0_value: Any | None = None
+            standalone_t0_npv: float | None = None
             if spec.kind == "IRS":
-                deterministic_t0 = self._deterministic_irs_t0_value(spec, pricing_ctx)
-                if deterministic_t0 is not None:
-                    vals[valuation_idx[0], :] = deterministic_t0
+                standalone_t0_value = self._deterministic_irs_t0_value(spec, pricing_ctx)
+                if standalone_t0_value is not None:
+                    standalone_t0_npv = float(
+                        np.mean(np.asarray(standalone_t0_value, dtype=float))
+                    )
+                if standalone_t0_value is not None and cube_npv_overlay:
+                    # ORE corrects every cube date by the difference between
+                    # standalone pricing NPV and the simulation cube's t0 NPV.
+                    _apply_cube_npv_overlay(
+                        vals,
+                        t0_index=int(valuation_idx[0]),
+                        pricing_t0_value=np.asarray(standalone_t0_value, dtype=float),
+                    )
+            pricing_npv_by_trade[spec.trade.trade_id] = (
+                float(standalone_t0_npv)
+                if standalone_t0_npv is not None
+                else float(np.mean(vals[valuation_idx[0], :]))
+            )
             if use_flow_amounts_t0 and spec.kind == "RateSwap":
                 anchored = _load_ore_t0_npv_for_reporting_ccy(
                     snapshot,
@@ -1482,6 +1532,8 @@ class PythonLgmAdapter:
                     p_disc = inputs.discount_curves[spec.ccy]
                     anchored = _price_irs_t0_from_flow_amounts(spec.legs, p_disc)
                     pv_total_native += anchored if anchored is not None else float(np.mean(vals[valuation_idx[0], :]))
+                elif standalone_t0_npv is not None:
+                    pv_total_native += float(standalone_t0_npv)
                 else:
                     pv_total_native += float(np.mean(vals[valuation_idx[0], :]))
 
@@ -1682,6 +1734,8 @@ class PythonLgmAdapter:
             fallback_trades=fallback_trades,
             unsupported=unsupported if fallback_result is None else [],
         )
+        result.metadata["python_pricing_npv_by_trade"] = dict(pricing_npv_by_trade)
+        result.metadata["python_cube_npv_overlay"] = bool(cube_npv_overlay)
         reporter.log(
             "run complete: "
             f"pv_total={float(result.pv_total):.6f} "
