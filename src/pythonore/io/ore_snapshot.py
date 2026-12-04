@@ -3231,6 +3231,218 @@ def fit_configured_curves_from_quote_inputs(
     }
 
 
+def fit_configured_default_curves_from_quote_inputs(
+    asof_date: str,
+    market_quotes: Sequence[object],
+    todaysmarket_xml: str,
+    curveconfig_xml: str,
+    conventions_xml: str,
+    yield_curve_term_structures: Mapping[str, object],
+    *,
+    curve_names: Sequence[str],
+) -> Dict[str, Dict[str, object]]:
+    """Bootstrap configured SpreadCDS curves from raw quotes and conventions.
+
+    The result is keyed by active Today'sMarket counterparty name. Curve
+    handles, quote keys, the discount curve, recovery quote, CDS conventions,
+    and hazard day counter all come from the ORE input XML. In particular this
+    avoids treating CDS spread / LGD as a flat hazard rate, which does not
+    reproduce ORE's CDS-helper bootstrap.
+
+    Only the SpreadCDS helper family is implemented here. Other configured
+    default-curve types are left to their existing hazard-rate input path.
+    """
+    try:
+        import QuantLib as ql
+    except Exception as exc:  # pragma: no cover - dependency is optional
+        raise RuntimeError("QuantLib is required for configured SpreadCDS fitting") from exc
+
+    tm_root = ET.fromstring(todaysmarket_xml)
+    cc_root = ET.fromstring(curveconfig_xml)
+    conventions_root = ET.fromstring(conventions_xml)
+    quote_values: Dict[str, float] = {}
+    for quote in market_quotes:
+        if isinstance(quote, Mapping):
+            key, value = quote.get("key", ""), quote.get("value", 0.0)
+        else:
+            key, value = getattr(quote, "key", ""), getattr(quote, "value", 0.0)
+        quote_values[str(key).strip().upper()] = float(value)
+
+    tm_config_id = "default"
+    default_section_id = _resolve_todaysmarket_section_id(
+        tm_root, tm_config_id, "DefaultCurvesId", "DefaultCurves"
+    ) or "default"
+    default_section = tm_root.find(f"./DefaultCurves[@id='{default_section_id}']")
+    if default_section is None:
+        return {}
+    aliases = {
+        str(node.get("name", "")).strip().upper():
+        str(node.text or "").strip().rstrip("/").split("/")[-1].upper()
+        for node in default_section.findall("./DefaultCurve")
+        if str(node.get("name", "")).strip() and str(node.text or "").strip()
+    }
+    requested = {str(name).strip().upper() for name in curve_names if str(name).strip()}
+    curve_nodes = {
+        (node.findtext("./CurveId") or "").strip().upper(): node
+        for node in cc_root.findall("./DefaultCurves/DefaultCurve")
+        if (node.findtext("./CurveId") or "").strip()
+    }
+    conventions = {
+        (node.findtext("./Id") or "").strip(): node
+        for node in conventions_root.findall("./CDS")
+        if (node.findtext("./Id") or "").strip()
+    }
+
+    def _day_counter(name: str):
+        normalized = str(name or "A365").strip().upper().replace(" ", "")
+        if normalized in {"A365", "A365F", "ACTUAL/365", "ACTUAL/365(FIXED)"}:
+            return ql.Actual365Fixed()
+        if normalized in {"A360", "ACTUAL/360"}:
+            return ql.Actual360()
+        raise NotImplementedError(f"unsupported SpreadCDS day counter {name!r}")
+
+    def _calendar(name: str):
+        normalized = str(name or "").strip().upper().replace(" ", "")
+        if normalized in {"WEEKENDSONLY", "WEEKEND"}:
+            return ql.WeekendsOnly()
+        if normalized in {"TARGET", "EUR"}:
+            return ql.TARGET()
+        if normalized in {"NULL", "NULLCALENDAR"}:
+            return ql.NullCalendar()
+        raise NotImplementedError(f"unsupported SpreadCDS calendar {name!r}")
+
+    def _enum(value: str, supported: Mapping[str, object], label: str):
+        key = str(value or "").strip().upper().replace(" ", "")
+        if key not in supported:
+            raise NotImplementedError(f"unsupported SpreadCDS {label} {value!r}")
+        return supported[key]
+
+    ref = ql.Date(*reversed([int(x) for x in asof_date.split("-")]))
+    ql.Settings.instance().evaluationDate = ref
+    result: Dict[str, Dict[str, object]] = {}
+    for alias in sorted(requested):
+        curve_id = aliases.get(alias)
+        node = curve_nodes.get(curve_id or "")
+        if node is None or (node.findtext("./Type") or "").strip().upper() != "SPREADCDS":
+            continue
+        index_term = (node.findtext("./IndexTerm") or "").strip()
+        if index_term and ql.Period(index_term).length() != 0:
+            raise NotImplementedError(f"configured SpreadCDS index term {index_term!r} is unsupported")
+        if node.find("./BootstrapConfig") is not None:
+            raise NotImplementedError(
+                f"configured SpreadCDS curve {curve_id} has custom bootstrap settings; only ORE defaults are supported"
+            )
+        convention_id = (node.findtext("./Conventions") or "").strip()
+        convention = conventions.get(convention_id)
+        if convention is None:
+            raise ValueError(f"configured SpreadCDS curve {curve_id} requires CDS convention {convention_id!r}")
+        discount_id = (node.findtext("./DiscountCurve") or "").strip().rstrip("/").split("/")[-1].upper()
+        discount_curve = yield_curve_term_structures.get(discount_id)
+        if discount_curve is None:
+            raise ValueError(
+                f"configured SpreadCDS curve {curve_id} requires raw-input discount curve {discount_id}"
+            )
+        recovery_key = (node.findtext("./RecoveryRate") or "").strip().upper()
+        if recovery_key not in quote_values:
+            raise ValueError(f"configured SpreadCDS curve {curve_id} is missing recovery quote {recovery_key}")
+        recovery = float(quote_values[recovery_key])
+        quote_nodes = node.findall("./Quotes/Quote")
+        if not quote_nodes:
+            raise ValueError(f"configured SpreadCDS curve {curve_id} has no credit spread quotes")
+        calendar = _calendar(convention.findtext("./Calendar") or "")
+        frequency = _enum(
+            convention.findtext("./Frequency") or "",
+            {
+                "ANNUAL": ql.Annual,
+                "SEMIANNUAL": ql.Semiannual,
+                "QUARTERLY": ql.Quarterly,
+                "MONTHLY": ql.Monthly,
+            },
+            "frequency",
+        )
+        payment_convention = _enum(
+            convention.findtext("./PaymentConvention") or "",
+            {
+                "FOLLOWING": ql.Following,
+                "MODIFIEDFOLLOWING": ql.ModifiedFollowing,
+                "PRECEDING": ql.Preceding,
+                "MODIFIEDPRECEDING": ql.ModifiedPreceding,
+            },
+            "payment convention",
+        )
+        rule = _enum(
+            convention.findtext("./Rule") or "",
+            {
+                "CDS": ql.DateGeneration.CDS,
+                "CDS2015": ql.DateGeneration.CDS2015,
+            },
+            "date rule",
+        )
+        helper_day_counter = _day_counter(convention.findtext("./DayCounter") or "")
+        last_period_day_counter_text = (convention.findtext("./LastPeriodDayCounter") or "").strip()
+        last_period_day_counter = _day_counter(last_period_day_counter_text) if last_period_day_counter_text else None
+        curve_day_counter = _day_counter(node.findtext("./DayCounter") or "A365")
+        start_date_text = (node.findtext("./StartDate") or "").strip()
+        start_date = (
+            ql.Date(*reversed([int(x) for x in start_date_text.split("-")]))
+            if start_date_text
+            else ql.Date()
+        )
+        settlement_days = int(convention.findtext("./SettlementDays") or "0")
+        settles_accrual = (convention.findtext("./SettlesAccrual") or "true").strip().lower() == "true"
+        pays_at_default = (convention.findtext("./PaysAtDefaultTime") or "true").strip().lower() == "true"
+        helpers = []
+        for quote_node in quote_nodes:
+            quote_key = (quote_node.text or "").strip().upper()
+            if not quote_key:
+                continue
+            spread = quote_values.get(quote_key)
+            if spread is None:
+                raise ValueError(f"configured SpreadCDS curve {curve_id} is missing raw quote {quote_key}")
+            tenor = quote_key.split("/")[-1]
+            helper_args = [
+                ql.QuoteHandle(ql.SimpleQuote(float(spread))),
+                ql.Period(tenor),
+                settlement_days,
+                calendar,
+                frequency,
+                payment_convention,
+                rule,
+                helper_day_counter,
+                recovery,
+                ql.YieldTermStructureHandle(discount_curve),
+                settles_accrual,
+                pays_at_default,
+                start_date,
+            ]
+            if last_period_day_counter is not None:
+                helper_args.append(last_period_day_counter)
+            helpers.append(
+                ql.SpreadCdsHelper(*helper_args, model=ql.CreditDefaultSwap.Midpoint)
+            )
+        if not helpers:
+            raise ValueError(f"configured SpreadCDS curve {curve_id} has no usable spread helpers")
+        curve = ql.PiecewiseFlatHazardRate(ref, helpers, curve_day_counter)
+        curve.enableExtrapolation()
+        # Force bootstrap now so unsupported or inconsistent helpers fail
+        # during input preparation instead of much later in XVA aggregation.
+        dates = list(curve.dates())
+        node_times = np.asarray([float(curve.timeFromReference(d)) for d in dates], dtype=float)
+        node_hazards = np.asarray(
+            [float(curve.hazardRate(max(float(t), 0.0), True)) for t in node_times], dtype=float
+        )
+        survival = lambda t, term=curve: float(term.survivalProbability(max(float(t), 0.0), True))
+        result[alias] = {
+            "survival_curve": survival,
+            "hazard_times": node_times,
+            "hazard_rates": node_hazards,
+            "recovery_rate": recovery,
+            "term_structure": curve,
+            "helpers": tuple(helpers),
+        }
+    return result
+
+
 def _ql_ore_joint_calendar(calendar_text: str):
     """Build ORE's JoinHolidays calendar for the bounded currency set."""
     import QuantLib as ql

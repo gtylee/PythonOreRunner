@@ -591,3 +591,9 @@ def test_strict_input_only_ore_case_defaults_to_configured_quote_curve_fit(tmp_p
         rel_tol=0.0,
         abs_tol=2.0e-10,
     )
+    # BANK is configured as SpreadCDS. The strict raw-input path must use the
+    # configured CDS helper bootstrap instead of the spread/LGD flat-hazard
+    # proxy, which gives exp(-1% / 60% * t) for these flat spread quotes.
+    flat_hazard_proxy = math.exp(-0.01 / (1.0 - 0.4))
+    assert abs(inputs.survival_curves["BANK"](1.0) - flat_hazard_proxy) > 1.0e-4
+    assert inputs.survival_curves["BANK"](1.0) > inputs.survival_curves["BANK"](5.0)

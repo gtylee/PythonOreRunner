@@ -21,6 +21,7 @@ class _CurveBundle:
     xva_discount_curve: Callable[[float], float] | None
     funding_borrow_curve: Callable[[float], float] | None
     funding_lend_curve: Callable[[float], float] | None
+    credit_curves: dict[str, dict[str, Any]] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)

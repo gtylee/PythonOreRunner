@@ -2979,6 +2979,7 @@ class PythonLgmAdapter:
                 input_fallbacks.append(f"missing_fx_vol:{pair6}")
 
         curve_payload = self._load_ore_output_curves(snapshot, mapped, trade_specs, bma_ratio_curves=bma_ratio_curves)
+        fitted_credit_curves: Dict[str, Dict[str, Any]] = {}
         if curve_payload is not None:
             discount_curves = curve_payload.discount_curves
             discount_curve_dates = curve_payload.discount_curve_dates
@@ -3022,6 +3023,7 @@ class PythonLgmAdapter:
                 xva_discount_curve = fitted_curves.xva_discount_curve
                 funding_borrow_curve = fitted_curves.funding_borrow_curve
                 funding_lend_curve = fitted_curves.funding_lend_curve
+                fitted_credit_curves = dict(fitted_curves.credit_curves)
                 for ccy in sorted(ccy_set):
                     if ccy not in discount_curves and ccy in zero_curves:
                         pts = sorted(zero_curves[ccy], key=lambda x: x[0])
@@ -3640,6 +3642,16 @@ class PythonLgmAdapter:
 
         hazard_times, hazard_rates, recovery_rates = self._build_hazard_rates(snapshot, hazards, recoveries)
         survival_curves = self._build_survival_curves(snapshot, hazard_times, hazard_rates)
+        # Configured CDS helpers are bootstrapped from the same raw quote and
+        # convention inputs as the yield curves. They override the simplified
+        # spread/LGD proxy only for aliases whose active ORE curve is a
+        # configured SpreadCDS curve.
+        for name, credit_curve in fitted_credit_curves.items():
+            key = str(name).upper()
+            survival_curves[key] = credit_curve["survival_curve"]
+            hazard_times[key] = np.asarray(credit_curve["hazard_times"], dtype=float)
+            hazard_rates[key] = np.asarray(credit_curve["hazard_rates"], dtype=float)
+            recovery_rates[key] = float(credit_curve["recovery_rate"])
         own_name = _own_name_from_runtime(snapshot).upper()
         if runtime := snapshot.config.runtime:
             xva = runtime.xva_analytic
@@ -4053,6 +4065,8 @@ class PythonLgmAdapter:
                 borrow_curve_name.upper(),
                 lend_curve_name.upper(),
                 curveconfig_xml,
+                snapshot.config.xml_buffers.get("conventions.xml", ""),
+                tuple(sorted({str(t.counterparty).strip().upper() for t in snapshot.portfolio.trades} | {_own_name_from_runtime(snapshot).upper()})),
             )
             cached_bundle = self._curve_fit_cache.get(cache_key)
             if cached_bundle is not None:
@@ -4614,6 +4628,55 @@ class PythonLgmAdapter:
                 selected_curve_id(sim_config_id, snapshot.config.base_currency.upper()),
                 snapshot.config.base_currency.upper(),
             )
+            credit_curves: Dict[str, Dict[str, Any]] = {}
+            credit_names = {
+                str(trade.counterparty).strip().upper()
+                for trade in snapshot.portfolio.trades
+                if str(trade.counterparty).strip()
+            }
+            credit_names.add(_own_name_from_runtime(snapshot).upper())
+            try:
+                default_section_id = self._ore_snapshot_mod._resolve_todaysmarket_section_id(
+                    tm_root, "default", "DefaultCurvesId", "DefaultCurves"
+                ) or "default"
+                default_section = tm_root.find(f"./DefaultCurves[@id='{default_section_id}']")
+                default_curve_aliases = {
+                    str(node.attrib.get("name", "")).strip().upper():
+                    str(node.text or "").strip().rstrip("/").split("/")[-1].upper()
+                    for node in (default_section.findall("./DefaultCurve") if default_section is not None else [])
+                    if str(node.attrib.get("name", "")).strip() and str(node.text or "").strip()
+                }
+                configured_default_curves = {
+                    (node.findtext("./CurveId") or "").strip().upper(): node
+                    for node in (curveconfig_root.findall("./DefaultCurves/DefaultCurve") if curveconfig_root is not None else [])
+                    if (node.findtext("./CurveId") or "").strip()
+                }
+                has_requested_spread_cds = any(
+                    (configured_default_curves.get(default_curve_aliases.get(name, "")) is not None)
+                    and (configured_default_curves[default_curve_aliases[name]].findtext("./Type") or "").strip().upper() == "SPREADCDS"
+                    for name in credit_names
+                    if name in default_curve_aliases
+                )
+                if has_requested_spread_cds:
+                    raw_curve_details = configured_bundle(pricing_config_id).get("curve_details", {})
+                    raw_term_structures = {
+                        str(curve_id).upper(): details["term_structure"]
+                        for curve_id, details in raw_curve_details.items()
+                        if details.get("term_structure") is not None
+                    }
+                    credit_fit = self._ore_snapshot_mod.fit_configured_default_curves_from_quote_inputs(
+                        snapshot.config.asof,
+                        quote_dicts,
+                        snapshot.config.xml_buffers.get("todaysmarket.xml", ""),
+                        curveconfig_xml,
+                        snapshot.config.xml_buffers.get("conventions.xml", ""),
+                        raw_term_structures,
+                        curve_names=sorted(credit_names),
+                    )
+                    credit_curves = {str(name).upper(): fit for name, fit in credit_fit.items()}
+            except Exception:
+                if strict_family_inputs:
+                    raise
             result = _CurveBundle(
                 discount_curves=discount_curves,
                 discount_curve_dates=discount_curve_dates,
@@ -4624,6 +4687,7 @@ class PythonLgmAdapter:
                 xva_discount_curve=(xva_curve_fit["curve"] if xva_curve_fit is not None else base_curve),
                 funding_borrow_curve=funding_borrow_curve,
                 funding_lend_curve=funding_lend_curve,
+                credit_curves=credit_curves,
             )
             self._curve_fit_cache[cache_key] = result
             if len(self._curve_fit_cache) > 16:
