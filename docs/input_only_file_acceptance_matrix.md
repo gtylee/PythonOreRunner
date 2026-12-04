@@ -138,23 +138,41 @@ used the same copied inputs, seed 42 and 128 paths. The NPV comparison is:
 
 | Trade | ORE NPV (EUR) | Python NPV (EUR) | Python minus ORE |
 | --- | ---: | ---: | ---: |
-| GBP/USD forward | 994,873.67 | 995,431.15 | +557.48 |
+| GBP/USD forward | 994,873.67 | 994,873.57 | -0.10 |
 | Swap_1 | -1,743,092.40 | -1,743,091.66 | +0.74 |
 | Swap_2 | 1,317,437.19 | 1,317,431.14 | -6.04 |
 | Swap_3 | 1,682,932.84 | 1,682,933.86 | +1.02 |
-| Portfolio | 2,252,151.30 | 2,252,704.49 | +553.20 |
+| Portfolio | 2,252,151.30 | 2,252,146.91 | -4.39 |
 
-The portfolio residual fell by another `€755.43` after the prior date-mapping
-change. The remaining NPV gap is dominated by the GBP/USD forward. With the
-same 128 paired paths and active CSA, first-date closeout-value RMSE is `€19,833`
-for Swap_1 and `€20,476` for Swap_2 (path correlations above `0.999999`). This
-is a simulation-mark residual after their coupon and t0 NPV comparisons now
-match; its cause is not yet isolated. Swap_3 RMSE is `€75,626`; the FX forward
-RMSE is `€11,516`.
+The forward discrepancy was caused by a maturity-clock mismatch. When
+`simulation.xml` omits `DayCounter`, the runtime now defaults date-backed
+products to ORE's `ActualActual(ISDA)` simulation clock rather than `A365F`.
+The 2017-02-06 maturity therefore maps to the same event time as the scenario
+grid. With this fix, the forward NPV residual is `-€0.10`.
 
-Active-CSA aggregate XVA remains diagnostic: Python minus ORE is CVA `+€773.42`
-(`+5.57%`), DVA `+€220.63` (`+0.91%`), FBA `+€243.90` (`+2.11%`) and FCA
-`-€117.34` (`+5.35%`). The parity gate remains closed.
+For the same fresh 128-path active-CSA comparison, the forward's first-date
+paired closeout RMSE is `€12,084` (bias `-€11,919`, correlation `0.999995`);
+the previous run had RMSE `€11,516`. This pathwise XVA mark is still not
+accepted. Swap_1 first-date closeout RMSE is `€19,833` with bias `-€19,812`
+and correlation `0.99999990`; Swap_2 RMSE is `€20,476` with bias `+€20,458`
+and correlation `0.99999954`. Their near-unit correlations and systematic
+offsets indicate a level discrepancy rather than path ordering. Swap_3 RMSE
+is `€75,626`.
+
+The native scenario-data export for this case contains index rates, FX spots
+and the numeraire, but not pathwise discount curves or individual coupon PVs.
+The separately generated `flows.csv` provides deterministic valuation-date
+amounts and discount factors only. It is insufficient to attribute paired
+future Swap_1/Swap_2 offsets to particular coupons without reconstructing
+ORE's scenario-dependent curve state. No output marks were used to tune the
+Python values; these closeout gaps remain open and acceptance remains closed.
+
+Active-CSA aggregate XVA remains diagnostic. In this fresh 128-path run,
+Python minus ORE is CVA `+€775.63` (`+5.59%`), DVA `+€199.16` (`+0.82%`),
+FBA `+€233.26` (`+2.01%`) and FCA `-€117.70` (`-5.37%`). Aggregate Python/ORE values
+are CVA `€14,658.44`/`€13,882.81`, DVA `€24,403.96`/`€24,204.80`, FBA
+`€11,814.06`/`€11,580.80`, and FCA `-€2,311.00`/`-€2,193.30`. The parity gate
+remains closed.
 
 Strict USD3M fit failures now stop rather than substituting the generic
 bootstrap, and QuantLib is listed as a runtime dependency. The two prior curve

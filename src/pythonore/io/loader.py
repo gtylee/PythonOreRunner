@@ -143,7 +143,10 @@ class XVALoader:
             fixings = ()
 
         xml_buffers = _load_known_xml_buffers(ore_path, setup, analytics, input_path)
-        model_day_counter = "A365F"
+        # Match ORE ScenarioGeneratorData: the default simulation/event clock
+        # is Actual/Actual(ISDA). Using A365F here gives date-backed products
+        # (notably FX forwards) a different maturity time than the runtime grid.
+        model_day_counter = "ActualActual(ISDA)"
         simulation_root = ET.fromstring(xml_buffers.get("simulation.xml", "<Simulation/>"))
         model_day_counter = (simulation_root.findtext("./DayCounter") or model_day_counter).strip()
 
