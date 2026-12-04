@@ -606,3 +606,16 @@ simulation cube's t0 mark differs from standalone pricing by about `€53,843`.
 With no active CSA, this points next to simulation-cube valuation conventions
 and market state (including native `cubeNpvOverlay` behavior), before any
 collateral changes.
+
+As a separate native control, setting `cubeNpvOverlay=Y` on the simulation
+analytic (not in `simulation.xml`) changes ORE t0 EPE to `€1,682,932.88`, in
+line with its standalone `NPV(Base)`; the default no-overlay t0 EPE remains
+`€1,629,089.38`. Running Python with the same analytic flag gives t0 EPE
+`€1,682,933.86`. The overlay is therefore a demonstrated configuration
+semantic, but it does not eliminate later-date differences: against fresh ORE
+with overlay enabled, max EPE/ENE differences are `€105,266.59`/`€103,298.37`.
+XVA is Python/ORE-with-overlay CVA `€62,276.61/€64,922.41`, DVA
+`€79,480.39/€79,000.65`, FBA `€38,886.11/€38,174.99`, FCA
+`-€9,982.52/-€10,377.74`. Keep the distinction between default ORE and
+overlay-enabled ORE explicit; neither comparison currently meets the complete
+exposure/XVA acceptance criteria.
