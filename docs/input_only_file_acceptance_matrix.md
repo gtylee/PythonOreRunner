@@ -378,16 +378,32 @@ one-trade swap portfolio through the native input-only portfolio runtime. The
 end-to-end regression confirms the runtime completes with one trade, reports
 `ore_output_artifacts_used_by_runtime=false`, and creates no ORE output tree.
 
-**Remaining blocker:** ORE's exported scenario data has rates, FX and
-numeraire, but not scenario discount curves or coupon-level PVs. The aggregate
-cube cannot distinguish forward-fixing, discounting or leg conversion as the
-source of the later closeout level offset. Do not tune the Python mark to the
-cube. The next discriminating experiment is a temporary ORE diagnostic build
-that exports, for the first paired date/path, the two USD Swap_3 leg NPVs and
-the simulation-market discount factors/fixings used by the AMC calculator; if
-that build is unavailable, reproduce the AMC calculator's state-dependent leg
-valuation with native ORE using its serialized path data, separately from the
-Python process.
+**Remaining blocker:** A temporary build at the exact Engine revision was
+compiled in an isolated worktree and instrumented the native trade calculator
+for the paired dates and paths. At the first paired closeout (Feb 19 valuation,
+Mar 4 closeout, path 0), ORE reports USD fixed/floating leg NPVs of
+`+$8,223,380/-$6,422,990`; the Python model reports approximately
+`+$8,230,167/-$6,342,310` for the corresponding date/path. The fixed-leg
+difference is small relative to the roughly `$80.7k` floating-leg difference.
+For the Apr 22–Jul 22 USD3M coupon, ORE's scenario fixing is `0.00829396`,
+whereas Python's conditional model forward is `0.00952390`; Python's
+deterministic forward from its configured curve is `0.00950956`. The coupon
+accrual (`0.2527777778`) and payment date agree. This establishes that the
+residual is already present in the floating-forward valuation and is not
+explained by the reporting FX conversion or fixed-leg valuation. It does not
+yet establish why the configured Python forward/model differs from ORE's
+scenario fixing. No calibration or mark was adjusted to fit the cube.
+
+The native trace also confirms that at Mar 4 sticky closeout ORE retains the
+Feb 19 evaluation date, uses the Mar 4 scenario, and leaves the Apr 20 fixing
+projected. At Apr 29 closeout it retains Apr 15 as evaluation date. Thus the
+sticky fixing-manager convention is reproduced by the native diagnostic, but
+it does not account for the first two residuals, which occur before any reset
+crosses the MPOR. The remaining discriminating step is to trace the actual
+simulation-market forward curve/index mapping and calibrated model state used
+by native ORE against Python's configured forward curve and conditional-bond
+calculation at the same dates. Keep acceptance closed until that mapping and
+the resulting trade-level exposure/XVA comparisons are reconciled.
 
 ## Sticky-date fixing convention trace (local Engine source revision)
 

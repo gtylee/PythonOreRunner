@@ -153,11 +153,11 @@ def _apply_cube_npv_overlay(
     t0_index: int,
     pricing_t0_value: np.ndarray | float,
 ) -> np.ndarray:
-    """Apply ORE's additive pricing-versus-simulation t0 correction to a cube.
+    """Apply ORE's additive pricing-versus-simulation t0 correction to depth 0.
 
-    ORE adds this trade-specific correction to every date/sample in the raw
-    NPV cube, not only to the t0 cell. Callers keep standalone pricing values
-    separately for the NPV report.
+    ORE's OverlayNPVCube adds the correction to every date/sample in depth 0,
+    not only to the t0 cell. Closeout marks at depth 1 are left unchanged.
+    Callers keep standalone pricing values separately for the NPV report.
     """
     values = np.asarray(npv_paths, dtype=float)
     if values.ndim != 2:
@@ -176,6 +176,23 @@ def _apply_cube_npv_overlay(
         )
     values += correction[np.newaxis, :]
     return values
+
+
+def _apply_cube_npv_overlay_to_depth_zero(
+    default_npv_paths: np.ndarray,
+    closeout_npv_paths: np.ndarray,
+    *,
+    t0_index: int,
+    pricing_t0_value: np.ndarray | float,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Apply ORE's cube overlay to depth 0 while preserving closeout depth 1."""
+    closeout = np.asarray(closeout_npv_paths, dtype=float).copy()
+    _apply_cube_npv_overlay(
+        default_npv_paths,
+        t0_index=t0_index,
+        pricing_t0_value=pricing_t0_value,
+    )
+    return default_npv_paths, closeout
 
 
 def _content_fingerprint(value: object) -> str:
@@ -1460,13 +1477,19 @@ class PythonLgmAdapter:
                         np.mean(np.asarray(standalone_t0_value, dtype=float))
                     )
                 if standalone_t0_value is not None and cube_npv_overlay:
-                    # ORE corrects every cube date by the difference between
-                    # standalone pricing NPV and the simulation cube's t0 NPV.
-                    _apply_cube_npv_overlay(
+                    # ORE's OverlayNPVCube adjusts default NPV (depth 0) at all
+                    # dates. Closeout NPV (depth 1) remains the raw simulation
+                    # value, so preserve it before applying the correction.
+                    vals, closeout_npv_paths = _apply_cube_npv_overlay_to_depth_zero(
                         vals,
+                        vals[obs_closeout_idx, :],
                         t0_index=int(valuation_idx[0]),
                         pricing_t0_value=np.asarray(standalone_t0_value, dtype=float),
                     )
+                else:
+                    closeout_npv_paths = vals[obs_closeout_idx, :]
+            else:
+                closeout_npv_paths = vals[obs_closeout_idx, :]
             pricing_npv_by_trade[spec.trade.trade_id] = (
                 float(standalone_t0_npv)
                 if standalone_t0_npv is not None
@@ -1623,7 +1646,7 @@ class PythonLgmAdapter:
                     inputs.observation_closeout_times,
                 )
             else:
-                closeout_npv_raw = vals[obs_closeout_idx, :]
+                closeout_npv_raw = closeout_npv_paths
             # ORE CubeInterpretation::getCloseOutNpv divides the closeout-date
             # cube mark by the numeraire at the valuation/default date.
             vals_xva_obs = normalize_ore_closeout_paths(
@@ -1653,7 +1676,7 @@ class PythonLgmAdapter:
                 "npv_mean": np.mean(vals[valuation_idx, :], axis=1).tolist(),
                 "npv_xva_mean": np.mean(vals_xva[valuation_idx, :], axis=1).tolist(),
                 "closeout_times": inputs.observation_closeout_times.tolist(),
-                "closeout_npv_mean": np.mean(vals[obs_closeout_idx, :], axis=1).tolist(),
+                "closeout_npv_mean": np.mean(closeout_npv_paths, axis=1).tolist(),
                 "valuation_epe": np.mean(np.maximum(vals_xva_val, 0.0), axis=1).tolist(),
                 "valuation_ene": np.mean(np.maximum(-vals_xva_val, 0.0), axis=1).tolist(),
                 "closeout_epe": np.mean(np.maximum(vals_xva_obs, 0.0), axis=1).tolist(),
@@ -1667,7 +1690,7 @@ class PythonLgmAdapter:
             if store_npv_cube_paths:
                 cube_payload["npv_paths"] = vals[valuation_idx, :].tolist()
                 cube_payload["npv_xva_paths"] = vals_xva[valuation_idx, :].tolist()
-                cube_payload["closeout_npv_paths"] = vals[obs_closeout_idx, :].tolist()
+                cube_payload["closeout_npv_paths"] = closeout_npv_paths.tolist()
                 cube_payload["closeout_npv_xva_paths"] = vals_xva_obs.tolist()
                 cube_payload["dates"] = obs_dates
                 cube_payload["closeout_dates"] = obs_dates

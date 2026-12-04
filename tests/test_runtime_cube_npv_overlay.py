@@ -5,7 +5,10 @@ from pathlib import Path
 
 import numpy as np
 
-from pythonore.runtime.runtime_impl import _apply_cube_npv_overlay
+from pythonore.runtime.runtime_impl import (
+    _apply_cube_npv_overlay,
+    _apply_cube_npv_overlay_to_depth_zero,
+)
 from pythonore.workflows.ore_snapshot_cli import _python_cube_npv_overlay_setting
 from pythonore.workflows.ore_snapshot_cli import _write_ore_compatible_reports
 
@@ -83,6 +86,31 @@ class TestRuntimeCubeNpvOverlay(unittest.TestCase):
 
         np.testing.assert_allclose(result, [[100.0, 200.0], [110.0, 210.0], [120.0, 220.0]])
         self.assertIs(result, paths)
+
+    def test_overlay_changes_default_depth_but_preserves_closeout_depth(self):
+        default_paths = np.asarray(
+            [
+                [90.0, 210.0],
+                [100.0, 220.0],
+                [110.0, 230.0],
+            ]
+        )
+        closeout_paths = np.asarray([[80.0, 190.0], [95.0, 205.0]])
+
+        adjusted_default, preserved_closeout = _apply_cube_npv_overlay_to_depth_zero(
+            default_paths,
+            closeout_paths,
+            t0_index=0,
+            pricing_t0_value=np.asarray([100.0, 200.0]),
+        )
+
+        np.testing.assert_allclose(
+            adjusted_default,
+            [[100.0, 200.0], [110.0, 210.0], [120.0, 220.0]],
+        )
+        np.testing.assert_array_equal(preserved_closeout, closeout_paths)
+        self.assertIs(adjusted_default, default_paths)
+        self.assertIsNot(preserved_closeout, closeout_paths)
 
     def test_overlay_accepts_scalar_pricing_value_and_checks_shape(self):
         paths = np.asarray([[1.0, 1.0], [2.0, 3.0]])
