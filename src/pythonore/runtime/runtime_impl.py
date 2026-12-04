@@ -10067,19 +10067,23 @@ def _netting_set_collateral_end_time(inputs: _PythonLgmInputs, netting_set: str)
     for spec in inputs.trade_specs:
         if str(spec.trade.netting_set) != str(netting_set):
             continue
+        trade_payment_times: list[float] = []
         legs = spec.legs or {}
         for key in ("fixed_pay_time", "float_pay_time", "pay_time"):
             values = np.asarray(legs.get(key, []), dtype=float)
-            payment_times.extend(float(x) for x in values[np.isfinite(values)] if x >= 0.0)
+            trade_payment_times.extend(float(x) for x in values[np.isfinite(values)] if x >= 0.0)
         for rate_leg in legs.get("rate_legs", ()):
             values = np.asarray(rate_leg.get("pay_time", []), dtype=float)
-            payment_times.extend(float(x) for x in values[np.isfinite(values)] if x >= 0.0)
+            trade_payment_times.extend(float(x) for x in values[np.isfinite(values)] if x >= 0.0)
         sticky = spec.sticky_state or {}
         values = np.asarray(sticky.get("pay_time", []), dtype=float)
-        payment_times.extend(float(x) for x in values[np.isfinite(values)] if x >= 0.0)
-        product_maturity = getattr(spec.trade.product, "maturity_years", None)
-        if product_maturity is not None and np.isfinite(float(product_maturity)):
-            payment_times.append(max(float(product_maturity), 0.0))
+        trade_payment_times.extend(float(x) for x in values[np.isfinite(values)] if x >= 0.0)
+        if trade_payment_times:
+            payment_times.extend(trade_payment_times)
+        else:
+            product_maturity = getattr(spec.trade.product, "maturity_years", None)
+            if product_maturity is not None and np.isfinite(float(product_maturity)):
+                payment_times.append(max(float(product_maturity), 0.0))
     if not payment_times or not np.asarray(inputs.valuation_times).size:
         return None
     portfolio_maturity = min(max(payment_times), float(np.max(inputs.valuation_times)))

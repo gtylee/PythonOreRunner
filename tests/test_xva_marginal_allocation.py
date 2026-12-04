@@ -67,6 +67,29 @@ def test_csa_account_closes_after_portfolio_maturity_plus_mpor():
     np.testing.assert_allclose(closed[2:], 0.0)
 
 
+def test_scheduled_cashflows_override_product_maturity_metadata_for_csa_close():
+    from types import SimpleNamespace
+
+    inputs = SimpleNamespace(
+        trade_specs=[
+            SimpleNamespace(
+                trade=SimpleNamespace(
+                    netting_set="NS1",
+                    product=SimpleNamespace(maturity_years=9.530458590006845),
+                ),
+                legs={"fixed_pay_time": np.array([8.71038251, 8.737704918032787])},
+                sticky_state=None,
+            )
+        ],
+        valuation_times=np.array([0.0, 10.0]),
+        mpor=SimpleNamespace(mpor_years=0.038329911019849415),
+    )
+
+    end_time = _netting_set_collateral_end_time(inputs, "NS1")
+
+    assert end_time == pytest.approx(8.737704918032787 + 0.038329911019849415)
+
+
 def test_marginal_allocation_uses_proportional_and_equal_split_branches():
     netting = np.array([[80.0, 0.25]])
     collateral = np.array([[30.0, 0.05]])

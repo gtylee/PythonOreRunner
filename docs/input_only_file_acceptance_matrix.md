@@ -821,3 +821,55 @@ The 128-path fresh input-only Python run reports CVA/DVA/FBA/FCA of
 `€5,913/€15,322/€7,347/-€946`. The FX path improvement therefore does not
 establish XVA parity. The active-CSA case remains diagnostic-only pending
 further reconciliation of scenario marks and collateral exposure.
+
+### Active-CSA depth and collateral reconciliation (4 Dec 2026)
+
+This is a fresh, isolated 128-path run of the single-`Swap_3`, active-CSA
+2W-sticky-MPOR case, seed 42, Sobol bridge. Python received only 48 copied raw
+input files (`Examples/Input` and `Examples/ExposureWithCollateral/Input`);
+its output root was separate, and `ore_output_artifacts_used_by_runtime` is
+`false`. Native `rawcube.csv`, `netcube.csv` and reports were read only by this
+offline comparator.
+
+ORE source `orea/cube/overlaynpvcube.cpp` defines the depth-0 overlay as the
+pricing NPV minus the unoverlaid cube's t0 value; depth 1 is unchanged. In this
+case the independent pricing NPV is `€1,682,932.84`, the unoverlaid native
+depth-0 t0 mark is `€1,629,089.38`, and the resulting correction is
+`€53,843.46`. Native depth-0 marks at Feb 19 are `€53,843.46` above the
+separate no-overlay run. Python's overlay on/off runs differ by less than
+`€1` in the Feb 19 default mark and CVA, so Python currently lacks the native
+unoverlaid t0 cube basis needed to reproduce this source-defined correction.
+The cause is now localized to default depth-0 initialization; no native output
+was used to adjust Python runtime values.
+
+Until the CSA account closes, native mean depth-0 marks equal the reported
+ExpectedCollateral to within half a cent through Oct 18, 2024; on Nov 15, after
+the Nov 1 trade maturity, the difference is `€2.85`. The native ExpectedCollateral
+report is zero from Nov 29 even though rawcube depth 0 still contains the
+`€53,843.46` overlay. Netcube and exposure are zero then. This is why rawcube
+depth 0 is a valid collateral proxy only while the account remains open.
+Before closure, native depth-1 minus depth-0 tracks netcube closely (Feb 19
+pathwise RMSE `€210`), with the small residual reflecting carry/numeraire
+handling.
+
+Python had also kept this account open too long because it took the later
+`product.maturity_years` value (`9.53046`) over actual scheduled payments
+ending at `8.73770` (ORE maturity Nov 1, 2024). The runtime now uses scheduled
+cashflow maturity when payment dates exist, and uses product maturity only as
+a fallback when they do not. A clean-input rerun now zeros collateral and
+exposure on Nov 29, matching ORE's account closure; regression coverage checks
+that stale product-maturity metadata cannot override a live payment schedule.
+
+The remaining CVA residual is quantified without promoting native data into
+runtime. Python's fresh input-only CVA is `€7,142.16` versus native `€5,913.41`
+(gap `€1,228.75`). Recomputing Python exposures offline with native depth-0
+collateral marks reduces Python CVA to `€6,108.47`, explaining `€1,033.70`
+(84%) of the gap. At Feb 19, Python EPE/ENE move from
+`€320,148.76/€333,788.47` to `€293,150.67/€360,659.26`; native is
+`€293,825.35/€361,273.96`. Reweighting native EPE with Python's credit curve
+gives CVA `€5,907.93`, only `€5.48` from ORE's report. The remaining
+`€195.06` after collateral replacement therefore comes mainly from later
+paired closeout marks: their RMSE reaches `€153,022` on Apr 15, 2016 and is
+larger at some later dates. The default depth-0 overlay/collateral difference
+explains most of the `€1,228.75` CVA gap; the later closeout valuation residual
+remains unresolved, so active-CSA XVA stays diagnostic-only.
