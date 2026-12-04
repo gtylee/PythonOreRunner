@@ -3486,25 +3486,6 @@ def _fit_quantlib_cross_currency_curve(
             quote_index = configured_index(
                 flat_index_name if flat_ccy == target_ccy else spread_index_name
             )
-            fx_convention_id = ""
-            # The FX spot convention for the same ordered pair supplies reset calendar/days.
-            fx_convention = next(
-                (item for item in conventions_root.findall("./FX")
-                 if (item.findtext("./SourceCurrency") or "").strip().upper() == source_ccy
-                 and (item.findtext("./TargetCurrency") or "").strip().upper() == target_ccy),
-                None,
-            ) if conventions_root is not None else None
-            if fx_convention is None and conventions_root is not None:
-                fx_convention = next(
-                    (item for item in conventions_root.findall("./FX")
-                     if (item.findtext("./SourceCurrency") or "").strip().upper() == target_ccy
-                     and (item.findtext("./TargetCurrency") or "").strip().upper() == source_ccy),
-                    None,
-                )
-            if fx_convention is None:
-                raise ValueError(f"curve {curve_id} requires an FX convention for {source_ccy}/{target_ccy}")
-            fx_reset_days = int(fx_convention.findtext("./SpotDays") or "0")
-            fx_reset_calendar = _ql_ore_joint_calendar(fx_convention.findtext("./AdvanceCalendar") or "")
             settlement_days = int(convention.findtext("./SettlementDays") or "0")
             settlement_calendar = _ql_ore_joint_calendar(convention.findtext("./SettlementCalendar") or "")
             roll = (convention.findtext("./RollConvention") or "MF").strip().upper()
@@ -3551,8 +3532,6 @@ def _fit_quantlib_cross_currency_curve(
                             collateral_is_base,
                             basis_on_base,
                             base_leg_resets,
-                            fxResetFixingDays=fx_reset_days,
-                            fxResetFixingCalendar=fx_reset_calendar,
                         )
                     )
                 else:
