@@ -717,8 +717,55 @@ For no CSA, the same fresh run gives CVA `€62,267.62/€64,922.41`, DVA
 no-CSA control, while the active-CSA aggregation adds a separate, larger CVA
 residual. Both cases remain diagnostic-only. The second pricing-context
 question is resolved: it is the opt-in sticky-closeout candidate described
-above, not a shifted production path. The next experiment should compare the
-native applied conditional curve nodes and FX state against the candidate's
-valuation-date conditional market construction at matched states, then rerun
-both no-CSA and active-CSA comparisons only if a source-supported correction
-is found.
+above, not a shifted production path.
+
+### Matched active-CSA state, curve-node and FX trace
+
+To avoid mixing the active CSA configuration with the no-CSA closeout XML, I
+copied the active case's raw `Input` tree into separate fresh Python and native
+directories and reran both with 128 paths, seed 42, and Sobol Brownian bridge.
+The Python CLI used its normal `ore.xml` entry point; the configured
+`Output/overlay` directory was absent in the Python case. A temporary native
+diagnostic logged the actual applied USD discount and USD-LIBOR-3M forwarding
+curve values at 3M, 6M and 1Y, plus FX spot, for matching path IDs. No output
+artifact was exposed to Python.
+
+The USD LGM state is closely paired: at the Feb 19 observation, paths 0, 1
+and 127 differ from native by less than `2.2e-6`; at the Mar 4 closeout, by
+less than `5.3e-6`. The state therefore does not explain the measured market
+node differences. For path 0, the actual conditional node comparisons are:
+
+| Date / measure | Python | Native ORE | Python minus ORE |
+| --- | ---: | ---: | ---: |
+| Feb 19, USD3M forward DF, 3M node | 0.99828285 | 0.99796681 | +0.00031604 |
+| Feb 19, USD discount DF, 3M node | 0.99819207 | 0.99785949 | +0.00033258 |
+| Feb 19, USD3M forward DF, 6M node | 0.99620074 | 0.99588409 | +0.00031665 |
+| Feb 19, USD discount DF, 6M node | 0.99576539 | 0.99539066 | +0.00037473 |
+| Feb 19, USD3M forward DF, 1Y node | 0.99170214 | 0.99135874 | +0.00034340 |
+| Feb 19, USD discount DF, 1Y node | 0.99024510 | 0.98982376 | +0.00042135 |
+| Mar 4 closeout, USD3M forward DF, 3M node | 0.99854803 | 0.99791343 | +0.00063461 |
+| Mar 4 closeout, USD discount DF, 3M node | 0.99843621 | 0.99775320 | +0.00068301 |
+| Mar 4 closeout, USD3M forward DF, 6M node | 0.99644989 | 0.99581022 | +0.00063967 |
+| Mar 4 closeout, USD discount DF, 6M node | 0.99603766 | 0.99528884 | +0.00074882 |
+| Mar 4 closeout, USD3M forward DF, 1Y node | 0.99201018 | 0.99131701 | +0.00069317 |
+| Mar 4 closeout, USD discount DF, 1Y node | 0.99044061 | 0.98955875 | +0.00088185 |
+
+Paths 1 and 127 show the same direction of node bias. The USD/EUR spot path
+also differs by an almost path-independent factor: Python/native is about
+`0.999527` on Feb 19 (roughly `-4.7 bp`) and `0.999026` on Mar 4 (roughly
+`-9.7 bp`) for each of the three sampled paths. This is consistent with a
+deterministic carry/drift difference and does not support an FX coordinate
+index shift. The spot gap grows over time; no correction was applied.
+
+The native generator's source uses `ModelImpliedYtsFwdFwdCorrected` and
+`discountBond(t, t + tenor, state, targetCurve)` for both rate curve families.
+Python's conditional-DF implementation has the same Gaussian form. Yet with
+paired states and matched raw inputs, both USD curve node families differ, and
+the FX spot level accumulates a stable relative offset. This pass therefore
+does not identify a safe correction. The remaining blocker is the dynamic
+curve/model parameter mapping (including `H(t)`, `zeta(t)`, target-curve ratios
+and FX carry inputs) between ORE's calibrated model and Python's runtime.
+Next compare those quantities directly at Feb 19 and Mar 4 for USD discount,
+USD3M forwarding, EUR discount and the USD/EUR FX drift; then change code only
+if a specific source-level mismatch is demonstrated. Keep active-CSA XVA
+acceptance gated.
