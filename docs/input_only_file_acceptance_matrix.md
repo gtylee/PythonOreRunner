@@ -873,3 +873,33 @@ paired closeout marks: their RMSE reaches `€153,022` on Apr 15, 2016 and is
 larger at some later dates. The default depth-0 overlay/collateral difference
 explains most of the `€1,228.75` CVA gap; the later closeout valuation residual
 remains unresolved, so active-CSA XVA stays diagnostic-only.
+
+The per-path no-overlay comparison narrows the first mismatch further. At t0,
+the independent Python cube mark is `€1,682,934.50`, within `€1.66` of the
+pricing report NPV, while the native no-overlay simulation cube mark is
+`€1,629,089.38`. On the first future observation (Feb 19), Python and native
+no-overlay default marks instead agree closely across 128 paired paths:
+mean bias `-€24.78`, RMSE `€1,413`, maximum absolute residual `€4,485`. Mar 4
+RMSE is `€2,083`, and Apr 15 RMSE is `€3,420`. Later default marks also diverge
+(Jan 2018 RMSE `€16,898`; Oct 2020 RMSE `€31,763`, maximum residual
+`€120,382`), so a t0-only adjustment will not settle all later path errors.
+The native overlay adds exactly `€53,843.4645`–`€53,843.4646` to every
+depth-zero cell in this case; Python's overlay-on and overlay-off outputs
+differ by less than `€1` at the first observation. Thus the measured CVA
+benefit from substituting native default collateral is the t0 overlay basis
+carried through the active margin path, not a broad error in the first-date
+Python scenario valuation.
+
+ORE source locates the convention: `XvaAnalyticImpl::setUpConfigurations()`
+sets a distinct exposure simulation market; `ValuationEngine::buildCube()`
+calls `calculateT0()` on that market; `NPVCalculator::npv()` writes instrument
+NPV times the simulation-market FX rate divided by its numeraire. The overlay
+then adds the independently priced NPV minus that simulation cube t0 value to
+depth zero only. Python's current t0 path starts from its independent pricing
+value, so it cannot produce ORE's `€1,629,089.38` anchor from the existing
+input-only path. The isolated native diagnostic binary does not log t0
+instrument/curve internals, and no additional native build or runtime
+output-dependent adjustment was made in this pass. The next diagnostic needs
+to expose the t0 simulation-market USD discount/forward curves, FX conversion,
+numeraire and the two swap leg NPVs, then reproduce that configuration from
+raw inputs in Python before considering a correction.
