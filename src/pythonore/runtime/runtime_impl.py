@@ -38,6 +38,7 @@ unit-test assertions without requiring the full LGM or SWIG stack.
 """
 from __future__ import annotations
 
+import calendar
 import contextlib
 import csv
 from dataclasses import replace
@@ -3285,20 +3286,23 @@ class PythonLgmAdapter:
             model_day_counter = self._day_counter_from_sim_xml(xml.get("simulation.xml", ""))
             curve_time_cache: Dict[Tuple[float, str], float] = {}
 
-            def curve_time_from_model_time(model_time: float, curve_dc: str) -> float:
-                key = (float(model_time), str(curve_dc).upper())
-                if key in curve_time_cache:
-                    return curve_time_cache[key]
+            def model_date_from_time(model_time: float) -> date:
                 approximate_days = int(round(float(model_time) * 365.25))
                 approximate_date = asof_date + timedelta(days=approximate_days)
                 candidates = (approximate_date + timedelta(days=offset) for offset in range(-2, 3))
-                event_date = min(
+                return min(
                     candidates,
                     key=lambda candidate: abs(
                         self._irs_utils._time_from_dates(asof_date, candidate, model_day_counter)
                         - float(model_time)
                     ),
                 )
+
+            def curve_time_from_model_time(model_time: float, curve_dc: str) -> float:
+                key = (float(model_time), str(curve_dc).upper())
+                if key in curve_time_cache:
+                    return curve_time_cache[key]
+                event_date = model_date_from_time(model_time)
                 result_time = float(self._irs_utils._time_from_dates(asof_date, event_date, curve_dc))
                 curve_time_cache[key] = result_time
                 return result_time
@@ -3389,6 +3393,159 @@ class PythonLgmAdapter:
                 )
                 for ccy, curve in forward_curves.items()
             }
+
+            # ORE's ScenarioSimMarket does not keep the original index curve
+            # interpolation. It samples each configured index at the common
+            # YieldCurves/Configuration tenor dates, then rebuilds a log-linear
+            # discount curve on the index's own day-counter time axis. Keep this
+            # exposure-only representation separate from the raw fitted curves
+            # used above for trade calibration and standalone marks.
+            simulation_forward_curves_by_name: Dict[str, Callable[[float], float]] = {}
+            try:
+                sim_root = ET.fromstring(xml.get("simulation.xml", ""))
+                curve_configs = sim_root.findall("./Market/YieldCurves/Configuration")
+                if not curve_configs:
+                    curve_configs = sim_root.findall("./Simulation/Market/YieldCurves/Configuration")
+                default_curve_config = next(
+                    (node for node in curve_configs if not node.get("curve")), None
+                )
+                curve_tenors: Dict[str, List[str]] = {}
+                for node in curve_configs:
+                    curve_key = str(node.get("curve", "")).strip().upper()
+                    node_tenors = [
+                        part.strip().upper()
+                        for part in (node.findtext("./Tenors") or "").split(",")
+                        if part.strip()
+                    ]
+                    if curve_key:
+                        curve_tenors[curve_key] = node_tenors
+                sim_tenors = [
+                    part.strip().upper()
+                    for part in (
+                        default_curve_config.findtext("./Tenors") if default_curve_config is not None else ""
+                    ).split(",")
+                    if part.strip()
+                ]
+                sim_interpolation = (
+                    (default_curve_config.findtext("./Interpolation") if default_curve_config is not None else None)
+                    or "LogLinear"
+                ).strip().lower()
+                sim_extrapolation = (
+                    (default_curve_config.findtext("./Extrapolation") if default_curve_config is not None else None)
+                    or "FlatFwd"
+                ).strip().lower()
+                if sim_extrapolation in {"y", "yes", "true", "1", "n", "no", "false", "0"}:
+                    # ORE keeps this legacy boolean spelling as FlatFwd.
+                    sim_extrapolation = "flatfwd"
+                sim_index_names = {
+                    (node.text or "").strip().upper()
+                    for node in sim_root.findall("./Market/Indices/Index")
+                    if (node.text or "").strip()
+                }
+                if sim_index_names and not sim_tenors and not any(curve_tenors.values()):
+                    raise EngineRunError(
+                        "ScenarioSimMarket has configured indices but no index-curve tenor grid"
+                    )
+                if (
+                    (sim_tenors or any(curve_tenors.values()))
+                    and sim_index_names
+                    and sim_interpolation not in {"loglinear", "linearzero"}
+                ):
+                    raise EngineRunError(
+                        f"Unsupported ScenarioSimMarket index interpolation '{sim_interpolation}'"
+                    )
+                if sim_extrapolation not in {"flatfwd", "flatzero"}:
+                    raise EngineRunError(
+                        f"Unsupported ScenarioSimMarket index extrapolation '{sim_extrapolation}'"
+                    )
+
+                def add_period(start: date, token: str) -> date:
+                    match = re.fullmatch(r"([0-9]+)([DWMY])", token)
+                    if match is None:
+                        raise EngineRunError(
+                            f"Unsupported ScenarioSimMarket index tenor '{token}'"
+                        )
+                    amount, unit = int(match.group(1)), match.group(2)
+                    if unit == "D":
+                        return start + timedelta(days=amount)
+                    if unit == "W":
+                        return start + timedelta(days=7 * amount)
+                    months = amount * (12 if unit == "Y" else 1)
+                    month_index = start.year * 12 + (start.month - 1) + months
+                    year, month = divmod(month_index, 12)
+                    month += 1
+                    day = min(start.day, calendar.monthrange(year, month)[1])
+                    return date(year, month, day)
+
+                for index_name in sorted(sim_index_names):
+                    source_curve = forward_curves_by_name.get(index_name)
+                    if source_curve is None:
+                        continue
+                    index_tenors = curve_tenors.get(index_name, sim_tenors)
+                    if not index_tenors:
+                        raise EngineRunError(
+                            f"ScenarioSimMarket has no tenor grid for configured index '{index_name}'"
+                        )
+                    index_dc = index_curve_day_counter(index_name)
+                    node_x = [0.0]
+                    node_y = [1.0]
+                    for tenor in index_tenors:
+                        node_date = add_period(asof_date, tenor)
+                        model_t = self._irs_utils._time_from_dates(asof_date, node_date, model_day_counter)
+                        curve_t = self._irs_utils._time_from_dates(asof_date, node_date, index_dc)
+                        node_x.append(float(curve_t))
+                        node_y.append(max(float(source_curve(model_t)), 1.0e-18))
+                    order = np.argsort(np.asarray(node_x, dtype=float))
+                    knot_times = np.asarray(node_x, dtype=float)[order]
+                    knot_dfs = np.asarray(node_y, dtype=float)[order]
+                    log_dfs = np.log(knot_dfs)
+
+                    def make_sim_curve(
+                        x: np.ndarray,
+                        ylog: np.ndarray,
+                        *,
+                        day_counter: str,
+                        interpolation: str,
+                        extrapolation: str,
+                    ):
+                        def evaluate(model_t: float) -> float:
+                            event_date = model_date_from_time(float(model_t))
+                            t_curve = float(self._irs_utils._time_from_dates(asof_date, event_date, day_counter))
+                            if interpolation == "linearzero":
+                                zeros = -ylog[1:] / np.maximum(x[1:], 1.0e-16)
+                                if t_curve >= x[-1]:
+                                    if extrapolation == "flatzero":
+                                        return math.exp(-float(zeros[-1]) * t_curve)
+                                    zero_slope = float((zeros[-1] - zeros[-2]) / (x[-1] - x[-2]))
+                                    fwd_last = float(zeros[-1] + x[-1] * zero_slope)
+                                    return math.exp(
+                                        -float(zeros[-1]) * x[-1] - fwd_last * (t_curve - x[-1])
+                                    )
+                                zero = float(np.interp(t_curve, x[1:], zeros))
+                                return math.exp(-zero * t_curve)
+                            if t_curve <= x[0]:
+                                return 1.0
+                            if t_curve >= x[-1]:
+                                if extrapolation == "flatzero":
+                                    z = -ylog[-1] / max(x[-1], 1.0e-16)
+                                    return math.exp(-z * t_curve)
+                                slope = (ylog[-1] - ylog[-2]) / (x[-1] - x[-2])
+                                return math.exp(ylog[-1] + slope * (t_curve - x[-1]))
+                            return math.exp(float(np.interp(t_curve, x, ylog)))
+
+                        evaluate.curve_day_counter = day_counter  # type: ignore[attr-defined]
+                        evaluate.model_day_counter = model_day_counter  # type: ignore[attr-defined]
+                        return evaluate
+
+                    simulation_forward_curves_by_name[index_name] = make_sim_curve(
+                        knot_times,
+                        log_dfs,
+                        day_counter=index_dc,
+                        interpolation=sim_interpolation,
+                        extrapolation=sim_extrapolation,
+                    )
+            except ET.ParseError as exc:
+                raise EngineRunError(f"Invalid simulation.xml while building simulation index curves: {exc}") from exc
             base_dc = discount_curve_dcs.get(model_ccy.upper(), "A365F")
             xva_discount_curve = curve_in_model_time(xva_discount_curve, base_dc)
             funding_borrow_curve = curve_in_model_time(funding_borrow_curve, base_dc)
@@ -3509,6 +3666,7 @@ class PythonLgmAdapter:
             forward_curves=forward_curves,
             forward_curves_by_tenor=forward_curves_by_tenor,
             forward_curves_by_name=forward_curves_by_name,
+            simulation_forward_curves_by_name=simulation_forward_curves_by_name if curve_source == "ore_quote_fit" else {},
             swap_index_forward_tenors=swap_index_forward_tenors,
             inflation_curves=inflation_curves,
             xva_discount_curve=xva_discount_curve,
@@ -6629,7 +6787,7 @@ class PythonLgmAdapter:
         index_name = str(
             legs.get("float_index", spec.trade.additional_fields.get("index", _default_index_for_ccy(ccy)))
         )
-        p_fwd = self._resolve_index_curve(inputs, ccy, index_name)
+        p_fwd = self._resolve_index_curve(inputs, ccy, index_name, simulation=False)
 
         fixed_pay = np.asarray(legs.get("fixed_pay_time", []), dtype=float)
         fixed_amount = np.asarray(legs.get("fixed_amount", []), dtype=float)
@@ -7301,6 +7459,8 @@ class PythonLgmAdapter:
         inputs: _PythonLgmInputs,
         ccy: str,
         index_name: str,
+        *,
+        simulation: bool = True,
     ) -> Callable[[float], float]:
         key = str(index_name).strip().upper()
         if key in {"USD-SIFMA-1W", "USD-SIFMA-7D"}:
@@ -7308,6 +7468,8 @@ class PythonLgmAdapter:
         elif key in {"USD-BMA-1W", "USD-BMA-7D"}:
             key = "USD-BMA"
         family = _forward_index_family(key, inputs.swap_index_forward_tenors)
+        if simulation and key and key in inputs.simulation_forward_curves_by_name:
+            return inputs.simulation_forward_curves_by_name[key]
         if key and key in inputs.forward_curves_by_name:
             return inputs.forward_curves_by_name[key]
         normalized_key = _normalize_curve_lookup_key(key)

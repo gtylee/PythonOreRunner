@@ -273,6 +273,58 @@ def test_input_only_runtime_uses_configured_gbp6m_curve():
         )
 
 
+def test_input_only_sim_market_rebuilds_configured_usd3m_index_curve():
+    import shutil
+    import tempfile
+
+    examples_dir = REPO_ROOT / "Examples"
+    with tempfile.TemporaryDirectory() as tmp:
+        examples_copy = Path(tmp) / "Examples"
+        case_input = examples_copy / "ExposureWithCollateral" / "Input"
+        case_input.parent.mkdir(parents=True)
+        shutil.copytree(examples_dir / "ExposureWithCollateral" / "Input", case_input)
+        shutil.copytree(examples_dir / "Input", examples_copy / "Input")
+        assert not (case_input.parent / "Output").exists()
+        assert not (case_input.parent / "ExpectedOutput").exists()
+
+        snapshot = XVALoader.from_files(str(case_input), ore_file="ore.xml")
+        snapshot = replace(
+            snapshot,
+            config=replace(
+                snapshot.config,
+                params={
+                    **snapshot.config.params,
+                    "python.curve_fit_mode": "ore_fit",
+                    "python.strict_ore_inputs": "Y",
+                    "python.use_ore_output_curves": "N",
+                },
+            ),
+        )
+        adapter = PythonLgmAdapter(fallback_to_swig=False)
+        adapter._ensure_py_lgm_imports()
+        inputs = adapter._extract_inputs(snapshot, map_snapshot(snapshot))
+        assert inputs.input_provenance["market"] == "ore_quote_fit"
+        pricing_curve = inputs.forward_curves_by_name["USD-LIBOR-3M"]
+        sim_curve = inputs.simulation_forward_curves_by_name["USD-LIBOR-3M"]
+        assert pricing_curve is not sim_curve
+
+        asof = date(2016, 2, 5)
+        start = date(2016, 4, 22)
+        end = date(2016, 7, 22)
+        model_dc = adapter._day_counter_from_sim_xml(snapshot.config.xml_buffers["simulation.xml"])
+        t_start = adapter._irs_utils._time_from_dates(asof, start, model_dc)
+        t_end = adapter._irs_utils._time_from_dates(asof, end, model_dc)
+        accrual = (end - start).days / 360.0
+        pricing_forward = (pricing_curve(t_start) / pricing_curve(t_end) - 1.0) / accrual
+        simulation_forward = (sim_curve(t_start) / sim_curve(t_end) - 1.0) / accrual
+
+        # The separate raw-input sim curve reproduces ORE's configured
+        # ScenarioSimMarket tenor-grid reconstruction; the pricing curve stays
+        # on the original configured USD3M bootstrap.
+        assert math.isclose(pricing_forward, 0.00749433683435231, rel_tol=0.0, abs_tol=1.0e-12)
+        assert math.isclose(simulation_forward, 0.00798725196599283, rel_tol=0.0, abs_tol=1.0e-12)
+
+
 def test_input_only_rates_use_configured_eur3m_fras_and_gbp_libor_fixing_lag():
     import shutil
     import tempfile

@@ -903,3 +903,69 @@ output-dependent adjustment was made in this pass. The next diagnostic needs
 to expose the t0 simulation-market USD discount/forward curves, FX conversion,
 numeraire and the two swap leg NPVs, then reproduce that configuration from
 raw inputs in Python before considering a correction.
+
+## USD3M simulation-market tenor-grid correction (2026-12-04)
+
+The preceding t0 conclusion is superseded by a source-level comparison of the
+pricing and exposure markets. ORE's `ScenarioSimMarket` starts from the raw
+configured index curve, samples its discount factors at the tenor dates in
+`simulation.xml`, then rebuilds an `InterpolatedDiscountCurve2` using the
+configured interpolation and extrapolation. Python now keeps this raw-input
+simulation index curve separate from the original fitted pricing curve. It
+uses the simulation representation for exposure-path values and retains the
+original curve for the standalone t0 valuation and overlay anchor.
+
+On the USD-LIBOR-3M coupon from 2016-04-22 to 2016-07-22, both engines use the
+same as-of date, Actual/360 index accrual, London fixing calendar, two fixing
+days, and USD discount factors. The independent ORE market probe measured:
+
+| Context | Forecast | Forward DF at 2016-04-22 | Forward DF at 2016-07-22 |
+| --- | ---: | ---: | ---: |
+| Pricing market | 0.749433683% | 0.998171627070 | 0.996284264356 |
+| Simulation market | 0.798725197% | 0.998290012721 | 0.996278526573 |
+
+The simulation curve generated from raw quotes reproduces those values to
+`1e-12`; the pricing curve remains unchanged. Fresh 128-path runs used seed 42
+and Sobol bridge, with Python input-only runtime and a separate native ORE
+baseline. Python's runtime summary reports `ore_output_artifacts_used=false`.
+
+With cube NPV overlay enabled, standalone NPV is `€1,682,933.86` in Python and
+`€1,682,932.84` in ORE, a `€1.02` difference. Time-zero exposure is
+`€1,682,933.86` versus `€1,682,932.88`. Aggregate XVA is:
+
+| Metric | Python | ORE | Difference |
+| --- | ---: | ---: | ---: |
+| CVA | €6,029.73 | €5,913.41 | +€116.32 (1.97%) |
+| DVA | €15,853.44 | €15,321.64 | +€531.80 |
+| FBA | €7,702.73 | €7,347.47 | +€355.26 |
+| FCA | -€962.92 | -€946.17 | -€16.75 |
+
+With cube NPV overlay disabled, the unoverlaid simulation t0 is `€1,629,122.78`
+in Python versus `€1,629,089.38` in ORE, a `€33.40` difference; standalone
+pricing remains on the original curve. In this run CVA differs by `€149.16`
+(2.13%), DVA by `€604.30`, FBA by `€372.64`, and FCA by `-€21.79`.
+
+The paired active-CSA closeout comparison still has residuals: on Feb 19 the
+128-path RMSE is `€2,396` (bias `-€1,187`), growing to a maximum date RMSE of
+`€307,293` on Oct 18, 2024. Netting exposure maximum absolute residuals are
+EPE `€129,470`, ENE `€100,641`, PFE `€448,108`, and ExpectedCollateral
+`€50,572` in the no-overlay run. This is a material improvement to the t0
+simulation mark, but active-CSA XVA and later exposure parity remain diagnostic
+and the file-level acceptance gate remains closed.
+
+Regression command:
+
+```bash
+/path/to/project-python -m pytest -q \
+  tests/test_xva_marginal_allocation.py \
+  tests/test_runtime_cube_npv_overlay.py \
+  tests/test_lgm_torch.py tests/test_lgm_fx_hybrid.py \
+  tests/test_lgm_fx_hybrid_torch.py \
+  tests/test_raw_quote_funding_curve_fit.py \
+  tests/test_runtime_native_workflow.py::test_model_time_to_date_uses_actual_actual_leap_year_clock \
+  tests/test_runtime_native_workflow.py::test_native_runtime_fva_with_mpor_uses_closeout_exposure_after_csa_thresholds \
+  tests/test_runtime_native_workflow.py::test_zero_threshold_csa_uses_sticky_mpor_closeout_not_same_day_valuation \
+  tests/test_runtime_native_workflow.py::test_cross_currency_csa_threshold_is_converted_to_reporting_currency
+```
+
+All 62 tests passed in 15.29 seconds.

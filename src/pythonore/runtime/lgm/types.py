@@ -69,6 +69,9 @@ class _PythonLgmInputs:
     input_fallbacks: Tuple[str, ...] = ()
     fx_forwards: Dict[str, List[Tuple[float, float]]] = field(default_factory=dict)
     fx_spots_today: Dict[str, float] = field(default_factory=dict)
+    # ScenarioSimMarket rebuilds index curves on its configured tenor grid.
+    # Keep those curves separate from the raw fitted curves used for pricing.
+    simulation_forward_curves_by_name: Dict[str, Callable[[float], float]] = field(default_factory=dict)
     discount_curve_dates: Dict[str, Tuple[str, ...]] = field(default_factory=dict)
     observation_dates: Tuple[str, ...] = ()
     discount_curve_dfs: Dict[str, Tuple[float, ...]] = field(default_factory=dict)
