@@ -3050,6 +3050,159 @@ class PythonLgmAdapter:
             forward_curves_by_name,
             xva_discount_curve,
         )
+        if curve_source == "ore_quote_fit":
+            # Trade/event times use the simulation clock (ORE defaults to
+            # Actual/Actual), while raw-quote term structures use the
+            # YieldCurveDayCounter from curveconfig.xml (A365 for the bounded
+            # EUR/USD/GBP cases). Convert through calendar dates at the curve
+            # boundary; querying A365 nodes with Actual/Actual times shifts
+            # early USD3M forwards by about 0.30 bp in leap years.
+            curve_config_root = None
+            try:
+                curve_config_root = ET.fromstring(xml.get("curveconfig.xml", ""))
+            except ET.ParseError:
+                pass
+            curve_day_counter_by_id = {
+                (node.findtext("./CurveId") or "").strip().upper(): (
+                    node.findtext("./YieldCurveDayCounter") or "A365F"
+                )
+                for node in (curve_config_root.findall("./YieldCurves/YieldCurve") if curve_config_root is not None else [])
+            }
+            ore_root = self._ore_root_from_xml(xml.get("ore.xml", ""))
+            tm_root = self._todaysmarket_root_from_xml(xml.get("todaysmarket.xml", ""))
+            pricing_config_id = (
+                (ore_root.findtext("./Markets/Parameter[@name='pricing']") if ore_root is not None else None)
+                or "default"
+            ).strip() or "default"
+            sim_config_id = (
+                (ore_root.findtext("./Markets/Parameter[@name='simulation']") if ore_root is not None else None)
+                or pricing_config_id
+            ).strip() or pricing_config_id
+
+            def curve_id_for_handle(config_id: str, section_key: str, section_tag: str, key: str) -> str:
+                if tm_root is None:
+                    return ""
+                try:
+                    section_id = self._ore_snapshot_mod._resolve_todaysmarket_section_id(
+                        tm_root, config_id, section_key, section_tag
+                    )
+                    section = tm_root.find(f"./{section_tag}[@id='{section_id}']") if section_id else None
+                    handle = section.findtext(key) if section is not None else None
+                    return str(handle or "").strip().split("/")[-1].upper()
+                except Exception:
+                    return ""
+
+            def curve_day_counter(curve_id: str, fallback: str = "A365F") -> str:
+                return curve_day_counter_by_id.get(str(curve_id).strip().upper(), fallback)
+
+            asof_date = datetime.strptime(self._normalized_asof(snapshot), "%Y-%m-%d").date()
+            model_day_counter = self._day_counter_from_sim_xml(xml.get("simulation.xml", ""))
+            curve_time_cache: Dict[Tuple[float, str], float] = {}
+
+            def curve_time_from_model_time(model_time: float, curve_dc: str) -> float:
+                key = (float(model_time), str(curve_dc).upper())
+                if key in curve_time_cache:
+                    return curve_time_cache[key]
+                approximate_days = int(round(float(model_time) * 365.25))
+                approximate_date = asof_date + timedelta(days=approximate_days)
+                candidates = (approximate_date + timedelta(days=offset) for offset in range(-2, 3))
+                event_date = min(
+                    candidates,
+                    key=lambda candidate: abs(
+                        self._irs_utils._time_from_dates(asof_date, candidate, model_day_counter)
+                        - float(model_time)
+                    ),
+                )
+                result_time = float(self._irs_utils._time_from_dates(asof_date, event_date, curve_dc))
+                curve_time_cache[key] = result_time
+                return result_time
+
+            def curve_in_model_time(curve: Callable[[float], float] | None, curve_dc: str):
+                if curve is None:
+                    return None
+
+                def evaluate(model_time: float) -> float:
+                    return float(curve(curve_time_from_model_time(float(model_time), curve_dc)))
+
+                return evaluate
+
+            discount_curve_ids = {
+                ccy: curve_id_for_handle(
+                    pricing_config_id,
+                    "DiscountingCurvesId",
+                    "DiscountingCurves",
+                    f"./DiscountingCurve[@currency='{ccy.upper()}']",
+                )
+                for ccy in discount_curves
+            }
+            discount_curve_dcs = {
+                ccy: curve_day_counter(discount_curve_ids.get(ccy, "")) for ccy in discount_curves
+            }
+
+            def index_curve_day_counter(index_name: str) -> str:
+                ccy = str(index_name).split("-", 1)[0].upper()
+                curve_id = curve_id_for_handle(
+                    sim_config_id,
+                    "IndexForwardingCurvesId",
+                    "IndexForwardingCurves",
+                    f"./Index[@name='{index_name}']",
+                )
+                return curve_day_counter(curve_id, discount_curve_dcs.get(ccy, "A365F"))
+
+            def tenor_curve_day_counter(ccy: str, tenor: str) -> str:
+                names = {
+                    str(spec.legs.get("float_index", "")).strip().upper()
+                    for spec in trade_specs
+                    if spec.kind == "IRS"
+                    and spec.ccy.upper() == ccy.upper()
+                    and spec.legs is not None
+                    and _normalize_forward_tenor_family(
+                        str(spec.legs.get("float_index_tenor", "")).upper()
+                    ) == tenor
+                }
+                names.update(
+                    name
+                    for name, mapped_tenor in swap_index_forward_tenors.items()
+                    if name.startswith(ccy.upper() + "-")
+                    and _normalize_forward_tenor_family(mapped_tenor) == tenor
+                )
+                if names:
+                    return index_curve_day_counter(sorted(names)[0])
+                return discount_curve_dcs.get(ccy, "A365F")
+
+            discount_curves = {
+                ccy: curve_in_model_time(curve, discount_curve_dcs.get(ccy, "A365F"))
+                for ccy, curve in discount_curves.items()
+            }
+            forward_curves_by_name = {
+                name: curve_in_model_time(curve, index_curve_day_counter(name))
+                for name, curve in forward_curves_by_name.items()
+            }
+            forward_curves_by_tenor = {
+                ccy: {
+                    tenor: curve_in_model_time(
+                        curve, tenor_curve_day_counter(ccy, tenor)
+                    )
+                    for tenor, curve in curves.items()
+                }
+                for ccy, curves in forward_curves_by_tenor.items()
+            }
+            forward_curves = {
+                ccy: curve_in_model_time(
+                    curve,
+                    tenor_curve_day_counter(
+                        ccy,
+                        sorted(forward_curves_by_tenor.get(ccy, {}))[0]
+                        if forward_curves_by_tenor.get(ccy)
+                        else "",
+                    ),
+                )
+                for ccy, curve in forward_curves.items()
+            }
+            base_dc = discount_curve_dcs.get(model_ccy.upper(), "A365F")
+            xva_discount_curve = curve_in_model_time(xva_discount_curve, base_dc)
+            funding_borrow_curve = curve_in_model_time(funding_borrow_curve, base_dc)
+            funding_lend_curve = curve_in_model_time(funding_lend_curve, base_dc)
         if strict_ore_inputs and strict_family_inputs:
             input_fallbacks.extend(
                 _strict_missing_forward_curve_reasons(

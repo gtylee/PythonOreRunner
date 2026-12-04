@@ -103,29 +103,47 @@ new directory containing only copied `Input` trees; it had no ORE `Output` or
 comparison reports. The Python summary records
 `ore_output_artifacts_used_by_runtime: false`.
 
-Tracing the USD `USD-LIBOR-3M` coupons found that the configured multi-curve fit
-already has a QuantLib helper implementation, but strict raw-input mode could
-fall through to a generic bootstrap when that fit failed. With the generic
-bootstrap, the first projected coupon is `0.81223%`; with the configured
-QuantLib USD3M fit it is `0.74642098%`, close to ORE's `0.74943368%`. The
-remaining first-coupon gap is `-0.30127 bp`; later early coupons differ by
-`-0.25657 bp`, `-0.23372 bp`, and `-0.04506 bp`. The precise remaining curve
-construction difference is not yet isolated.
+ORE's `todaysmarketcalibration.csv` and the raw curve configuration show that
+the USD3M deposit, FRA and swap helpers use the same quotes and pillar dates as
+Python's configured QuantLib fit. Both use USD-LIBOR-3M, the USD1D discount
+curve, semiannual fixed legs, Modified Following, 30/360, A365 curve time and
+log-linear discount interpolation. ORE's native `addDeposits`, `addFras` and
+`addSwaps` source constructs the corresponding QuantLib helpers.
 
-The coupon-level present-value reconstruction (using the Python raw-input
-curves and the independent ORE `flows.csv`) gives:
+The demonstrated error was at curve lookup: ORE event times use
+Actual/Actual(ISDA), while the configured curve nodes use A365. For the first
+projected Swap_3 coupon, the schedule times are `77/366` and `168/366`; querying
+the A365 curve directly at those numbers produced `0.74642098%` versus ORE's
+`0.74943368%`. Translating event time to its calendar date and then to A365
+curve time gives `0.749433683%`, matching ORE's `fixingValue` to report
+precision. The raw-input runtime now does that conversion at curve calls.
 
-| Swap_3 leg | ORE PV in EUR | Python PV in EUR | Python minus ORE |
+The fresh 128-path NPV comparison after the date mapping is:
+
+| Trade | ORE NPV (EUR) | Python NPV (EUR) | Python minus ORE |
 | --- | ---: | ---: | ---: |
-| Fixed | 7,264,631.38 | 7,265,281.82 | +650.43 |
-| Floating | -5,581,698.54 | -5,575,380.25 | +6,318.30 |
-| Net | 1,682,932.84 | 1,689,901.57 | +6,968.73 |
+| GBP/USD forward | 994,873.67 | 995,431.15 | +557.48 |
+| Swap_1 | -1,743,092.40 | -1,742,784.79 | +307.61 |
+| Swap_2 | 1,317,437.19 | 1,317,879.70 | +442.52 |
+| Swap_3 | 1,682,932.84 | 1,682,933.86 | +1.02 |
+| Portfolio | 2,252,151.30 | 2,253,459.93 | +1,308.63 |
 
-The net matches the ordinary report comparison: ORE trade NPV is
-`€1,682,932.84`, Python is `€1,689,901.57`. Strict USD3M fit errors now fail
-instead of silently using the generic fallback, and QuantLib is listed as a
-runtime dependency. The fail-closed gate remains active because the coupon and
-trade residuals are measurable and nonzero.
+The portfolio NPV residual fell from `€3,769.79` to `€1,308.63`. First-future-date
+paired closeout RMSE fell from `€84,302` to `€75,626` for Swap_3, `€28,981` to
+`€20,051` for Swap_1, `€24,745` to `€20,924` for Swap_2, and `€12,508` to
+`€11,516` for the FX forward.
+
+Active-CSA aggregate XVA remains diagnostic: Python minus ORE is CVA `+€764.54`
+(`+5.51%`), DVA `+€206.06` (`+0.85%`), FBA `+€236.85` (`+2.05%`) and FCA
+`-€115.94` (`+5.29%`). The parity gate remains closed.
+
+Strict USD3M fit failures now stop rather than substituting the generic
+bootstrap, and QuantLib is listed as a runtime dependency. The two exact curve
+test failures under QuantLib 1.44 reproduce unchanged on base commit
+`0d8ea5a34`: the EURIBOR-6M assertion gets `0.932736242` vs expected
+`0.932891419`; the USD3M 10Y DF assertion gets `0.844081686` vs expected
+`0.844081457`. The seven other tests in that file, including new date-mapping
+and strict-fallback regressions, pass without changing those assertions.
 
 Reproduction used Python 3.14 with QuantLib 1.44 and 128 paths, seed 42,
 `ore_sobol_bridge`:

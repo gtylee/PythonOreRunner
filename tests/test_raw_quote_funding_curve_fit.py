@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import replace
 import math
+from datetime import date, timedelta
 from pathlib import Path
 import xml.etree.ElementTree as ET
 
@@ -11,6 +12,7 @@ import numpy as np
 import pytest
 
 from pythonore.io.loader import XVALoader
+from pythonore.compute.irs_xva_utils import _time_from_dates
 from pythonore.io.ore_snapshot import (
     fit_discount_curves_from_programmatic_quotes,
     fit_projection_curve_with_quantlib_discount_curve,
@@ -111,14 +113,23 @@ def test_raw_quote_fit_composes_configured_zero_spread_funding_curves():
 
     # BANK_EUR_BORROW is EUR1D - 10 bp and BANK_EUR_LEND is EUR1D + 50 bp.
     # Their discount-factor ratio therefore depends only on the 60 bp spread.
+    asof = date(2016, 2, 5)
     for years in (1.0, 2.0, 5.0, 10.0):
         observed_ratio = inputs.funding_borrow_curve(years) / inputs.funding_lend_curve(years)
-        assert math.isclose(observed_ratio, math.exp(0.006 * years), rel_tol=1.0e-12, abs_tol=1.0e-12)
+        approximate_date = asof + timedelta(days=round(years * 365.25))
+        event_date = min(
+            (approximate_date + timedelta(days=offset) for offset in range(-2, 3)),
+            key=lambda candidate: abs(_time_from_dates(asof, candidate, "ACTUALACTUAL(ISDA)") - years),
+        )
+        curve_time = (event_date - asof).days / 365.0
+        assert math.isclose(observed_ratio, math.exp(0.006 * curve_time), rel_tol=1.0e-12, abs_tol=1.0e-12)
 
     # The funding curves must reference the configured EUR1D OIS curve rather
     # than the generic single-curve approximation used for ordinary swaps.
+    ten_year_curve_date = asof + timedelta(days=3650)
+    ten_year_event_time = _time_from_dates(asof, ten_year_curve_date, "ACTUALACTUAL(ISDA)")
     assert math.isclose(
-        inputs.discount_curves["EUR"](10.0),
+        inputs.discount_curves["EUR"](ten_year_event_time),
         0.9610067609394196,
         rel_tol=0.0,
         abs_tol=2.0e-8,
@@ -252,7 +263,7 @@ def test_input_only_runtime_uses_configured_gbp6m_curve():
             abs_tol=1.0e-12,
         )
         assert math.isclose(
-            curve(213.0 / 365.0),
+            curve(213.0 / 366.0),
             0.9953203637792356,
             rel_tol=0.0,
             abs_tol=1.0e-12,
@@ -288,13 +299,13 @@ def test_input_only_usd3m_projection_uses_configured_multi_curve_helper():
         adapter._ensure_py_lgm_imports()
         inputs = adapter._extract_inputs(snapshot, map_snapshot(snapshot))
 
-        # The raw-input USD3M curve reproduces the configured helper's first
-        # future Swap_3 coupon. The same tenor built by the generic bootstrap
-        # is 0.8122%, which is materially wrong for this dual-curve setup.
+        # The raw-input USD3M curve and its A365 date-based query reproduce the
+        # ORE first future Swap_3 coupon. Querying A365 nodes with the event
+        # clock directly shifted this rate by about 0.30 bp.
         curve = inputs.forward_curves_by_name["USD-LIBOR-3M"]
         start, end, accrual = 0.2103825136612022, 0.45901639344262296, 91.0 / 360.0
         first_projected_coupon = (curve(start) / curve(end) - 1.0) / accrual
-        assert math.isclose(first_projected_coupon, 0.007464209784394257, rel_tol=0.0, abs_tol=1.0e-10)
+        assert math.isclose(first_projected_coupon, 0.007494336834352305, rel_tol=0.0, abs_tol=1.0e-10)
 
 
 def test_strict_usd3m_fit_does_not_silently_fall_back_to_generic_bootstrap(monkeypatch):
