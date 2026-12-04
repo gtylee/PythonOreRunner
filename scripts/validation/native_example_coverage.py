@@ -175,19 +175,29 @@ def compare_outputs(native_dir: Path, python_dir: Path) -> dict[str, object]:
         max_rel = 0.0
         numeric_cells = 0
         mismatched_text_cells = 0
+        field_stats: dict[str, dict[str, object]] = {}
         for key in sorted(set(native_by_key) & set(py_by_key)):
             left, right = native_by_key[key], py_by_key[key]
             for column in common:
                 lv, rv = _number(_clean(left.get(column))), _number(_clean(right.get(column)))
                 if lv is not None and rv is not None:
+                    stats = field_stats.setdefault(column, {"field": column, "numeric_cells": 0, "mismatched_cells": 0, "max_abs_diff": 0.0, "max_rel_diff": 0.0})
                     delta = abs(lv - rv)
                     rel = delta / max(abs(lv), abs(rv), 1e-15)
                     max_abs, max_rel = max(max_abs, delta), max(max_rel, rel)
                     numeric_cells += 1
+                    stats["numeric_cells"] = int(stats["numeric_cells"]) + 1
+                    if delta > float(stats["max_abs_diff"]):
+                        stats.update({"max_abs_diff": delta, "max_rel_diff": rel, "worst_key": list(key),
+                                      "native": _clean(left.get(column)), "python": _clean(right.get(column))})
                     if delta > tol["abs"] + tol["rel"] * max(abs(lv), abs(rv)):
                         mismatched_text_cells += 1
+                        stats["mismatched_cells"] = int(stats["mismatched_cells"]) + 1
                 elif _clean(left.get(column)) != _clean(right.get(column)):
                     mismatched_text_cells += 1
+                    stats = field_stats.setdefault(column, {"field": column, "numeric_cells": 0, "mismatched_cells": 0})
+                    stats["mismatched_cells"] = int(stats["mismatched_cells"]) + 1
+                    stats.setdefault("example", {"key": list(key), "native": _clean(left.get(column)), "python": _clean(right.get(column))})
         passed = schema_match and keys_match and mismatched_text_cells == 0 and numeric_cells > 0
         overall_ok = overall_ok and passed
         files.append({
@@ -196,6 +206,9 @@ def compare_outputs(native_dir: Path, python_dir: Path) -> dict[str, object]:
             "native_rows": len(native_rows), "python_rows": len(py_rows), "keys_match": keys_match,
             "numeric_cells": numeric_cells, "max_abs_diff": max_abs, "max_rel_diff": max_rel,
             "tolerance": tol, "mismatched_cells": mismatched_text_cells,
+            "field_differences": [stats for stats in field_stats.values() if stats["mismatched_cells"]],
+            "native_only_keys": [list(key) for key in sorted(set(native_by_key) - set(py_by_key))[:12]],
+            "python_only_keys": [list(key) for key in sorted(set(py_by_key) - set(native_by_key))[:12]],
         })
     return {"status": "within_tolerance" if overall_ok and files else "mismatch", "files": files}
 
@@ -437,6 +450,14 @@ def render_markdown(report: dict[str, object]) -> str:
         if isinstance(comp, dict):
             for item in comp.get("files", []):
                 lines.append(f"- `{item.get('file')}`: {item.get('status')}; rows native/Python {item.get('native_rows', '—')}/{item.get('python_rows', '—')}; max absolute error {item.get('max_abs_diff', '—')}; max relative error {item.get('max_rel_diff', '—')}.")
+                if "schema_match" in item:
+                    lines.append(f"  - Schema match: {item['schema_match']}; report keys match: {item['keys_match']}.")
+                for difference in item.get("field_differences", []):
+                    example = difference.get("example", {})
+                    if difference.get("max_abs_diff") is not None:
+                        lines.append(f"  - `{difference.get('field')}`: {difference.get('mismatched_cells')} cells out of tolerance; max abs diff {difference.get('max_abs_diff'):.8g} (rel {difference.get('max_rel_diff'):.6g}) at `{difference.get('worst_key')}`, native `{difference.get('native')}` vs Python `{difference.get('python')}`.")
+                    else:
+                        lines.append(f"  - `{difference.get('field')}`: {difference.get('mismatched_cells')} text cells differ; example `{example}`.")
         if row.get("error"):
             lines.append(f"- Run error: `{row['error']}`")
         lines.append("")
