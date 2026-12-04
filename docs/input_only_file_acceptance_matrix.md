@@ -394,23 +394,39 @@ ORE's independently reported projected coupon `0.0074943368`; schedule dates,
 index accrual (`0.2527777778`) and fixing date (Apr 20) also agree. This rules
 out the static USD3M curve mapping/bootstrap as the cause for this coupon.
 
-The paired scenario forward still differs: Python path 0 is `0.00749657` on
-Feb 19 and `0.00749861` on Mar 4, while ORE's matching sample has scenario
-fixings `0.00817330` and `0.00829396`. The scenario data export independently
-shows `USD-LIBOR-3M=0.00815083` on the first simulated date for sample 0. Thus
-the remaining difference is in scenario evolution/path-state correspondence,
-not the deterministic curve or index-to-curve mapping. No calibration or mark
-was adjusted to fit the cube.
+The paired scenario forward still differs. Comparing the actual Apr 22–Jul 22
+coupon rate from native trade instrumentation with Python's date-matched
+conditional forward gives:
+
+| Valuation → closeout/grid date | Sample 0 difference | Sample 1 difference | Sample 127 difference |
+| --- | ---: | ---: | ---: |
+| Feb 19 default mark | +6.77 bp | +6.74 bp | +6.84 bp |
+| Feb 19 → Mar 4 closeout | +7.96 bp | +7.55 bp | +7.84 bp |
+| Mar 4 → Mar 18 closeout | +7.16 bp | +6.82 bp | +6.78 bp |
+| Apr 1 → Apr 15 closeout | +0.98 bp | +0.86 bp | +1.44 bp |
+
+The same sample IDs show closely corresponding rate variation at these dates,
+with an almost constant level shift on the first three pairs. This is evidence
+against a simple path permutation for those sampled paths, but three IDs do
+not prove coordinate equivalence across the full path set. ORE's aggregation
+scenario-data exporter stores `IndexFixing` as `index->fixing(adjust(d))` at
+the current grid date; it does not export the LGM factor state or the forward
+curve state for the future coupon. Therefore it cannot settle whether the
+level shift comes from factor-state construction, calibration/model dynamics,
+or conditional-forward reconstruction. No calibration or mark was adjusted
+to fit the cube.
 
 The native trace also confirms that at Mar 4 sticky closeout ORE retains the
 Feb 19 evaluation date, uses the Mar 4 scenario, and leaves the Apr 20 fixing
 projected. At Apr 29 closeout it retains Apr 15 as evaluation date. Thus the
 sticky fixing-manager convention is reproduced by the native diagnostic, but
 it does not account for the first two residuals, which occur before any reset
-crosses the MPOR. The remaining discriminating step is to compare native and
-Python calibrated model parameters and factor states/coordinates for the
-paired sample, then reconcile their scenario forward evolution and resulting
-trade-level exposure/XVA. Keep acceptance closed until those comparisons pass.
+crosses the MPOR. The remaining discriminating step is a native diagnostic
+that exports, for the same sampled paths, the calibrated USD LGM state (or
+equivalent model coordinates) and enough USD3M scenario-curve nodes to
+reconstruct the Apr 20 fixing. Compare these to Python's state and conditional
+bond outputs before changing the simulator. Keep acceptance closed until the
+paired trade-level exposure/XVA comparisons pass.
 
 ## Sticky-date fixing convention trace (local Engine source revision)
 
