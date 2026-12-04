@@ -124,7 +124,7 @@ def price_fx_forward_deterministic(
     maturity = float(p.maturity_years)
     forward0 = float(spot0) * float(p_for(maturity)) / float(p_dom(maturity))
     for i, t in enumerate(inputs.times):
-        if t > maturity + 1.0e-12:
+        if t >= maturity - 1.0e-12:
             continue
         p_d_t_T = float(p_dom(maturity)) / max(float(p_dom(float(t))), 1.0e-18)
         npv_quote = direction * float(p.notional) * p_d_t_T * (forward0 - float(p.strike))

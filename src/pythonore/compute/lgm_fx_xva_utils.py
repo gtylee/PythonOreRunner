@@ -265,9 +265,9 @@ def fx_forward_npv(
     if quote not in hybrid.ir_models or base not in hybrid.ir_models:
         raise ValueError("hybrid model missing required currencies for FX forward")
 
-    # Keep the maturity-date payoff on-grid because ORE exposure reports usually show
-    # the exposure that still exists on the payment/exercise date itself.
-    if t > fx_def.maturity + 1.0e-12:
+    # The forward has settled at its payment date, so it contributes no exposure
+    # at or after maturity. ORE's exposure cube marks it as zero on that date.
+    if t >= fx_def.maturity - 1.0e-12:
         return np.zeros_like(np.asarray(s_t, dtype=float))
 
     p_d = hybrid.zc_bond(quote, t, fx_def.maturity, x_dom_t, float(p0_dom(t)), float(p0_dom(fx_def.maturity)))
@@ -350,7 +350,7 @@ def fx_forward_npv_torch(
     import torch
 
     s = torch.as_tensor(s_t)
-    if t > fx_def.maturity + 1.0e-12:
+    if t >= fx_def.maturity - 1.0e-12:
         return torch.zeros_like(s)
     base, quote = fx_def.pair.upper().replace("-", "/").split("/")
     p_d = torch.as_tensor(

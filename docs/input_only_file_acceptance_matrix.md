@@ -1214,3 +1214,38 @@ remains closed and native files remain offline-only.
 own default/funding integrands, keeping this fixing convention and sticky cache
 in place unless a paired path falsifies them. No reference artifacts are runtime
 inputs.
+
+### FX-forward settlement date exposure (4 Dec 2026)
+
+The same fresh 128-path input-only Torch/MPS run exposed a separate date-boundary
+error. `GBPUSD_FWD_1Y` has `ValueDate=2017-02-06`; Python's report had a nonzero
+mark on that settlement date while fresh ORE reports zero. The native and Python
+time grids both label that date `1.003002`. The stochastic NumPy/Torch pricing
+helpers treated maturity as live (`t > maturity` was the old cutoff), unlike
+ORE's settled-trade exposure. Changing the cutoff to zero the forward at and
+after maturity also covers deterministic pricing.
+
+This single-trade correction removes the spurious `€1,454,933` EPE and
+`€433,334` ENE at settlement. On the 27-date netting profile, Python-vs-ORE
+EPE/ENE/ExpectedCollateral RMSE is now `€4,147/€2,684/€7,808`; max absolute
+residual is `€18,600/€11,667/€20,652`. The prior maturity-date error dominated
+ENE RMSE at about `€211,679`.
+
+The fresh native XVA remains `€12,773.93/€22,623.83/€10,957.74/-€2,041.04`
+(CVA/DVA/FBA/FCA). Python after the maturity cutoff is
+`€12,726.61/€22,321.72/€10,958.14/-€2,036.56`, differences of
+`-€47.32/-€302.11/+€0.40/+€4.48`. The XVA/profile residuals are materially
+smaller, but the case remains diagnostic-only: DVA and some date-wise profile
+gaps still exceed the acceptance tolerance.
+
+Regression: `tests/test_lgm_fx_hybrid.py::TestLgmFxHybrid::test_fx_forward_is_settled_at_maturity_on_numpy_and_torch_paths` checks the
+settlement cutoff in both implementations. Fresh input-only CLI command used:
+
+```bash
+PYTHONPATH=src /path/to/project-python scripts/diagnostics/trace_python_closeout_coupons.py \
+  /fresh/input-only/ExposureWithCollateral/Input/ore.xml \
+  --output-root /fresh/python-artifacts \
+  --trace-output /fresh/python-trace.json \
+  --ore-stderr /separate/native-run/ore.stderr \
+  --paths 128 --seed 42 --path-index 0
+```

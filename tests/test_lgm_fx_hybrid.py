@@ -15,6 +15,7 @@ from py_ore_tools.lgm_fx_xva_utils import (
     build_two_ccy_hybrid,
     cva_terms_from_profile,
     fx_forward_npv,
+    fx_forward_npv_torch,
     run_fx_forward_profile_xva,
 )
 
@@ -172,6 +173,30 @@ class TestLgmFxHybrid(unittest.TestCase):
         p0 = lambda t: float(np.exp(-0.02 * t))
         npv = fx_forward_npv(m, fx, 0.0, s, x, x, p0, p0)
         self.assertLess(abs(float(np.mean(npv))), 1.0e-10)
+
+    def test_fx_forward_is_settled_at_maturity_on_numpy_and_torch_paths(self):
+        import torch
+
+        model = self._make_model(0.0)
+        fx = FxForwardDef("T1", "EUR/USD", notional_base=1_000_000, strike=1.10, maturity=1.0)
+        x = np.zeros(8)
+        s = np.full(8, 1.25)
+        p0 = lambda t: float(np.exp(-0.02 * t))
+
+        numpy_npv = fx_forward_npv(model, fx, 1.0, s, x, x, p0, p0)
+        torch_npv = fx_forward_npv_torch(
+            model,
+            fx,
+            1.0,
+            torch.as_tensor(s),
+            torch.as_tensor(x),
+            torch.as_tensor(x),
+            p0,
+            p0,
+        )
+
+        self.assertTrue(np.array_equal(numpy_npv, np.zeros_like(s)))
+        self.assertTrue(torch.equal(torch_npv, torch.zeros_like(torch_npv)))
 
     def test_cva_terms(self):
         t = np.array([0.0, 1.0, 2.0])
