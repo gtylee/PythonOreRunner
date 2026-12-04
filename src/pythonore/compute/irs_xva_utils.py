@@ -127,6 +127,21 @@ def _infer_index_day_counter(index_name: str, fallback: str = "A365F") -> str:
     return fallback
 
 
+def _default_ibor_fixing_days(index_name: str) -> int:
+    """Return the standard fixing lag for the supported IBOR index families.
+
+    ORE/QuantLib's GBPLibor index fixes on its value date (zero fixing days),
+    while EURIBOR and USD LIBOR use two business days. Portfolio XML can
+    override this through FloatingLegData/FixingDays.
+    """
+    name = (index_name or "").strip().upper()
+    if name.startswith("GBP-LIBOR-"):
+        return 0
+    if name.startswith("EUR-EURIBOR-") or name.startswith("USD-LIBOR-"):
+        return 2
+    return 2
+
+
 def _normalize_curve_name(text: str) -> str:
     token = re.sub(r"\s+", "", str(text or "").strip().upper())
     token = token.replace("O/N", "ON")
@@ -1625,8 +1640,13 @@ def load_swap_legs_from_portfolio_root(
             fixed_fx_reset_by_leg.append(fx_reset)
             fixed_leg_count += 1
         elif ltype == "Floating":
-            fixing_days = int((lx.findtext("./FloatingLegData/FixingDays") or "2").strip())
             float_index = (lx.findtext("./FloatingLegData/Index") or "").strip().upper()
+            fixing_days_text = (lx.findtext("./FloatingLegData/FixingDays") or "").strip()
+            fixing_days = (
+                int(fixing_days_text)
+                if fixing_days_text
+                else _default_ibor_fixing_days(float_index)
+            )
             float_index_tenor = float_index.split("-")[-1].upper() if "-" in float_index else ""
             is_averaged = (lx.findtext("./FloatingLegData/IsAveraged") or "false").strip().lower() == "true"
             index_dc = _infer_index_day_counter(float_index, fallback=dc)

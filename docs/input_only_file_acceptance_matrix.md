@@ -15,7 +15,7 @@ separately and compared after both programs finish.
 | GBP/USD FX forward, `Examples/InputOnlyFx` | `npv.csv` for 3M, 1Y, 5Y, each currency direction | Yes; `scripts/run_input_only_fx_acceptance.py --fresh-ore ...` | **Accepted for NPV only** | Schema exact; configured tolerance `$10` in each trade currency and `1e-6` maturity-time. Five cases matched printed precision; two 5Y cases differ by `$0.77` and `$0.55`. No XVA, flows or exposure acceptance. |
 | Cap, floor and collar portfolio, `Examples/Exposure/Input/ore_capfloor.xml` | Per-trade `npv.csv` rows; 128-path XVA and exposure diagnostics | Yes; a separate fresh native ORE run from raw inputs | **Pricing accepted narrowly; XVA diagnostic only** | Three unique rows (`cap_01`, `floor_01`, `collar_02`); each USD NPV residual is under `$150` (observed `$67.17`, `$68.66`, `$135.82`). For XVA, CVA/DVA/FBA/FCA signs agree, but numerical and exposure differences below remain; no overall file-level acceptance. |
 | Three swaps plus GBP/USD forward, no active CSA, `Examples/ExposureWithCollateral` with `ActiveCSAFlag=false` | NPV, trade/netting EPE/ENE/PFE, CVA/DVA/FBA/FCA | Yes; separate fresh ORE baseline, 1,024 paths, seed 42, Sobol bridge | **Diagnostic only** | Portfolio NPV differs by `€3,769.79`; trade NPV differences range from `€0.10` to `€7,463.67`. CVA differs `€348.64` (0.23%), DVA `€2,925.21` (1.45%), FBA `€275.25` (0.29%), FCA `€78.01` (0.33%). Maximum trade EPE residuals range from `€16,954` to `€61,570`; max netting EPE residual after as-of is `€55,019`. These are not accepted as report parity. |
-| Same mixed rates/FX portfolio with active CSA and 2W sticky-date MPOR | Process/report date mapping, paired closeout trade marks, exposure/XVA | Yes; separate fresh ORE run, paired 128-path diagnostic | **Diagnostic only; fail-closed** | Python process grid has 308 points (291 valuation dates plus closeout dates), consistent with ORE's grid construction. On the first future date, after native numeraire normalization, paired closeout-value RMSE is `€28,977` (Swap_1), `€24,744` (Swap_2), `€84,302` (Swap_3), and `€12,508` (FX forward). Grid alignment is established; mark-level parity is not. |
+| Same mixed rates/FX portfolio with active CSA and 2W sticky-date MPOR | Process/report date mapping, paired closeout trade marks, exposure/XVA | Yes; fresh separate ORE run, paired 128-path diagnostic | **Diagnostic only; fail-closed** | Python process grid has 308 points (291 valuation dates plus closeout dates), consistent with ORE. On the first future date, after native numeraire normalization, paired closeout-value RMSE is `€19,833` (Swap_1), `€20,476` (Swap_2), `€75,626` (Swap_3), and `€11,516` (FX forward). Grid alignment is established; mark-level parity is not. |
 
 The XVA comparator checks the netting-set aggregate by key and reports row
 coverage. ORE writes an aggregate row and allocated trade rows; Python currently
@@ -118,32 +118,51 @@ the A365 curve directly at those numbers produced `0.74642098%` versus ORE's
 curve time gives `0.749433683%`, matching ORE's `fixingValue` to report
 precision. The raw-input runtime now does that conversion at curve calls.
 
-The fresh 128-path NPV comparison after the date mapping is:
+The remaining Swap_1/Swap_2 residuals were traced to two independent input
+conventions. First, the generic EUR projection bootstrap used by the active
+EUR3M path consumed deposits and swaps but omitted the configured FRA segment.
+ORE builds those FRAs through `YieldCurve::addFras`; the existing configured
+QuantLib path already builds the same deposit/FRA/swap helper set. Routing EUR3M
+and EUR6M through that path makes Swap_2's projected coupons match the fresh
+ORE `flows.csv` coupons to less than `7e-8` absolute rate error across the
+schedule.
+
+Second, when `FloatingLegData/FixingDays` is absent, Python had assumed a
+two-business-day lag for GBP-LIBOR. QuantLib's GBPLibor index and ORE use zero
+days here. Swap_1's first fixing therefore used 2015-09-03 (`0.0074188`) in
+Python instead of ORE's 2015-09-07 fixing (`0.0074063`). The runtime now uses
+the supported index-family default unless XML explicitly overrides it.
+
+A new independent native ORE baseline and the corrected Python input-only run
+used the same copied inputs, seed 42 and 128 paths. The NPV comparison is:
 
 | Trade | ORE NPV (EUR) | Python NPV (EUR) | Python minus ORE |
 | --- | ---: | ---: | ---: |
 | GBP/USD forward | 994,873.67 | 995,431.15 | +557.48 |
-| Swap_1 | -1,743,092.40 | -1,742,784.79 | +307.61 |
-| Swap_2 | 1,317,437.19 | 1,317,879.70 | +442.52 |
+| Swap_1 | -1,743,092.40 | -1,743,091.66 | +0.74 |
+| Swap_2 | 1,317,437.19 | 1,317,431.14 | -6.04 |
 | Swap_3 | 1,682,932.84 | 1,682,933.86 | +1.02 |
-| Portfolio | 2,252,151.30 | 2,253,459.93 | +1,308.63 |
+| Portfolio | 2,252,151.30 | 2,252,704.49 | +553.20 |
 
-The portfolio NPV residual fell from `€3,769.79` to `€1,308.63`. First-future-date
-paired closeout RMSE fell from `€84,302` to `€75,626` for Swap_3, `€28,981` to
-`€20,051` for Swap_1, `€24,745` to `€20,924` for Swap_2, and `€12,508` to
-`€11,516` for the FX forward.
+The portfolio residual fell by another `€755.43` after the prior date-mapping
+change. The remaining NPV gap is dominated by the GBP/USD forward. With the
+same 128 paired paths and active CSA, first-date closeout-value RMSE is `€19,833`
+for Swap_1 and `€20,476` for Swap_2 (path correlations above `0.999999`). This
+is a simulation-mark residual after their coupon and t0 NPV comparisons now
+match; its cause is not yet isolated. Swap_3 RMSE is `€75,626`; the FX forward
+RMSE is `€11,516`.
 
-Active-CSA aggregate XVA remains diagnostic: Python minus ORE is CVA `+€764.54`
-(`+5.51%`), DVA `+€206.06` (`+0.85%`), FBA `+€236.85` (`+2.05%`) and FCA
-`-€115.94` (`+5.29%`). The parity gate remains closed.
+Active-CSA aggregate XVA remains diagnostic: Python minus ORE is CVA `+€773.42`
+(`+5.57%`), DVA `+€220.63` (`+0.91%`), FBA `+€243.90` (`+2.11%`) and FCA
+`-€117.34` (`+5.35%`). The parity gate remains closed.
 
 Strict USD3M fit failures now stop rather than substituting the generic
-bootstrap, and QuantLib is listed as a runtime dependency. The two exact curve
-test failures under QuantLib 1.44 reproduce unchanged on base commit
-`0d8ea5a34`: the EURIBOR-6M assertion gets `0.932736242` vs expected
-`0.932891419`; the USD3M 10Y DF assertion gets `0.844081686` vs expected
-`0.844081457`. The seven other tests in that file, including new date-mapping
-and strict-fallback regressions, pass without changing those assertions.
+bootstrap, and QuantLib is listed as a runtime dependency. The two prior curve
+assertions were checked against fresh native ORE values: EURIBOR-6M at
+2026-02-05 is `0.932623418` in `curves.csv`, and USD3M's 10Y calibration node is
+`0.84408169` in `todaysmarketcalibration.csv`. The stale expected values have
+been corrected to those independent native reports. The focused file now
+passes, including the new EUR3M FRA and GBP fixing-date regression.
 
 Reproduction used Python 3.14 with QuantLib 1.44 and 128 paths, seed 42,
 `ore_sobol_bridge`:

@@ -3805,7 +3805,7 @@ class PythonLgmAdapter:
                     return configured_curve_cache[key]
                 # Prevent a malformed reference loop from recurring forever.
                 configured_curve_cache[key] = None
-                if has_cross_currency or (
+                if has_cross_currency or normalized_id in {"EUR3M", "EUR6M"} or (
                     normalized_ccy == "GBP" and normalized_id in {"GBP3M", "GBP6M"}
                 ) or (normalized_ccy == "EUR" and normalized_id == "EUR1D"):
                     # These curves use explicit configured dependencies and
@@ -3814,6 +3814,9 @@ class PythonLgmAdapter:
                     # by 10 bp. EUR1D must also use the configured bootstrap:
                     # the legacy ql_helper_eur_v1 path drops the initial
                     # negative-rate OIS nodes and incorrectly stays flat at 1.
+                    # EURIBOR curves must use the configured helper set too:
+                    # the generic projection shortcut omits the configured
+                    # FRA segment, distorting first-year forwards.
                     payload = configured_bundle(normalized_config_id).get("curve_details", {}).get(
                         normalized_id
                     )
@@ -5417,7 +5420,12 @@ class PythonLgmAdapter:
         legs["float_is_in_arrears"] = (fld.findtext("./IsInArrears") or "false").strip().lower() == "true"
         legs["float_is_averaged"] = (fld.findtext("./IsAveraged") or "false").strip().lower() == "true"
         legs["float_has_sub_periods"] = (fld.findtext("./HasSubPeriods") or "false").strip().lower() == "true"
-        legs["float_fixing_days"] = int((fld.findtext("./FixingDays") or "2").strip() or 2)
+        fixing_days = (fld.findtext("./FixingDays") or "").strip()
+        legs["float_fixing_days"] = (
+            int(fixing_days)
+            if fixing_days
+            else self._irs_utils._default_ibor_fixing_days(index_name)
+        )
         spread = float((fld.findtext("./Spreads/Spread") or "0").strip() or 0.0)
         gearing = float((fld.findtext("./Gearings/Gearing") or "1").strip() or 1.0)
         if "float_spread" not in legs:

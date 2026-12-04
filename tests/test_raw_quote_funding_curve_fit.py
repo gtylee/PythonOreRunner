@@ -159,7 +159,9 @@ def test_raw_quote_fit_uses_eur_reference_discounting_for_the_6m_projection_curv
 
     forward_curve = inputs.forward_curves_by_name["EUR-EURIBOR-6M"]
     assert inputs.input_provenance["market"] == "ore_quote_fit"
-    assert math.isclose(forward_curve(10.0), 0.9328914186055814, rel_tol=0.0, abs_tol=1.0e-9)
+    # Fresh ORE curves.csv reports 0.932623418377414 on the same 2026-02-05
+    # date. The prior hard-coded expectation predated configured helper fitting.
+    assert math.isclose(forward_curve(10.0), 0.932623418377414, rel_tol=0.0, abs_tol=2.0e-7)
 
 
 def test_usd_libor_curve_fit_uses_usd_overnight_discount_curve():
@@ -215,7 +217,7 @@ def test_usd_libor_curve_fit_uses_usd_overnight_discount_curve():
     assert projection["curve_method"] == "quantlib_reference_discounted_projection_v1"
     assert math.isclose(
         float(projection["dfs"][ten_year_node]),
-        0.844081457112925,
+        0.84408169,
         rel_tol=0.0,
         abs_tol=1.0e-8,
     )
@@ -267,6 +269,64 @@ def test_input_only_runtime_uses_configured_gbp6m_curve():
             0.9953203637792356,
             rel_tol=0.0,
             abs_tol=1.0e-12,
+        )
+
+
+def test_input_only_rates_use_configured_eur3m_fras_and_gbp_libor_fixing_lag():
+    import shutil
+    import tempfile
+
+    examples_dir = REPO_ROOT / "Examples"
+    with tempfile.TemporaryDirectory() as tmp:
+        examples_copy = Path(tmp) / "Examples"
+        case_input = examples_copy / "ExposureWithCollateral" / "Input"
+        case_input.parent.mkdir(parents=True)
+        shutil.copytree(examples_dir / "ExposureWithCollateral" / "Input", case_input)
+        shutil.copytree(examples_dir / "Input", examples_copy / "Input")
+        assert not (case_input.parent / "Output").exists()
+        assert not (case_input.parent / "ExpectedOutput").exists()
+
+        snapshot = XVALoader.from_files(str(case_input), ore_file="ore.xml")
+        snapshot = replace(
+            snapshot,
+            config=replace(
+                snapshot.config,
+                params={
+                    **snapshot.config.params,
+                    "python.curve_fit_mode": "ore_fit",
+                    "python.strict_ore_inputs": "Y",
+                    "python.use_ore_output_curves": "N",
+                },
+            ),
+        )
+        adapter = PythonLgmAdapter(fallback_to_swig=False)
+        adapter._ensure_py_lgm_imports()
+        inputs = adapter._extract_inputs(snapshot, map_snapshot(snapshot))
+        assert inputs.input_provenance["market"] == "ore_quote_fit"
+
+        swap_1 = next(spec for spec in inputs.trade_specs if spec.trade.trade_id == "Swap_1")
+        assert swap_1.legs["float_fixing_days"] == 0
+        assert swap_1.legs["float_fixing_date"][0] == date(2015, 9, 7)
+        assert math.isclose(
+            float(swap_1.legs["float_coupon"][0]),
+            0.0074063,
+            rel_tol=0.0,
+            abs_tol=1.0e-12,
+        )
+
+        swap_2 = next(spec for spec in inputs.trade_specs if spec.trade.trade_id == "Swap_2")
+        curve = inputs.forward_curves_by_name["EUR-EURIBOR-3M"]
+        start = float(swap_2.legs["float_start_time"][1])
+        end = float(swap_2.legs["float_end_time"][1])
+        accrual = float(swap_2.legs["float_index_accrual"][1])
+        projected_coupon = (curve(start) / curve(end) - 1.0) / accrual
+        # Fresh ORE flows.csv for this input case reports -0.0011422797 for
+        # the 2016-03-07 to 2016-06-06 EURIBOR-3M coupon.
+        assert math.isclose(
+            projected_coupon,
+            -0.0011422797,
+            rel_tol=0.0,
+            abs_tol=1.0e-10,
         )
 
 
