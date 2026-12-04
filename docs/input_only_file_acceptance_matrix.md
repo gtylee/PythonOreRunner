@@ -15,16 +15,33 @@ separately and compared after both programs finish.
 | GBP/USD FX forward, `Examples/InputOnlyFx` | `npv.csv` for 3M, 1Y, 5Y, each currency direction | Yes; `scripts/run_input_only_fx_acceptance.py --fresh-ore ...` | **Accepted for NPV only** | Schema exact; configured tolerance `$10` in each trade currency and `1e-6` maturity-time. Five cases matched printed precision; two 5Y cases differ by `$0.77` and `$0.55`. No XVA, flows or exposure acceptance. |
 | Cap, floor and collar portfolio, `Examples/Exposure/Input/ore_capfloor.xml` | Per-trade `npv.csv` rows; 128-path XVA and exposure diagnostics | Yes; a separate fresh native ORE run from raw inputs | **Pricing accepted narrowly; XVA diagnostic only** | Three unique rows (`cap_01`, `floor_01`, `collar_02`); each USD NPV residual is under `$150` (observed `$67.17`, `$68.66`, `$135.82`). For XVA, CVA/DVA/FBA/FCA signs agree, but numerical and exposure differences below remain; no overall file-level acceptance. |
 | Three swaps plus GBP/USD forward, no active CSA, `Examples/ExposureWithCollateral` with `ActiveCSAFlag=false` | NPV, trade/netting EPE/ENE/PFE, CVA/DVA/FBA/FCA | Yes; separate fresh ORE baseline, 1,024 paths, seed 42, Sobol bridge | **Diagnostic only** | Portfolio NPV differs by `€3,769.79`; trade NPV differences range from `€0.10` to `€7,463.67`. CVA differs `€348.64` (0.23%), DVA `€2,925.21` (1.45%), FBA `€275.25` (0.29%), FCA `€78.01` (0.33%). Maximum trade EPE residuals range from `€16,954` to `€61,570`; max netting EPE residual after as-of is `€55,019`. These are not accepted as report parity. |
-| Same mixed rates/FX portfolio with active CSA and 2W sticky-date MPOR | Process/report date mapping, paired closeout trade marks, exposure/XVA | Yes; fresh separate ORE run, paired 128-path diagnostic | **Diagnostic only; fail-closed** | Python process grid has 308 points (291 valuation dates plus closeout dates), consistent with ORE. On the first future date, after valuation-date numeraire normalization, paired closeout-value RMSE is `€19,933` (Swap_1), `€20,591` (Swap_2), `€75,729` (Swap_3), and `€12,035` (FX forward). Grid alignment is established; mark-level parity is not. |
+| Three swaps plus GBP/USD forward, active CSA and 2W sticky-date MPOR | `npv.csv`, trade/netting exposure, paired closeout paths, XVA | Yes; fresh input-only Python and separate fresh ORE runs, 128 paths, seed 42 | **Diagnostic only; fail-closed** | 27 exposure dates, 26 paired future closeout dates. First-date trade closeout RMSEs: FX forward `€12,479`, Swap_1 `€3,873`, Swap_2 `€1,897`, Swap_3 `€2,335`; path correlations exceed `0.99999`. Worst RMSEs by trade: FX forward `€25,307` (2016-05-06), Swap_1 `€147,069` (2019-02-05), Swap_2 `€81,063` (2025-02-05), Swap_3 `€59,531` (2017-02-06). Netting report schema and 27-row date coverage match; max absolute EPE/ENE/PFE/ExpectedCollateral residuals are `€77,318`/`€1,099,875`/`€950,130`/`€948,682`. CVA/DVA/FBA/FCA differences are `+€553` (+4.33%)/`+€1,487` (+6.57%)/`+€876` (+8.00%)/`-€89` (+4.35%). |
 | Single USD Swap_3, inactive CSA and active CSA with 2W sticky-date MPOR | Input-only CLI run; paired default and closeout marks; CVA/DVA/FBA/FCA | Yes; 128 Sobol bridge paths, seed 42, native ORE from separate fresh inputs | **Diagnostic only; fail-closed** | Input-only Python XVA CLI runs for one swap. ORE depth-0 overlay changes first-date default RMSE `€55,248` to `€2,310`, but closeout RMSE remains `€75,729`; overlay-on XVA still differs materially. |
 
-The XVA comparator checks the netting-set aggregate by key and reports row
-coverage. ORE writes an aggregate row and one row per trade; Python currently
-writes only the netting-set row. The report schemas match, but trade-row
-coverage is incomplete. For the fresh mixed rates/FX run, Python writes 1 row
-and native ORE writes 5 (aggregate plus `GBPUSD_FWD_1Y`, `Swap_1`, `Swap_2`,
-and `Swap_3`). The diagnostic now reads `allocationMethod` from the independent
-baseline input and labels the native row semantics.
+The XVA comparator checks the netting-set aggregate and trade rows by key.
+For the fresh active-CSA mixed rates/FX run above, both engines write five rows
+(the aggregate plus `GBPUSD_FWD_1Y`, `Swap_1`, `Swap_2`, and `Swap_3`) with the
+same schema and complete key coverage. This establishes report-row coverage for this
+case, but does not establish value parity: standalone trade XVA and marginal
+allocated values still differ. The reported allocated rows also do not
+conserve to the aggregate for either engine (Python row-sum residuals are
+`€276.69` for AllocatedCVA and `-€17,188.10` for AllocatedDVA), so allocation
+remains diagnostic.
+
+The latest active-CSA diagnostic used a fresh source input copy based on
+`Examples/ExposureWithCollateral/Input/ore_closeout_mpor.xml` and
+`simulation_closeout.xml`. The simulation analytic was enabled and its cube
+and scenario paths pointed into the same fresh output directory. Python ran
+first in a separate input-only tree with no ORE output directory; native ORE
+then ran independently from its own fresh input copy. No native output was a
+Python runtime input.
+
+An alternative sticky-date clock split was tested and discarded. Pricing at
+the default-date clock while substituting the closeout state, with a separate
+quote-generation clock, increased the first-date Swap_3 RMSE from `€2,335` to
+about `€1.95m` and produced similarly catastrophic FX-forward residuals. No
+production change was retained from that experiment; later-date mark
+differences remain unexplained.
 
 Source review of ORE's `ReportWriter::writeXVA` and `ValueAdjustmentCalculator`
 distinguishes two kinds of trade values: `CVA/DVA/FBA/FCA` are standalone trade
