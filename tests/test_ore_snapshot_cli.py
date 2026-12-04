@@ -26,6 +26,7 @@ if str(TOOLS_DIR) not in sys.path:
     sys.path.insert(0, str(TOOLS_DIR))
 
 from py_ore_tools import ore_snapshot_cli
+from scripts.run_mixed_rates_fx_xva_diagnostic import _xva_report_row_keys
 
 REAL_CASE_XML = (
     TOOLS_DIR
@@ -260,6 +261,25 @@ def _patch_swap_floating_tenor(xml_text: str, tenor: str) -> str:
 
 
 class TestOreSnapshotCli(unittest.TestCase):
+    def test_mixed_xva_comparator_keys_aggregate_and_allocated_trade_rows(self):
+        python_rows = [
+            {"#TradeId": "", "NettingSetId": "CPTY_A"},
+        ]
+        ore_rows = python_rows + [
+            {"#TradeId": trade, "NettingSetId": "CPTY_A"}
+            for trade in ("Swap_1", "Swap_2", "Swap_3", "GBPUSD_FWD_1Y")
+        ]
+        py_keys = _xva_report_row_keys(python_rows)
+        ore_keys = _xva_report_row_keys(ore_rows)
+
+        self.assertEqual(py_keys, {("CPTY_A", "")})
+        self.assertEqual(ore_keys - py_keys, {
+            ("CPTY_A", "Swap_1"),
+            ("CPTY_A", "Swap_2"),
+            ("CPTY_A", "Swap_3"),
+            ("CPTY_A", "GBPUSD_FWD_1Y"),
+        })
+
     def _fake_snapshot_computation(self, ore_xml: Path, *, trade_id: str = "SIFMA_SWAP") -> ore_snapshot_cli.SnapshotComputation:
         return ore_snapshot_cli.SnapshotComputation(
             ore_xml=str(ore_xml),
@@ -2858,6 +2878,35 @@ class TestOreSnapshotCli(unittest.TestCase):
                     "time_weighted_basel_epe": [100.0, 150.0],
                     "time_weighted_basel_eepe": [100.0, 150.0],
                 },
+                "diagnostics": {
+                    "python_xva_by_netting_set": {
+                        "CPTY_A": {
+                            "CVA": 1.0,
+                            "DVA": 2.0,
+                            "FBA": 3.0,
+                            "FCA": 4.0,
+                            "FBAexOwnSP": 2.5,
+                            "FCAexOwnSP": 3.5,
+                            "FBAexAllSP": 2.0,
+                            "FCAexAllSP": 3.0,
+                            "t0_npv": 123.0,
+                        }
+                    },
+                    "python_exposure_profiles_by_netting_set": {
+                        "CPTY_A": {
+                            "dates": ["2020-01-01", "2021-01-01"],
+                            "times": [0.0, 1.0],
+                            "closeout_epe": [100.0, 200.0],
+                            "closeout_ene": [11.0, 22.0],
+                            "pfe": [300.0, 400.0],
+                            "expected_collateral": [100.0, 0.0],
+                            "basel_ee": [100.0, 200.0],
+                            "basel_eee": [100.0, 200.0],
+                            "time_weighted_basel_epe": [100.0, 150.0],
+                            "time_weighted_basel_eepe": [100.0, 150.0],
+                        }
+                    },
+                },
             }
             ore_snapshot_cli._write_ore_compatible_reports(out_dir, summary)
             with open(out_dir / "exposure_trade_T1.csv", newline="", encoding="utf-8") as f:
@@ -2869,9 +2918,13 @@ class TestOreSnapshotCli(unittest.TestCase):
             self.assertEqual(trade_rows[1]["PFE"], "40")
             self.assertEqual(trade_rows[1]["TimeWeightedBaselEEPE"], "15.00")
             self.assertEqual(netting_rows[1]["PFE"], "400.00")
-            self.assertEqual(netting_rows[0]["ExpectedCollateral"], "100.00")
+            self.assertEqual(netting_rows[0]["ExpectedCollateral"], "123.00")
             self.assertEqual(xva_rows[0]["BaselEPE"], "150.00")
             self.assertEqual(xva_rows[0]["BaselEEPE"], "150.00")
+            self.assertEqual(xva_rows[0]["FBAexOwnSP"], "2.50")
+            self.assertEqual(xva_rows[0]["FCAexOwnSP"], "3.50")
+            self.assertEqual(xva_rows[0]["FBAexAllSP"], "2.00")
+            self.assertEqual(xva_rows[0]["FCAexAllSP"], "3.00")
 
     def test_profile_builder_uses_ore_quantile_and_discounted_basel_fields(self):
         profile = ore_snapshot_cli._build_ore_style_exposure_profile(

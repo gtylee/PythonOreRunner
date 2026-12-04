@@ -18,15 +18,20 @@ import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import Any
 
+import numpy as np
+
 ROOT = Path(__file__).resolve().parents[1]
 SOURCE_CASE = ROOT / "Examples" / "ExposureWithCollateral" / "Input"
 SHARED_INPUT = ROOT / "Examples" / "Input"
 
 
-def _prepare_case(case_root: Path, *, output_path: str, paths: int, seed: int) -> Path:
+def _prepare_case(
+    case_root: Path, *, output_path: str, paths: int, seed: int,
+    source_input: Path = SOURCE_CASE, store_npv_cube_paths: bool = False
+) -> Path:
     input_dir = case_root / "Input"
     input_dir.mkdir(parents=True)
-    shutil.copytree(SOURCE_CASE, input_dir, dirs_exist_ok=True)
+    shutil.copytree(source_input, input_dir, dirs_exist_ok=True)
     shared_dir = case_root.parent / "Input"
     if not shared_dir.exists():
         shutil.copytree(SHARED_INPUT, shared_dir)
@@ -38,6 +43,9 @@ def _prepare_case(case_root: Path, *, output_path: str, paths: int, seed: int) -
     if output_node is None:
         raise ValueError("ORE setup has no outputPath")
     output_node.text = output_path
+    if store_npv_cube_paths:
+        setup = root.find("./Setup")
+        ET.SubElement(setup, "Parameter", {"name": "python.store_npv_cube_paths"}).text = "Y"
 
     simulation_path = input_dir / "simulation.xml"
     simulation_tree = ET.parse(simulation_path)
@@ -56,20 +64,21 @@ def _prepare_case(case_root: Path, *, output_path: str, paths: int, seed: int) -
     for swap in portfolio.findall("./Trade"):
         for trade_actions in list(swap.findall("./TradeActions")):
             swap.remove(trade_actions)
-    trade = ET.SubElement(portfolio, "Trade", {"id": "GBPUSD_FWD_1Y"})
-    ET.SubElement(trade, "TradeType").text = "FxForward"
-    envelope = ET.SubElement(trade, "Envelope")
-    ET.SubElement(envelope, "CounterParty").text = "CPTY_A"
-    ET.SubElement(envelope, "NettingSetId").text = "CPTY_A"
-    forward = ET.SubElement(trade, "FxForwardData")
-    for name, value in (
-        ("ValueDate", "2017-02-06"),
-        ("BoughtCurrency", "GBP"),
-        ("BoughtAmount", "10000000"),
-        ("SoldCurrency", "USD"),
-        ("SoldAmount", "12850000"),
-    ):
-        ET.SubElement(forward, name).text = value
+    if not any(node.get("id") == "GBPUSD_FWD_1Y" for node in portfolio.findall("./Trade")):
+        trade = ET.SubElement(portfolio, "Trade", {"id": "GBPUSD_FWD_1Y"})
+        ET.SubElement(trade, "TradeType").text = "FxForward"
+        envelope = ET.SubElement(trade, "Envelope")
+        ET.SubElement(envelope, "CounterParty").text = "CPTY_A"
+        ET.SubElement(envelope, "NettingSetId").text = "CPTY_A"
+        forward = ET.SubElement(trade, "FxForwardData")
+        for name, value in (
+            ("ValueDate", "2017-02-06"),
+            ("BoughtCurrency", "GBP"),
+            ("BoughtAmount", "10000000"),
+            ("SoldCurrency", "USD"),
+            ("SoldAmount", "12850000"),
+        ):
+            ET.SubElement(forward, name).text = value
     portfolio_tree.write(portfolio_path, encoding="utf-8", xml_declaration=True)
     tree.write(ore_xml, encoding="utf-8", xml_declaration=True)
     return ore_xml
@@ -195,6 +204,16 @@ def _compare_trade_exposures(python_artifacts: Path, ore_output: Path) -> dict[s
     }
 
 
+def _xva_report_row_keys(rows: list[dict[str, str]]) -> set[tuple[str, str]]:
+    return {
+        (
+            str(row.get("NettingSetId") or "").strip(),
+            str(row.get("#TradeId") or row.get("TradeId") or "").strip(),
+        )
+        for row in rows
+    }
+
+
 def _build_diagnostic(python_artifacts: Path, ore_output: Path) -> dict[str, Any]:
     py_npv_path = python_artifacts / "npv.csv"
     ore_npv_path = ore_output / "npv.csv"
@@ -228,8 +247,18 @@ def _build_diagnostic(python_artifacts: Path, ore_output: Path) -> dict[str, Any
             if row.get("DateIndex") == "0" and row.get("Depth") == "0"
         }
     py_xva_total = py_xva_rows[0]
-    ore_xva_total = ore_xva_rows[0]
-    xva_fields = ("CVA", "DVA", "FBA", "FCA", "BaselEPE", "BaselEEPE")
+    # ORE's first row is the netting-set aggregate (blank TradeId), followed by
+    # allocated trade rows. Python currently emits the netting-set row only.
+    ore_xva_total = next(
+        (row for row in ore_xva_rows if not str(row.get("#TradeId") or row.get("TradeId") or "").strip()),
+        ore_xva_rows[0],
+    )
+    py_xva_keys = _xva_report_row_keys(py_xva_rows)
+    ore_xva_keys = _xva_report_row_keys(ore_xva_rows)
+    xva_fields = (
+        "CVA", "DVA", "FBA", "FCA", "FBAexOwnSP", "FCAexOwnSP",
+        "FBAexAllSP", "FCAexAllSP", "BaselEPE", "BaselEEPE",
+    )
 
     py_exposure = python_artifacts / "exposure_nettingset_CPTY_A.csv"
     ore_exposure = ore_output / "exposure_nettingset_CPTY_A.csv"
@@ -270,6 +299,10 @@ def _build_diagnostic(python_artifacts: Path, ore_output: Path) -> dict[str, Any
             "schema_equal": py_xva_fields == ore_xva_fields,
             "python_rows": len(py_xva_rows),
             "ore_rows": len(ore_xva_rows),
+            "row_coverage_complete": py_xva_keys == ore_xva_keys,
+            "python_row_keys": sorted(py_xva_keys),
+            "ore_only_row_keys": sorted(ore_xva_keys - py_xva_keys),
+            "python_only_row_keys": sorted(py_xva_keys - ore_xva_keys),
             "aggregate_fields": {
                 field: {
                     "python": _number(py_xva_total, field),
@@ -283,6 +316,7 @@ def _build_diagnostic(python_artifacts: Path, ore_output: Path) -> dict[str, Any
         },
         "netting_set_exposure": _compare_exposure(py_exposure, ore_exposure),
         "trade_exposure": _compare_trade_exposures(python_artifacts, ore_output),
+        "paired_path_comparison": _compare_paired_cube_paths(python_artifacts, ore_output),
     }
     for metric in ("CVA", "DVA", "FBA", "FCA"):
         py_value = result["xva"]["aggregate_fields"][metric]["python"]
@@ -293,19 +327,103 @@ def _build_diagnostic(python_artifacts: Path, ore_output: Path) -> dict[str, Any
     return result
 
 
+def _compare_paired_cube_paths(python_artifacts: Path, ore_output: Path) -> dict[str, Any]:
+    """Compare opt-in Python closeout path vectors with the matching ORE rawcube depth."""
+    summary = json.loads((python_artifacts / "summary.json").read_text(encoding="utf-8"))
+    py_payloads = dict(summary.get("diagnostics", {}).get("python_npv_cube_paths", {}))
+    rawcube_path = ore_output / "rawcube.csv"
+    if not py_payloads or not rawcube_path.is_file():
+        return {"available": False, "python_path_payloads": bool(py_payloads), "ore_rawcube": rawcube_path.is_file()}
+    input_dir = ore_output.parent.parent / "Input"
+    ore_xml = input_dir / "ore.xml"
+    csa_file = "netting.xml"
+    if ore_xml.is_file():
+        ore_root = ET.parse(ore_xml).getroot()
+        configured_csa = ore_root.findtext("./Analytics/Analytic[@type='xva']/Parameter[@name='csaFile']")
+        if configured_csa and configured_csa.strip():
+            csa_file = configured_csa.strip()
+    netting_path = input_dir / csa_file
+    active_csa = False
+    if netting_path.is_file():
+        netting_root = ET.parse(netting_path).getroot()
+        active_csa = any(
+            (node.findtext("./ActiveCSAFlag") or "false").strip().lower() == "true"
+            for node in netting_root.findall("./NettingSet")
+        )
+    depth = 1 if active_csa else 0
+    grouped: dict[tuple[str, str, str], list[tuple[int, float]]] = {}
+    with rawcube_path.open(newline="", encoding="utf-8") as handle:
+        for row in csv.DictReader(handle):
+            key = (
+                str(row.get("#Id") or row.get("Id") or ""),
+                str(row.get("Date") or ""),
+                str(row.get("Depth") or "0"),
+            )
+            try:
+                grouped.setdefault(key, []).append((int(row.get("Sample", "0")), float(row["Value"])))
+            except (KeyError, ValueError):
+                continue
+    ore_paths = {
+        key: np.asarray([value for _, value in sorted(values)], dtype=float)
+        for key, values in grouped.items()
+    }
+    comparisons: dict[str, Any] = {}
+    for trade_id, payload in sorted(py_payloads.items()):
+        dates = list(payload.get("closeout_dates") or [])
+        matrix = np.asarray(payload.get("closeout_npv_paths", []), dtype=float)
+        points = []
+        if matrix.ndim == 2:
+            for index, day in enumerate(dates):
+                if index >= matrix.shape[0]:
+                    break
+                native = ore_paths.get((trade_id, str(day), str(depth)))
+                python = matrix[index, :]
+                if native is None or native.size != python.size or not python.size:
+                    continue
+                diff = python - native
+                correlation = (
+                    float(np.corrcoef(python, native)[0, 1])
+                    if python.size > 1 and np.std(python) > 0.0 and np.std(native) > 0.0
+                    else None
+                )
+                points.append({
+                    "date": str(day),
+                    "paths": int(python.size),
+                    "mean_bias": float(np.mean(diff)),
+                    "rmse": float(np.sqrt(np.mean(diff * diff))),
+                    "max_abs_difference": float(np.max(np.abs(diff))),
+                    "correlation": correlation,
+                })
+        comparisons[trade_id] = {
+            "paired_dates": len(points),
+            "python_dates": len(dates),
+            "first_date": points[0] if points else None,
+            "worst_rmse": max(points, key=lambda point: point["rmse"]) if points else None,
+            "max_rmse": max((point["rmse"] for point in points), default=None),
+        }
+    return {"available": True, "depth": depth, "active_csa": active_csa, "trades": comparisons}
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--ore-exe", required=True, help="path to the native ORE executable")
     parser.add_argument("--python-exe", default=sys.executable, help="Python interpreter for the PythonORE CLI")
     parser.add_argument("--paths", type=int, default=128)
     parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--paired-paths", action="store_true", help="store and compare pathwise closeout marks; use <=128 paths")
+    parser.add_argument("--input-dir", type=Path, default=SOURCE_CASE, help="raw ORE Input directory to clone into both isolated runs")
     parser.add_argument("--work-dir", type=Path, help="keep inputs and reports here; must be empty or absent")
     args = parser.parse_args()
     ore_exe = Path(args.ore_exe).resolve()
     if not ore_exe.is_file():
         parser.error(f"ORE executable does not exist: {ore_exe}")
+    source_input = args.input_dir.resolve()
+    if not (source_input / "ore.xml").is_file():
+        parser.error(f"--input-dir must contain ore.xml: {source_input}")
     if args.paths < 2:
         parser.error("--paths must be at least 2")
+    if args.paired_paths and args.paths > 128:
+        parser.error("--paired-paths is limited to 128 paths to cap diagnostic memory use")
 
     temp_context: Any = None
     if args.work_dir is None:
@@ -320,8 +438,18 @@ def main() -> int:
     try:
         python_case = work_root / "python" / "Examples" / "ExposureWithCollateral"
         ore_case = work_root / "ore" / "Examples" / "ExposureWithCollateral"
-        python_xml = _prepare_case(python_case, output_path="Output/python-only", paths=args.paths, seed=args.seed)
-        ore_xml = _prepare_case(ore_case, output_path="Output/fresh-ore", paths=args.paths, seed=args.seed)
+        python_xml = _prepare_case(
+            python_case,
+            output_path="Output/python-only",
+            paths=args.paths,
+            seed=args.seed,
+            source_input=source_input,
+            store_npv_cube_paths=args.paired_paths,
+        )
+        ore_xml = _prepare_case(
+            ore_case, output_path="Output/fresh-ore", paths=args.paths, seed=args.seed,
+            source_input=source_input,
+        )
         python_setup_output = python_case / "Output"
         if python_setup_output.exists():
             raise AssertionError("Python input-only run started with an output directory")

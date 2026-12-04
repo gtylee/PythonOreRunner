@@ -2017,8 +2017,8 @@ def test_input_only_capfloor_loads_named_forward_curve_from_active_market_config
     assert result.metadata["coverage"]["unsupported"] == []
     assert result.metadata["input_provenance"]["market"] == "ore_quote_fit"
     assert "CVA" in result.xva_by_metric
-    # The ORE fixture requests CVA only. Other report columns must remain zero
-    # instead of exposing internally available but unrequested calculations.
+    # This fixture has no own default name or funding curves, so the additional
+    # report amounts remain zero despite any internally available estimates.
     for values in result.metadata["xva_by_netting_set"].values():
         assert values["DVA"] == 0.0
         assert values["FBA"] == 0.0
@@ -2047,6 +2047,46 @@ def test_input_only_capfloor_loads_named_forward_curve_from_active_market_config
     ):
         with pytest.raises(EngineRunError, match="Cannot build optionlet volatilities"):
             adapter.run(snapshot, mapped=mapped, run_id="capfloor-missing-optionlet-surface")
+
+
+def test_input_only_mixed_rates_fx_emits_ore_survival_weighted_fva_decompositions():
+    input_dir = Path(__file__).resolve().parents[1] / "Examples" / "ExposureWithCollateral" / "Input"
+    snapshot = XVALoader.from_files(str(input_dir), ore_file="ore.xml")
+    snapshot = replace(
+        snapshot,
+        config=replace(
+            snapshot.config,
+            # Native ORE still calculates DVA/FVA report fields from configured
+            # names and curves even though those analytics switches are N.
+            analytics=("CVA",),
+            num_paths=8,
+            params={
+                **snapshot.config.params,
+                "python.curve_fit_mode": "ore_fit",
+                "python.strict_ore_inputs": "Y",
+                "python.use_ore_output_curves": "N",
+                "python.use_ore_output_lgm_params": "N",
+                "python.lgm_param_source": "python",
+                "python.lgm_rng_mode": "ore_sobol_bridge",
+            },
+        ),
+    )
+    mapped = XVAEngine(adapter=DeterministicToyAdapter()).create_session(snapshot).state.mapped_inputs
+    adapter = PythonLgmAdapter(fallback_to_swig=False)
+    result = adapter.run(snapshot, mapped=mapped, run_id="mixed-rates-fx-fva-decomposition")
+
+    assert result.metadata["coverage"]["unsupported"] == []
+    values = result.metadata["xva_by_netting_set"]["CPTY_A"]
+    assert math.isfinite(float(values["t0_npv"]))
+    for field in ("FBA", "FCA", "FBAexOwnSP", "FCAexOwnSP", "FBAexAllSP", "FCAexAllSP"):
+        assert math.isfinite(float(values[field]))
+    assert values["FBAexOwnSP"] != values["FBAexAllSP"]
+    assert values["FCAexOwnSP"] != values["FCAexAllSP"]
+    assert "DVA" in result.xva_by_metric
+    assert "FVA" in result.xva_by_metric
+    assert values["DVA"] != 0.0
+    assert values["FBA"] != 0.0
+    assert values["FCA"] != 0.0
 
 
 def test_native_runtime_fva_uses_explicit_funding_curves_from_market_overlay():
@@ -2641,10 +2681,13 @@ def test_cross_currency_csa_threshold_is_converted_to_reporting_currency():
 
     eur_csa = _run_with_csa_currency("EUR").exposure_profiles_by_netting_set["NS_USD_CSA"]
     usd_csa = _run_with_csa_currency("USD").exposure_profiles_by_netting_set["NS_USD_CSA"]
-    eur_residual = float(eur_csa["valuation_epe"][0])
-    usd_residual = float(usd_csa["valuation_epe"][0])
-    eur_collateral = float(eur_csa["expected_collateral"][0])
-    usd_collateral = float(usd_csa["expected_collateral"][0])
+    # No call is made at t0; thresholds apply from the first future margin date.
+    assert float(eur_csa["expected_collateral"][0]) == 0.0
+    assert float(usd_csa["expected_collateral"][0]) == 0.0
+    eur_residual = float(eur_csa["valuation_epe"][1])
+    usd_residual = float(usd_csa["valuation_epe"][1])
+    eur_collateral = float(eur_csa["expected_collateral"][1])
+    usd_collateral = float(usd_csa["expected_collateral"][1])
 
     assert math.isclose(eur_residual, 100.0, rel_tol=0.0, abs_tol=1.0e-8)
     assert math.isclose(usd_residual, 50.0, rel_tol=0.0, abs_tol=1.0e-8)

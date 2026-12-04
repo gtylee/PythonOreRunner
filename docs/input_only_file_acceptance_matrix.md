@@ -17,10 +17,11 @@ separately and compared after both programs finish.
 | Three swaps plus GBP/USD forward, no active CSA, `Examples/ExposureWithCollateral` with `ActiveCSAFlag=false` | NPV, trade/netting EPE/ENE/PFE, CVA/DVA/FBA/FCA | Yes; separate fresh ORE baseline, 1,024 paths, seed 42, Sobol bridge | **Diagnostic only** | Portfolio NPV differs by `€3,769.79`; trade NPV differences range from `€0.10` to `€7,463.67`. CVA differs `€348.64` (0.23%), DVA `€2,925.21` (1.45%), FBA `€275.25` (0.29%), FCA `€78.01` (0.33%). Maximum trade EPE residuals range from `€16,954` to `€61,570`; max netting EPE residual after as-of is `€55,019`. These are not accepted as report parity. |
 | Same mixed rates/FX portfolio with active CSA and 2W sticky-date MPOR | Process/report date mapping, paired closeout trade marks, exposure/XVA | Yes; separate fresh ORE run, paired 8-path diagnostic | **Diagnostic only; fail-closed** | Python process grid has 308 points (291 valuation dates plus closeout dates), consistent with ORE's grid construction. On the first future date, per-trade paired RMSE is `€30,363` (Swap_1), `€25,213` (Swap_2), `€85,155` (Swap_3), and `€12,105` (FX forward). Grid alignment is established; mark-level parity is not. Do not infer collateral/XVA acceptance. |
 
-The cap/floor XVA comparator has matching top-level `xva.csv` columns, but
-additional ORE funding decompositions (`FBAexOwnSP`, `FCAexOwnSP`, `FBAexAllSP`,
-`FCAexAllSP`) are nonzero while the Python report currently emits zeros. Those
-fields are an explicit report-level gap even where aggregate FBA/FCA are close.
+The XVA comparator checks the netting-set aggregate by key and reports row
+coverage. ORE writes an aggregate row and allocated trade rows; Python currently
+writes only the netting-set row. The schemas match, but the missing trade rows
+are an explicit report-level gap. Python now populates ORE's four funding
+decomposition fields from configured funding curves and survival weights.
 
 ## Cap/floor fresh-baseline values
 
@@ -44,9 +45,43 @@ exposure RMSEs in EUR are: cap ENE `71.64`, floor EPE `57.38`, collar EPE
 funding-decomposition and report-field differences keep this case diagnostic
 only for XVA.
 
-When an XML case requests CVA but not DVA/FVA/MVA, Python writes zero to those
-unrequested metric columns. It no longer reports internal estimates as if
-they had been requested by the case.
+ORE can populate DVA when `dvaName` is configured and FBA/FCA when funding
+curves are configured, even if corresponding XML metric switches are `N`.
+Python follows those configured-name conditions. When neither an own default
+name nor funding curves are present, those report amounts remain zero.
+
+## Fresh paired XVA diagnostics (8 paths, seed 42)
+
+These low-path runs are diagnostics, not acceptance thresholds. For the no-CSA
+mixed rates/FX case, the aggregate XVA schema matches. Python versus ORE is:
+
+| Metric | Python | ORE | Absolute difference |
+| --- | ---: | ---: | ---: |
+| CVA | 119,614.57 | 119,431.47 | 183.10 |
+| DVA | 86,404.11 | 87,876.29 | 1,472.18 |
+| FBA | 41,035.80 | 41,261.09 | 225.29 |
+| FCA | -18,371.20 | -18,318.80 | 52.40 |
+| FBAexOwnSP | 44,768.33 | 45,054.89 | 286.56 |
+| FCAexOwnSP | -19,942.31 | -19,911.81 | 30.50 |
+| FBAexAllSP | 47,208.22 | 47,505.61 | 297.39 |
+| FCAexAllSP | -20,971.75 | -20,943.52 | 28.23 |
+
+The active-CSA, NoLag, sticky-date 2W-MPOR pair was rerun from clean input-only
+copies after removing a duplicate FX-forward row from the source fixture (the
+diagnostic now avoids appending a second forward when one is already present).
+Aggregate XVA differences were CVA `+€715.60` (6.86%), DVA `+€1,150.94`
+(6.60%), FBA `+€632.71` (7.58%) and FCA `-€107.61` (6.53%). Funding
+decomposition differences ranged from `€119.32` to `€776.97`. Netting exposure
+maximum absolute residuals were EPE `€219,949`, ENE `€471,058`, PFE `€795,996`;
+ExpectedCollateral's maximum residual was `€59,112`, tracking the existing t0
+simulation-cube versus pricing-NPV wedge. Paired closeout trade-mark first-date
+RMSEs remain `€12,196` (FX), `€30,127` (Swap_1), `€25,001` (Swap_2), and
+`€84,902` (Swap_3). These differences are material for report parity, so no
+tolerance was widened and active-CSA XVA remains diagnostic-only.
+
+The comparator reports Python's one netting-set XVA row versus ORE's five rows
+(aggregate plus four allocated trade rows). It compares the blank-TradeId ORE
+aggregate row and lists the four missing Python trade keys explicitly.
 
 ## Reproduction commands
 
@@ -56,6 +91,9 @@ native ORE executable:
 ```bash
 PYTHONPATH=src python scripts/run_input_only_eur_swap_acceptance.py --ore-exe /path/to/ore
 PYTHONPATH=src python scripts/run_input_only_fx_acceptance.py --fresh-ore /path/to/ore
+PYTHONPATH=src:. python scripts/run_mixed_rates_fx_xva_diagnostic.py \
+  --ore-exe /path/to/ore --input-dir /path/to/clean/ORE/Input \
+  --paths 8 --seed 42 --paired-paths --work-dir /tmp/mixed-rates-fx-check
 PYTHONPATH=src:. pytest -q \
   tests/test_ore_snapshot_cli.py::TestOreSnapshotCli::test_clean_room_capfloor_cli_prices_all_trades_without_reference_outputs \
   tests/test_ore_snapshot_cli.py::TestOreSnapshotCli::test_portfolio_capfloor_price_dispatches_each_trade_and_writes_unique_npv_rows \

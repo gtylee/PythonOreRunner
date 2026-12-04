@@ -8321,6 +8321,16 @@ class PythonLgmAdapter:
         exposure_by_ns = {ns: float(np.max(vals)) for ns, vals in epe_by_ns_paths.items()}
         xva_by_metric: Dict[str, float] = {}
         metric_set = set(snapshot.config.analytics)
+        runtime_xva = snapshot.config.runtime.xva_analytic if snapshot.config.runtime is not None else None
+        config_params = snapshot.config.params
+        # Native ORE's XvaCalculator computes DVA when an own default name is
+        # configured and funding adjustments when the corresponding funding
+        # curves are available. The XML metric flags control which analytics
+        # are requested, but do not suppress these populated report fields.
+        dva_configured = bool(
+            (runtime_xva and runtime_xva.dva_name)
+            or str(config_params.get("xva.dvaName", "")).strip()
+        )
 
         cva_total = 0.0
         dva_total = 0.0
@@ -8345,6 +8355,15 @@ class PythonLgmAdapter:
             else None
         )
         obs_funding_lend_df = funding_lend_df[obs_idx] if funding_lend_df is not None else None
+        funding_names_configured = bool(
+            (runtime_xva and (runtime_xva.fva_borrowing_curve or runtime_xva.fva_lending_curve))
+            or str(config_params.get("xva.fvaBorrowingCurve", "")).strip()
+            or str(config_params.get("xva.fvaLendingCurve", "")).strip()
+        )
+        fva_configured = bool(
+            funding_names_configured
+            and (obs_funding_borrow_df is not None or obs_funding_lend_df is not None)
+        )
         for ns, epe_vec in epe_by_ns_paths.items():
             ene_vec = ene_by_ns_paths.get(ns, np.zeros_like(epe_vec))
             cpty = _counterparty_for_netting(snapshot, ns)
@@ -8374,25 +8393,40 @@ class PythonLgmAdapter:
             ns_cva = float(np.sum(discount_weight * epe_vec * dpd_c * lgd))
             ns_dva = (
                 float(np.sum(discount_weight * ene_vec * dpd_b * lgd_own))
-                if "DVA" in metric_set
+                if "DVA" in metric_set or dva_configured
                 else 0.0
             )
             cva_total += ns_cva
             dva_total += ns_dva
             ns_fba = 0.0
             ns_fca = 0.0
+            ns_fba_ex_own_sp = 0.0
+            ns_fca_ex_own_sp = 0.0
+            ns_fba_ex_all_sp = 0.0
+            ns_fca_ex_all_sp = 0.0
             dt = np.diff(obs_times, prepend=0.0)
-            if "FVA" in metric_set and obs_funding_borrow_df is not None and obs_funding_lend_df is not None:
+            if fva_configured and obs_funding_borrow_df is not None and obs_funding_lend_df is not None:
                 surv_joint = q_c[:-1] * own_q[:-1]
+                surv_counterparty = q_c[:-1]
                 dcf_borrow = obs_funding_borrow_df[:-1] / obs_funding_borrow_df[1:] - obs_funding_ois_df[:-1] / obs_funding_ois_df[1:]
                 dcf_lend = obs_funding_lend_df[:-1] / obs_funding_lend_df[1:] - obs_funding_ois_df[:-1] / obs_funding_ois_df[1:]
-                ns_fca = float(np.sum(surv_joint * epe_vec[1:] * dcf_borrow))
-                ns_fba = float(np.sum(surv_joint * ene_vec[1:] * dcf_lend))
-            elif "FVA" in metric_set:
+                epe_interval = epe_vec[1:]
+                ene_interval = ene_vec[1:]
+                ns_fca = float(np.sum(surv_joint * epe_interval * dcf_borrow))
+                ns_fba = float(np.sum(surv_joint * ene_interval * dcf_lend))
+                ns_fca_ex_own_sp = float(np.sum(surv_counterparty * epe_interval * dcf_borrow))
+                ns_fba_ex_own_sp = float(np.sum(surv_counterparty * ene_interval * dcf_lend))
+                ns_fca_ex_all_sp = float(np.sum(epe_interval * dcf_borrow))
+                ns_fba_ex_all_sp = float(np.sum(ene_interval * dcf_lend))
+            elif fva_configured:
                 # Exposures are already in the base numeraire, so the spread-only
                 # approximation must not apply a second discount factor.
                 ns_fba = float(np.sum(ene_vec * dt * lend_spread))
                 ns_fca = float(np.sum(epe_vec * dt * borrow_spread))
+                ns_fba_ex_own_sp = ns_fba
+                ns_fca_ex_own_sp = ns_fca
+                ns_fba_ex_all_sp = ns_fba
+                ns_fca_ex_all_sp = ns_fca
             fba_total += ns_fba
             fca_total += ns_fca
             # Use a liability-side IM funding proxy with negative sign to align
@@ -8401,7 +8435,15 @@ class PythonLgmAdapter:
             mva_total += ns_mva
             xva_by_netting_set[ns] = {
                 "CVA": ns_cva, "DVA": ns_dva, "FBA": ns_fba,
-                "FCA": ns_fca, "MVA": ns_mva,
+                "FCA": ns_fca,
+                "FBAexOwnSP": ns_fba_ex_own_sp,
+                "FCAexOwnSP": ns_fca_ex_own_sp,
+                "FBAexAllSP": ns_fba_ex_all_sp,
+                "FCAexAllSP": ns_fca_ex_all_sp,
+                "MVA": ns_mva,
+                # ORE's ExpectedCollateral report uses the t0 netting NPV
+                # (its EAB convention), independently of the simulated VM.
+                "t0_npv": float(np.mean(ns_valuation_paths[ns][0, :])),
             }
             exposure_cube_payload[ns] = {
                 "times": obs_times.tolist(),
@@ -8429,10 +8471,10 @@ class PythonLgmAdapter:
 
         if "CVA" in metric_set:
             xva_by_metric["CVA"] = cva_total
-        if "DVA" in metric_set:
+        if "DVA" in metric_set or dva_configured:
             # ORE reports DVA as a positive adjustment component.
             xva_by_metric["DVA"] = dva_total
-        if "FVA" in metric_set:
+        if fva_configured:
             xva_by_metric["FVA"] = fba_total + fca_total
             xva_by_metric["FBA"] = fba_total
             xva_by_metric["FCA"] = fca_total
@@ -9335,6 +9377,7 @@ def _estimate_vm_collateral_paths(
     mta_pay = max(float(ns_cfg.mta_pay or 0.0), 0.0)
 
     vm_balance = 0.0
+    balance_ccy = csa_ccy
     collateral = None
     for balance in snapshot.collateral.balances:
         if balance.netting_set_id == netting_set:
@@ -9354,14 +9397,38 @@ def _estimate_vm_collateral_paths(
 
     collateral = np.where(paths_for_call > (threshold_recv + mta_recv), paths_for_call - threshold_recv, collateral)
     collateral = np.where(paths_for_call < -(threshold_pay + mta_pay), paths_for_call + threshold_pay, collateral)
+    # ORE does not issue a margin call at the valuation instant. Its t0
+    # exposure uses only the collateral balance already present; the first
+    # threshold-driven VM transfer applies on a later margin date.
+    initial_vm = np.full_like(paths_for_call, vm_balance, dtype=float)
+    if inputs is not None and converter is not None and balance_ccy and csa_ccy and balance_ccy != csa_ccy:
+        initial_vm = converter(
+            initial_vm,
+            local_ccy=balance_ccy,
+            report_ccy=csa_ccy,
+            inputs=inputs,
+            shared_fx_sim=shared_fx_sim,
+        )
+    if collateral.ndim >= 2 and collateral.shape[0] and initial_vm.shape[0]:
+        collateral[0, :] = initial_vm[0, :]
     if inputs is not None and converter is not None and csa_ccy and report_ccy and csa_ccy != report_ccy:
-        return converter(
+        result = converter(
             collateral,
             local_ccy=csa_ccy,
             report_ccy=report_ccy,
             inputs=inputs,
             shared_fx_sim=shared_fx_sim,
         )
+        initial_report = converter(
+            initial_vm,
+            local_ccy=csa_ccy,
+            report_ccy=report_ccy,
+            inputs=inputs,
+            shared_fx_sim=shared_fx_sim,
+        )
+        if result.ndim >= 2 and result.shape[0] and initial_report.shape[0]:
+            result[0, :] = initial_report[0, :]
+        return result
     return collateral
 
 

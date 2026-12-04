@@ -6919,6 +6919,16 @@ def _compute_portfolio_xva_case(
         "ore_output_artifacts_used_by_runtime": False,
         "portfolio_trade_ids_by_netting_set": portfolio_summary.get("trade_ids_by_netting_set", {}),
     }
+    if str(config_params.get("python.store_npv_cube_paths", "N")).strip().upper() in {"Y", "YES", "TRUE", "1"}:
+        diagnostics["python_npv_cube_paths"] = {
+            trade_id: {
+                key: payload[key]
+                for key in ("npv_paths", "closeout_npv_paths", "dates", "closeout_dates")
+                if key in payload
+            }
+            for trade_id, payload in dict(npv_cube_payload or {}).items()
+            if payload.get("closeout_npv_paths") is not None
+        }
     return SnapshotComputation(
         ore_xml=str(ore_xml),
         trade_id=trade_ids[0] if trade_ids else "PORTFOLIO",
@@ -8323,7 +8333,11 @@ def _write_ore_compatible_reports(case_out_dir: Path, case_summary: dict[str, An
                         f"{float(values.get('DVA', 0.0)):.2f}",
                         f"{float(values.get('FBA', 0.0)):.2f}",
                         f"{float(values.get('FCA', 0.0)):.2f}",
-                        "0.00", "0.00", "0.00", "0.00", "0.00", "0.00", "0.00", "0.00", "0.00", "0.00", "0.00",
+                        f"{float(values.get('FBAexOwnSP', 0.0)):.2f}",
+                        f"{float(values.get('FCAexOwnSP', 0.0)):.2f}",
+                        f"{float(values.get('FBAexAllSP', 0.0)):.2f}",
+                        f"{float(values.get('FCAexAllSP', 0.0)):.2f}",
+                        "0.00", "0.00", "0.00", "0.00", "0.00", "0.00", "0.00",
                         f"{float(values.get('CVA', 0.0)):.2f}",
                         f"{float(values.get('DVA', 0.0)):.2f}",
                         "None",
@@ -8356,6 +8370,9 @@ def _write_ore_compatible_reports(case_out_dir: Path, case_summary: dict[str, An
         netting_basel_eee = list(netting_profile.get("basel_eee") or netting_epe)
         netting_tw_epe = list(netting_profile.get("time_weighted_basel_epe") or netting_epe)
         netting_tw_eepe = list(netting_profile.get("time_weighted_basel_eepe") or netting_epe)
+        netting_xva = dict(
+            (case_summary.get("diagnostics") or {}).get("python_xva_by_netting_set", {}).get(netting_set_id, {})
+        )
         for i, (d, t, epe, ene, pfe) in enumerate(zip(exposure_dates, exposure_times, py_epe, py_ene, py_pfe)):
             t = float(t)
             epe = float(epe)
@@ -8382,7 +8399,13 @@ def _write_ore_compatible_reports(case_out_dir: Path, case_summary: dict[str, An
                 f"{float(netting_epe[i]):.2f}",
                 f"{float(netting_ene[i]):.2f}",
                 f"{float(netting_pfe[i]):.2f}",
-                f"{float(netting_expected_collateral[i]):.2f}" if i < len(netting_expected_collateral) else ("0.00" if i else f"{float(netting_epe[i]):.2f}"),
+                (
+                    f"{float(netting_xva['t0_npv']):.2f}"
+                    if i == 0 and netting_xva.get("t0_npv") is not None
+                    else f"{float(netting_expected_collateral[i]):.2f}"
+                    if i < len(netting_expected_collateral)
+                    else ("0.00" if i else f"{float(netting_epe[i]):.2f}")
+                ),
                 f"{float(netting_basel_ee[i]):.2f}",
                 f"{float(netting_basel_eee[i]):.2f}",
                 f"{float(netting_tw_epe[i]):.2f}",
@@ -8467,18 +8490,25 @@ def _write_ore_compatible_reports(case_out_dir: Path, case_summary: dict[str, An
         }
         if not dates or any(len(values) != len(dates) for values in series.values()):
             raise ValueError(f"invalid Python netting-set exposure profile for '{ns_id}'")
+        ns_xva = dict(
+            (case_summary.get("diagnostics") or {}).get("python_xva_by_netting_set", {}).get(ns_id, {})
+        )
+        rows = []
+        for i, day in enumerate(dates):
+            expected_collateral = series["collateral"][i]
+            if i == 0 and ns_xva.get("t0_npv") is not None:
+                expected_collateral = ns_xva["t0_npv"]
+            rows.append([
+                ns_id, day, _fmt_float(float(series["times"][i])),
+                f"{float(series['epe'][i]):.2f}", f"{float(series['ene'][i]):.2f}",
+                f"{float(series['pfe'][i]):.2f}", f"{float(expected_collateral):.2f}",
+                f"{float(series['basel_ee'][i]):.2f}", f"{float(series['basel_eee'][i]):.2f}",
+                f"{float(series['tw_epe'][i]):.2f}", f"{float(series['tw_eepe'][i]):.2f}",
+            ])
         with open(case_out_dir / f"exposure_nettingset_{ns_id}.csv", "w", encoding="utf-8", newline="") as handle:
             writer = csv.writer(handle)
             writer.writerow(netting_headers)
-            writer.writerows([
-                [
-                    ns_id, day, _fmt_float(float(series["times"][i])),
-                    f"{float(series['epe'][i]):.2f}", f"{float(series['ene'][i]):.2f}",
-                    f"{float(series['pfe'][i]):.2f}", f"{float(series['collateral'][i]):.2f}",
-                    f"{float(series['basel_ee'][i]):.2f}", f"{float(series['basel_eee'][i]):.2f}",
-                    f"{float(series['tw_epe'][i]):.2f}", f"{float(series['tw_eepe'][i]):.2f}",
-                ] for i, day in enumerate(dates)
-            ])
+            writer.writerows(rows)
 
 
 def _copy_native_ore_reports(ore_xml: Path, case_out_dir: Path) -> None:
