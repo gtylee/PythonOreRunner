@@ -55,11 +55,23 @@ from pythonore.runtime.lgm import market as lgm_market
 from pythonore.runtime.lgm.market import _forward_index_family as _lgm_forward_index_family
 from pythonore.runtime.lgm.products.capfloor_market import (
     _market_capfloor_terms,
+    _kruger_cubic_value,
     market_capfloor_t0_value,
 )
 from pythonore.mapping.mapper import map_snapshot
 
 TOOLS_DIR = Path(__file__).resolve().parents[1]
+
+
+def test_capfloor_cubic_vol_interpolation_matches_quantlib_kruger_extrapolation():
+    ql = pytest.importorskip("QuantLib")
+    x = (0.0, 0.4, 1.1, 2.0, 3.2)
+    y = (0.008, 0.009, 0.0075, 0.011, 0.0105)
+    expected = ql.KrugerCubic(x, y)
+
+    for query in (-0.25, 0.0, 0.2, 0.8, 1.7, 3.2, 3.8):
+        actual = _kruger_cubic_value(x, y, query)
+        assert actual == pytest.approx(expected(query, True), abs=2.0e-15)
 
 
 def _make_snapshot(*, include_unsupported: bool = False, runtime: RuntimeConfig | None = None, params=None) -> XVASnapshot:

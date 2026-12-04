@@ -498,8 +498,19 @@ def _stripped_optionlet_surface(
             0.0,
             True,
         )
-        result = ql.StrippedOptionletAdapter(stripper)
-        result.enableExtrapolation()
+        adapter_surface = ql.StrippedOptionletAdapter(stripper)
+        adapter_surface.enableExtrapolation()
+        strikes_by_time = []
+        vols_by_time = []
+        for i in range(int(stripper.optionletMaturities())):
+            strikes_by_time.append(tuple(float(x) for x in stripper.optionletStrikes(i)))
+            vols_by_time.append(tuple(float(x) for x in stripper.optionletVolatilities(i)))
+        result = {
+            "adapter": adapter_surface,
+            "fixing_times": tuple(float(x) for x in stripper.optionletFixingTimes()),
+            "strikes": tuple(strikes_by_time),
+            "vols": tuple(vols_by_time),
+        }
     except Exception:
         result = None
 
@@ -514,16 +525,62 @@ def _stripped_optionlet_volatility(
     config: dict[str, str],
     fixing_date: date,
     strike: float,
+    option_time: float | None = None,
 ) -> float | None:
-    surface = _stripped_optionlet_surface(adapter, ctx, spec, config)
-    if surface is None:
+    data = _stripped_optionlet_surface(adapter, ctx, spec, config)
+    if data is None:
         return None
     try:
         import QuantLib as ql
-        value = float(surface.volatility(ql.Date(fixing_date.day, fixing_date.month, fixing_date.year), float(strike)))
+        if option_time is None:
+            if isinstance(fixing_date, str):
+                fixing_date = date.fromisoformat(fixing_date)
+            qdate = ql.Date(fixing_date.day, fixing_date.month, fixing_date.year)
+            query_time = float(data["adapter"].timeFromReference(qdate))
+        else:
+            query_time = float(option_time)
+        time_vols = [
+            _kruger_cubic_value(xs, ys, float(strike))
+            for xs, ys in zip(data["strikes"], data["vols"])
+        ]
+        value = _kruger_cubic_value(data["fixing_times"], time_vols, query_time)
     except Exception:
         return None
     return value if math.isfinite(value) and value >= 0.0 else None
+
+
+def _kruger_cubic_value(x_values: tuple[float, ...], y_values: tuple[float, ...], query: float) -> float:
+    """Evaluate QuantLib Cubic's default Kruger interpolation and extrapolation."""
+    x, y, slope = _kruger_cubic_coefficients(tuple(x_values), tuple(y_values))
+    interval = int(np.searchsorted(x, query, side="right") - 1)
+    interval = min(max(interval, 0), len(x) - 2)
+    width = x[interval + 1] - x[interval]
+    t = (float(query) - x[interval]) / width
+    t2, t3 = t * t, t * t * t
+    return float(
+        (2.0 * t3 - 3.0 * t2 + 1.0) * y[interval]
+        + (t3 - 2.0 * t2 + t) * width * slope[interval]
+        + (-2.0 * t3 + 3.0 * t2) * y[interval + 1]
+        + (t3 - t2) * width * slope[interval + 1]
+    )
+
+
+@lru_cache(maxsize=32768)
+def _kruger_cubic_coefficients(
+    x_values: tuple[float, ...], y_values: tuple[float, ...]
+) -> tuple[tuple[float, ...], tuple[float, ...], tuple[float, ...]]:
+    x = np.asarray(x_values, dtype=float)
+    y = np.asarray(y_values, dtype=float)
+    if x.size != y.size or x.size < 3 or np.any(np.diff(x) <= 0.0):
+        raise ValueError("cubic interpolation requires at least three matching, increasing nodes")
+    secant = np.diff(y) / np.diff(x)
+    slope = np.empty_like(y)
+    for i in range(1, y.size - 1):
+        left, right = float(secant[i - 1]), float(secant[i])
+        slope[i] = 0.0 if left * right <= 0.0 else 2.0 / (1.0 / left + 1.0 / right)
+    slope[0] = (3.0 * secant[0] - slope[1]) / 2.0
+    slope[-1] = (3.0 * secant[-1] - slope[-2]) / 2.0
+    return tuple(x), tuple(y), tuple(slope)
 
 
 def _market_capfloor_terms(adapter: Any, spec: Any, ctx: Any) -> dict[str, Any] | None:
@@ -942,7 +999,15 @@ def market_capfloor_npv_paths(adapter: Any, spec: Any, ctx: Any) -> np.ndarray |
                     atm_strike_for_expiry=terms["source_atm_level"],
                 )
             else:
-                volatility = float(terms["volatilities"][i])
+                volatility = _stripped_optionlet_volatility(
+                    adapter,
+                    ctx,
+                    spec,
+                    terms["config"],
+                    fixing_date,
+                    float(terms["effective_strikes"][i]),
+                    option_time=remaining,
+                )
             if volatility is None or not math.isfinite(volatility):
                 return None
             remaining_expiries[time_idx, i] = remaining
