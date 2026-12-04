@@ -1249,3 +1249,14 @@ PYTHONPATH=src /path/to/project-python scripts/diagnostics/trace_python_closeout
   --ore-stderr /separate/native-run/ore.stderr \
   --paths 128 --seed 42 --path-index 0
 ```
+
+The same case was then rerun at 1,024 paths / seed 42 using independent fresh
+input-only Python and ORE trees. Python CVA/DVA/FBA/FCA were
+`€13,494.75/€23,110.71/€11,340.26/-€2,160.02`; native ORE reported
+`€13,374.74/€23,480.09/€11,369.58/-€2,136.03`. Differences are
+`+€120.01/-€369.38/-€29.32/-€23.99`. Python-vs-ORE netting-profile
+EPE/ENE RMSE is `€21,107/€22,524` (max `€34,558/€68,114`); expected-collateral
+RMSE is `€133,369`. DVA therefore remains about 1.6% low at this path count,
+while FBA is within 0.3%. The residual is now dominated by exposure and
+collateral construction; no DVA/FBA formula adjustment is justified by these
+results.
