@@ -2007,6 +2007,11 @@ def test_input_only_capfloor_loads_named_forward_curve_from_active_market_config
     assert "CVA" in result.xva_by_metric
 
     inputs = adapter._extract_inputs(snapshot, mapped)
+    # Today's Market maps CPTY_B onto the CPTY_A default curve. The raw
+    # quotes are therefore shared, rather than falling back to Python's 2%
+    # generic hazard rate for the unquoted alias.
+    assert np.array_equal(inputs.hazard_rates["CPTY_B"], inputs.hazard_rates["CPTY_A"])
+    assert inputs.recovery_rates["CPTY_B"] == inputs.recovery_rates["CPTY_A"] == 0.4
     ctx = SimpleNamespace(snapshot=snapshot, inputs=inputs)
     cap = next(spec for spec in inputs.trade_specs if spec.trade.trade_id == "cap_01")
     terms = _market_capfloor_terms(adapter, cap, ctx)

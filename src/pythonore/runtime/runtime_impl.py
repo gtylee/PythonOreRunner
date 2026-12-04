@@ -2394,6 +2394,40 @@ class PythonLgmAdapter:
         self, snapshot: "XVASnapshot", hazards: Dict, recoveries: Dict
     ) -> tuple[Dict[str, np.ndarray], Dict[str, np.ndarray], Dict[str, float]]:
         """Return (hazard_times, hazard_rates, recovery_rates)."""
+        # ORE's Today'sMarket may map several counterparties to the same
+        # configured default curve. Raw hazard quotes are keyed by the curve's
+        # source name (e.g. CPTY_A), while netting sets can refer to an alias
+        # (e.g. CPTY_B). Resolve that mapping before applying the generic
+        # missing-curve fallback, or the alias silently gets a different 2%
+        # fallback intensity than ORE's mapped 1% curve.
+        xml_buffers = getattr(snapshot.config, "xml_buffers", {}) or {}
+        curve_source_by_id: Dict[str, str] = {}
+        try:
+            curve_root = ET.fromstring(str(xml_buffers.get("curveconfig.xml", "")))
+            for node in curve_root.findall(".//DefaultCurve"):
+                curve_id = (node.findtext("./CurveId") or "").strip().upper()
+                if not curve_id:
+                    continue
+                for quote in node.findall("./Quotes/Quote"):
+                    parts = (quote.text or "").strip().upper().split("/")
+                    if len(parts) >= 3 and parts[0] in {"HAZARD_RATE", "CDS"}:
+                        curve_source_by_id[curve_id] = parts[2]
+                        break
+        except ET.ParseError:
+            pass
+        try:
+            market_root = ET.fromstring(str(xml_buffers.get("todaysmarket.xml", "")))
+            for node in market_root.findall(".//DefaultCurves/DefaultCurve"):
+                alias = str(node.attrib.get("name", "")).strip().upper()
+                curve_id = (node.text or "").strip().rstrip("/").split("/")[-1].upper()
+                source = curve_source_by_id.get(curve_id)
+                if alias and source and alias not in hazards and source in hazards:
+                    hazards[alias] = list(hazards[source])
+                if alias and source and alias not in recoveries and source in recoveries:
+                    recoveries[alias] = recoveries[source]
+        except ET.ParseError:
+            pass
+
         hazard_times: Dict[str, np.ndarray] = {}
         hazard_rates: Dict[str, np.ndarray] = {}
         recovery_rates: Dict[str, float] = {}
