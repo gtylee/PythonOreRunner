@@ -986,3 +986,36 @@ Regression command:
 ```
 
 All 62 tests passed in 15.29 seconds.
+
+### Active-CSA paired leg-trace follow-up (4 Dec 2026)
+
+A fresh ORE run used the same generated four-trade input-only fixture as the
+128-path Python diagnostic, then emitted sample-0 trade and future coupon
+details for all 26 sticky closeout dates. The diagnostic queried only live
+cashflows; evaluating expired floating coupons would request unavailable
+historical fixings and invalidate the native run. With that guard, the
+instrumented ORE run completed without trade valuation errors. Its 26,628
+`rawcube.csv` rows match the separate native baseline row-for-row, including
+values (maximum absolute difference `€0`). This confirms that the trace itself
+does not change the native comparison.
+
+The paired sample-0 normalized trade marks show the same growing level residual
+as the 128-path statistics. The table gives the first closeout observation and
+the largest absolute sample-0 difference across the dates:
+
+| Trade | First observation: ORE / Python / gap | Largest sample-0 gap: date / ORE / Python / gap |
+| --- | --- | --- |
+| Swap_1 | 2016-02-19: `-€1,689,995` / `-€1,691,784` / `+€1,788` | 2022-02-07: `€1,515,255` / `€1,432,062` / `+€83,193` |
+| Swap_2 | 2016-02-19: `€1,282,963` / `€1,284,437` / `-€1,474` | 2025-02-05: `-€627,012` / `-€553,691` / `-€73,320` |
+| Swap_3 | 2016-02-19: `€1,588,066` / `€1,586,813` / `+€1,252` | 2017-02-06: `€880,279` / `€832,009` / `+€48,270` |
+
+The trace exposes ORE's per-coupon fixing, amount, accrual, and discount
+factor for the paired path. For example, the first live GBP floating coupon
+for Swap_1 uses a previously fixed 2015-09-07 reset; the next coupon's reset
+is 2016-03-07 and its ORE path rate is `0.00853439`. This confirms the flow
+dates and fixing state needed for a deeper coupon-by-coupon cross-engine
+comparison, but does not identify a source-grounded correction: Python's
+paired marks remain aggregate at the runner boundary, so there is no aligned
+Python coupon contribution to isolate the first cause. No production valuation
+change is justified from this trace alone. Active-CSA parity remains
+diagnostic-only and the acceptance gate stays closed.
