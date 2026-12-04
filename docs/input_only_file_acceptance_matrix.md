@@ -619,3 +619,46 @@ XVA is Python/ORE-with-overlay CVA `€62,276.61/€64,922.41`, DVA
 `-€9,982.52/-€10,377.74`. Keep the distinction between default ORE and
 overlay-enabled ORE explicit; neither comparison currently meets the complete
 exposure/XVA acceptance criteria.
+
+### Sticky closeout mark decomposition (no active CSA, overlay on)
+
+Using the isolated native diagnostic binary, a fresh 128-path ORE run, and a
+separate input-only Python CLI run (seed 42, `ore_sobol_bridge`), I compared
+Swap_3 at the paired Feb 19 valuation / Mar 4 closeout state for samples 0, 1,
+and 127. ORE leaves the sticky evaluation date at Feb 19 while applying the
+Mar 4 scenario. Python's ordinary conditional closeout marks remain the better
+of the two Python methods tested; the additional frozen-date reprice candidate
+was removed because it worsened the aggregate profile.
+
+At sample 0, the native closeout NPV is USD `1,800,391.90`, with fixed and
+floating legs `USD 8,223,378.81` and `USD -6,422,986.91`. The Python paired
+scenario-date mark is USD `1,824,089.00`, with legs `USD 8,229,606.00` and
+`USD -6,405,517.00`. The USD-to-EUR scenario conversion is `0.88109893` in
+Python versus `0.88195679` in ORE. Samples 1 and 127 show the same FX level
+offset: Python `0.88467905` vs ORE `0.88554053`, and Python `0.93469656` vs
+ORE `0.93560605`.
+
+For the first future USD-LIBOR-3M coupon (fixing Apr 20, accrual Apr 22 to Jul
+22), Python's reconstructed scenario forward is `0.00822538195` at sample 0;
+ORE's applied simulation-market curve gives `0.00829395598`. The Python
+scenario index DFs are `0.99888813496 / 0.99681556225`, versus ORE applied
+DFs `0.99853894000 / 0.99644985521`. The July 22 discount DF is
+`0.99646615982` in Python versus `0.99603821886` in ORE. The forward difference
+is `-0.69 bp`; Python's discount DF is about `4.28 bp` higher. These market
+and FX level gaps explain why standalone t0 parity and similar rate states do
+not imply closeout-mark parity. We have not yet proven the exact cause in the
+scenario curve construction or FX state mapping, so no fit to the cube/report
+was applied.
+
+The Torch runtime now uses the configured scenario tenor curve for payment
+discount factors as well as floating forwards, with log-linear interpolation
+between the generated nodes. The focused regression checks that the swap
+pricer uses those discount nodes. The ordinary raw-input CLI still completes;
+the configured ORE output directory remains absent. On the fresh 128-path
+overlay-on comparison, schemas and 27 dates match. Python/ORE XVA is CVA
+`€62,267.62/€64,922.41`, DVA `€79,479.37/€79,000.65`, FBA
+`€38,885.60/€38,174.99`, FCA `-€9,981.07/-€10,377.74`. Maximum netting
+EPE/ENE differences are `€105,474.40`/`€103,253.25`. This scoped correction
+does not close acceptance; the case remains diagnostic-only. Next isolate the
+applied USD curve node construction and the roughly 9.7 bp USD-to-EUR path spot
+offset independently, then repeat the paired closeout comparison.

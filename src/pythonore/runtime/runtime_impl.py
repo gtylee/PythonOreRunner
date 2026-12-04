@@ -6837,11 +6837,11 @@ class PythonLgmAdapter:
                 ),
             }
             ctx.irs_curve_cache[curve_key] = curve_state
-        pricing_legs = legs
+        pricing_legs = dict(legs)
         node_grid = self._scenario_node_tenor_grid(legs, inputs, ctx.snapshot)
         if node_grid is not None:
-            pricing_legs = dict(legs)
             pricing_legs["scenario_node_tenor_grid"] = node_grid
+            pricing_legs["scenario_discount_node_tenor_grid"] = node_grid
         vals = torch_pricer(
             model,
             curve_state["disc_curve"],

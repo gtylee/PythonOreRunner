@@ -720,6 +720,20 @@ def swap_npv_paths_from_ore_legs_dual_curve_torch(
             h_disc = torch.as_tensor(np.asarray(model.H(disc_union), dtype=float), dtype=x.dtype, device=x.device)
             p_disc_union = disc_curve.discount(torch.as_tensor(disc_union, dtype=x.dtype, device=x.device))
             disc_grid_union = _discount_bond_path_grid_from_terms_torch(x, h_eval, z_eval, h_disc, disc_eval, p_disc_union)
+            disc_node_tenors = np.asarray(
+                legs.get("scenario_discount_node_tenor_grid", np.array([], dtype=float)), dtype=float
+            )
+            if disc_node_tenors.size:
+                scenario_disc_grid = _scenario_curve_discount_grid_torch(
+                    model,
+                    disc_curve,
+                    eval_times_np,
+                    x,
+                    disc_union,
+                    disc_node_tenors,
+                )
+                after_t0 = torch.as_tensor(eval_times_np > 1.0e-14, dtype=torch.bool, device=x.device)
+                disc_grid_union = torch.where(after_t0[:, None, None], scenario_disc_grid, disc_grid_union)
         else:
             disc_grid_union = torch.empty((eval_times.numel(), 0, x.shape[1]), dtype=x.dtype, device=x.device)
 
