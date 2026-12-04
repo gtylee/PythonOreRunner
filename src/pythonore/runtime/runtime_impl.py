@@ -2447,6 +2447,41 @@ class PythonLgmAdapter:
             self._simulation_tenor_cache[key] = tenors
         return np.asarray(tenors, dtype=float)
 
+    def _simulation_node_tenor_periods_from_xml(self, simulation_xml: str) -> tuple[str, ...]:
+        root = self._simulation_root_from_xml(simulation_xml)
+        raw = root.findtext("./Market/YieldCurves/Configuration/Tenors")
+        if raw is None:
+            raise EngineRunError("simulation xml missing Market/YieldCurves/Configuration/Tenors")
+        periods = tuple(item.strip().upper() for item in raw.split(",") if item.strip())
+        if not periods:
+            raise EngineRunError("simulation xml has no yield-curve tenor periods")
+        return periods
+
+    def _scenario_node_tenor_grid(self, legs, inputs, snapshot) -> np.ndarray | None:
+        """Build date-specific node offsets on the simulation time clock."""
+        periods = tuple(str(x) for x in legs.get("node_tenor_periods", ()))
+        if not periods:
+            return None
+        xml = (snapshot.config.xml_buffers or {}).get("simulation.xml", "")
+        dc = self._day_counter_from_sim_xml(xml)
+        parse_tenor = getattr(self._irs_utils, "_parse_tenor_value_unit", None)
+        shift_date = getattr(self._irs_utils, "_shift_date_by_tenor", None)
+        year_fraction = getattr(self._irs_utils, "_year_fraction", None)
+        if not all(callable(fn) for fn in (parse_tenor, shift_date, year_fraction)):
+            raise EngineRunError("cannot construct date-specific simulation tenor nodes")
+        grid = np.empty((len(inputs.times), len(periods)), dtype=float)
+        for i, t in enumerate(np.asarray(inputs.times, dtype=float)):
+            valuation_date = self._irs_utils._parse_yyyymmdd(
+                self._date_from_time_cached(snapshot, float(t))
+            )
+            for j, tenor in enumerate(periods):
+                amount, unit = parse_tenor(tenor)
+                maturity_date = shift_date(valuation_date, amount, unit)
+                grid[i, j] = float(year_fraction(valuation_date, maturity_date, dc))
+        if np.any(~np.isfinite(grid)) or np.any(grid <= 0.0):
+            raise EngineRunError("simulation yield-curve tenor grid is invalid")
+        return grid
+
     def _build_hazard_rates(
         self, snapshot: "XVASnapshot", hazards: Dict, recoveries: Dict
     ) -> tuple[Dict[str, np.ndarray], Dict[str, np.ndarray], Dict[str, float]]:
@@ -5415,6 +5450,7 @@ class PythonLgmAdapter:
                 if simulation_xml:
                     try:
                         legs["node_tenors"] = self._simulation_node_tenors_from_xml(simulation_xml)
+                        legs["node_tenor_periods"] = self._simulation_node_tenor_periods_from_xml(simulation_xml)
                     except Exception:
                         pass
                 self._augment_irs_overnight_metadata_from_portfolio_xml(legs, portfolio_xml, trade.trade_id)
@@ -6791,11 +6827,16 @@ class PythonLgmAdapter:
                 ),
             }
             ctx.irs_curve_cache[curve_key] = curve_state
+        pricing_legs = legs
+        node_grid = self._scenario_node_tenor_grid(legs, inputs, ctx.snapshot)
+        if node_grid is not None:
+            pricing_legs = dict(legs)
+            pricing_legs["scenario_node_tenor_grid"] = node_grid
         vals = torch_pricer(
             model,
             curve_state["disc_curve"],
                 curve_state["fwd_curve"],
-                legs,
+                pricing_legs,
                 np.asarray(inputs.times, dtype=float),
                 x_paths,
                 realized_float_coupon=realized_coupon,

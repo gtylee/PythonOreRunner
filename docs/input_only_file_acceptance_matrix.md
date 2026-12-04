@@ -421,12 +421,10 @@ Feb 19 evaluation date, uses the Mar 4 scenario, and leaves the Apr 20 fixing
 projected. At Apr 29 closeout it retains Apr 15 as evaluation date. Thus the
 sticky fixing-manager convention is reproduced by the native diagnostic, but
 it does not account for the first two residuals, which occur before any reset
-crosses the MPOR. The remaining discriminating step is a native diagnostic
-that exports, for the same sampled paths, the calibrated USD LGM state (or
-equivalent model coordinates) and enough USD3M scenario-curve nodes to
-reconstruct the Apr 20 fixing. Compare these to Python's state and conditional
-bond outputs before changing the simulator. Keep acceptance closed until the
-paired trade-level exposure/XVA comparisons pass.
+crosses the MPOR. The state and scenario-node comparison requested here has
+since been completed; the cause and remaining node-level residual are recorded
+in the following sections. Keep acceptance closed until paired trade-level
+exposure/XVA comparisons pass.
 
 ## Sticky-date fixing convention trace (local Engine source revision)
 
@@ -480,10 +478,84 @@ ORE to select as a fix. No mark or collateral behavior was changed.
 fixing manager; the Python direct closeout path can realize reset dates crossed
 by MPOR; the schedule and first two coupon inputs above match closely.
 **Unresolved:** The first two closeout offsets precede any new reset and remain
-unexplained. The local scenario export lacks scenario discount curves and
-coupon-level path PVs, so it cannot separate remaining pathwise discount,
-forecast-forward and currency conversion effects. Keep acceptance closed. The
-next diagnostic should instrument the local ORE trade calculator on a separate
-Engine worktree to emit the two leg NPVs and the first live floating coupon's
-scenario fixing/discount components for the Feb 19, Mar 4 and Apr 15 default
-and closeout marks; do not change the primary Engine checkout.
+material. The isolated native state-level export now exposes the USD model
+state, simulated index nodes and coupon forward, and Python reproduces most of
+the node-interpolated coupon forward. Python and native node DFs still differ
+slightly; for Feb 19 sample 0 the 3M/6M residuals are about `7.0e-5` and
+`5.0e-5`. The next diagnostic should compare the raw-input USD3M term
+structure, curve day counter and model-forward binding at those node dates.
+Keep acceptance closed until the remaining paired trade exposure and XVA
+differences are resolved.
+
+## Scenario index-curve reconstruction in Python
+
+The isolated native diagnostic completed the next comparison at the model
+state and simulated-curve levels. For the same selected paths, the native USD
+LGM state matches Python's simulated `x` state to the shown precision. The
+native `ModelImpliedYtsFwdFwdCorrected` curve evaluated directly at the coupon
+dates also matches Python's direct conditional-bond forward. ORE's trade
+fixing is different because `CrossAssetModelScenarioGenerator` samples the
+index curve at configured tenors and `ScenarioSimMarket` rebuilds that curve
+using the configured `LogLinear` interpolation. On Feb 19, sample 0, the
+configured nodes are DF `0.997966811729779` at 3M and
+`0.995884087866127` at 6M. Log-linear reconstruction at the Apr 22–Jul 22
+coupon dates gives a forward of `0.00817330122`, matching ORE's live coupon
+fixing `0.00817330`; the direct model-implied off-grid forward is
+`0.00749659475`. This establishes off-grid simulated-curve interpolation as
+one cause of the scenario mark mismatch; it does not establish full exposure
+or XVA parity.
+
+The Torch swap pricer now evaluates floating-period start/end discount factors
+from the configured scenario tenor nodes and log-linearly interpolates in log
+discount space. It computes the node curve once for all live floating coupon
+dates at each valuation time. Without tenor metadata it retains the prior
+direct conditional-bond path. A focused regression verifies off-grid node
+interpolation against the explicit node curve and distinguishes it from direct
+off-grid bond valuation.
+
+Fresh input-only run (128 paths, seed 42, `ore_sobol_bridge`) used the ordinary
+CLI with `--engine python`; its output root was outside the case directory and
+the case's configured ORE output directory remained absent:
+
+```bash
+PYTHONPATH=src python -m pythonore.workflows.ore_snapshot_cli \
+  /path/to/input-only/Examples/ExposureWithCollateral/Input/ore.xml \
+  --xva --engine python --paths 128 --seed 42 \
+  --rng ore_sobol_bridge --lgm-param-source python \
+  --output-root /tmp/pythonore-swap3-node-interp-out
+```
+
+Against the separately executed fresh native 128-path baseline, output schemas
+and all 291 exposure dates match. Netting-set maximum absolute date-wise EPE
+and ENE differences are `€169,335` and `€87,404`; the first-date differences
+on Feb 19 are `+€38,786` EPE and `-€35,384` ENE. Maximum absolute trade
+Swap_3 EPE difference is `€300,904`. Aggregate CVA/DVA/FBA/FCA are
+`€10,511.63/€12,201.33/€5,939.95/-€1,653.13` in Python versus
+`€5,913.41/€15,321.64/€7,347.47/-€946.17` in ORE. These residuals remain
+material; active-CSA XVA acceptance stays closed. Next isolate default versus
+closeout mark and collateral-date aggregation after confirming the reconstructed
+coupon forward from the Python runtime at the same selected sample IDs.
+However, the first profile metrics above came from the scalar Torch pricing
+kernel and are superseded by this follow-up: the ordinary runtime uses the
+vectorized path kernel. That path now applies the same scenario-node
+interpolation in one batched calculation per valuation grid (and retains exact
+initial-curve treatment at t0). Its fresh rerun used the same input-only case,
+seed and separate native baseline. Schemas and 291 exposure dates still match;
+maximum netting-set EPE/ENE differences are `€169,018`/`€87,591`, with Feb 19
+differences `+€36,900` EPE and `-€36,405` ENE. Maximum Swap_3 trade EPE
+difference is `€301,311`. Aggregate XVA is Python/ORE CVA
+`€10,500.06/€5,913.41`, DVA `€12,170.19/€15,321.64`, FBA
+`€5,924.59/€7,347.47`, and FCA `-€1,651.28/-€946.17`. Node reconstruction
+therefore fixes a proved implementation gap but does not materially close this
+case's exposure/XVA residual; it remains diagnostic-only.
+
+The runtime node tenors are date-specific: each configured `Period` is advanced
+from every valuation date, then mapped to the simulation clock. On Feb 19,
+sample 0, Python's node DFs are `0.998036533943765` and `0.995934384700772`;
+the same native nodes are `0.997966811729779` and `0.995884087866127`. Python's
+reconstructed Apr 22–Jul 22 forward is now `0.008143602047`, versus native
+`0.008173301222` (about `0.30 bp` residual), while direct off-grid valuation
+was `0.007496594750` (about `6.77 bp` residual). Thus node interpolation
+removes most of that specific coupon-forward error. The remaining node DF
+level gap and large trade/netting exposure residuals show that node
+interpolation is a necessary correction, not the complete exposure fix.

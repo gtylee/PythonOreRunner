@@ -405,6 +405,105 @@ def forward_rate_from_bonds_torch(
     return (p_ts_f / p_te_f - 1.0) / tau[:, None]
 
 
+def _scenario_curve_discount_torch(
+    model: LGM1F,
+    curve: TorchDiscountCurve,
+    t: float,
+    x,
+    maturities,
+    node_tenors,
+):
+    """Evaluate conditional discount factors on ORE's simulated tenor curve.
+
+    ORE's scenario market does not query the model-implied curve at every
+    coupon date. It samples configured tenor nodes and rebuilds the simulated
+    curve using log-linear discount interpolation. Reproduce that construction
+    for floating-rate projection so off-grid fixings use the same curve.
+    """
+    torch = _require_torch()
+    target = torch.as_tensor(maturities, dtype=x.dtype, device=x.device)
+    tenors = torch.as_tensor(node_tenors, dtype=x.dtype, device=x.device).reshape(-1)
+    if tenors.numel() == 0:
+        return discount_bond_paths_torch(
+            model, float(t), target, x, curve.discount(float(t)), curve.discount(target)
+        )
+
+    grid = float(t) + tenors
+    valid = grid > float(t) + 1.0e-12
+    grid = grid[valid]
+    if grid.numel() == 0:
+        return discount_bond_paths_torch(
+            model, float(t), target, x, curve.discount(float(t)), curve.discount(target)
+        )
+    node_df = discount_bond_paths_torch(
+        model, float(t), grid, x, curve.discount(float(t)), curve.discount(grid)
+    )
+    curve_times = torch.cat((torch.as_tensor([float(t)], dtype=x.dtype, device=x.device), grid))
+    log_df = torch.cat((torch.zeros((1, x.numel()), dtype=x.dtype, device=x.device), torch.log(torch.clamp(node_df, min=1.0e-18))), dim=0)
+
+    # Log-linear interpolation, with linear extrapolation of log discount
+    # factors beyond the final configured node, matching the simulated curve.
+    right = torch.searchsorted(curve_times.contiguous(), target.contiguous(), right=True)
+    right = torch.clamp(right, min=1, max=curve_times.numel() - 1)
+    left = right - 1
+    t0, t1 = curve_times[left], curve_times[right]
+    w = (target - t0) / torch.clamp(t1 - t0, min=1.0e-14)
+    return torch.exp(log_df[left] + w[:, None] * (log_df[right] - log_df[left]))
+
+
+def _scenario_curve_discount_grid_torch(
+    model: LGM1F,
+    curve: TorchDiscountCurve,
+    eval_times: np.ndarray,
+    x_paths,
+    maturities: np.ndarray,
+    node_tenors: np.ndarray,
+):
+    """Vectorized conditional DFs from ORE's log-linear scenario node curve."""
+    torch = _require_torch()
+    t_np = np.asarray(eval_times, dtype=float)
+    maturity_np = np.asarray(maturities, dtype=float)
+    tenors = np.asarray(node_tenors, dtype=float)
+    x = torch.as_tensor(x_paths, dtype=curve.dtype, device=curve.device_obj)
+    t_t = torch.as_tensor(t_np, dtype=x.dtype, device=x.device)
+    tenor_t = torch.as_tensor(tenors, dtype=x.dtype, device=x.device)
+    if tenor_t.ndim == 1:
+        tenor_grid = tenor_t[None, :].expand(t_t.numel(), -1)
+    elif tenor_t.ndim == 2 and tenor_t.shape[0] == t_t.numel():
+        tenor_grid = tenor_t
+    else:
+        raise ValueError("node_tenors must be [nodes] or [evaluation_times, nodes]")
+    node_times = t_t[:, None] + tenor_grid
+    h_t = torch.as_tensor(np.asarray(model.H(t_np), dtype=float), dtype=x.dtype, device=x.device)
+    z_t = torch.as_tensor(np.asarray(model.zeta(t_np), dtype=float), dtype=x.dtype, device=x.device)
+    h_nodes_np = np.asarray(model.H(node_times.cpu().numpy()), dtype=float).reshape(tuple(node_times.shape))
+    h_nodes = torch.as_tensor(h_nodes_np, dtype=x.dtype, device=x.device)
+    p_t = curve.discount(t_t)
+    p_nodes_0 = curve.discount(node_times)
+    node_dfs = (p_nodes_0 / p_t[:, None])[:, :, None] * torch.exp(
+        -(h_nodes - h_t[:, None])[:, :, None] * x[:, None, :]
+        - 0.5 * (h_nodes * h_nodes - h_t[:, None] * h_t[:, None])[:, :, None] * z_t[:, None, None]
+    )
+    # Add the valuation date as the unit-DF anchor used by ORE's rebuilt curve.
+    log_nodes = torch.cat(
+        (torch.zeros((x.shape[0], 1, x.shape[1]), dtype=x.dtype, device=x.device), torch.log(torch.clamp(node_dfs, min=1.0e-18))),
+        dim=1,
+    )
+    curve_tenors = torch.cat((torch.zeros((t_t.numel(), 1), dtype=x.dtype, device=x.device), tenor_grid), dim=1)
+    rel = torch.as_tensor(maturity_np[None, :] - t_np[:, None], dtype=x.dtype, device=x.device)
+    right = torch.searchsorted(curve_tenors.contiguous(), rel.contiguous(), right=True)
+    right = torch.clamp(right, min=1, max=curve_tenors.shape[1] - 1)
+    left = right - 1
+    t0 = torch.gather(curve_tenors, 1, left)
+    t1 = torch.gather(curve_tenors, 1, right)
+    w = (rel - t0) / torch.clamp(t1 - t0, min=1.0e-14)
+    e_idx = torch.arange(x.shape[0], device=x.device)[:, None]
+    left_log = log_nodes[e_idx, left]
+    right_log = log_nodes[e_idx, right]
+    result = torch.exp(left_log + w[:, :, None] * (right_log - left_log))
+    return torch.where((rel <= 1.0e-14)[:, :, None], torch.ones_like(result), result)
+
+
 def swap_npv_from_ore_legs_dual_curve_torch(
     model: LGM1F,
     disc_curve: TorchDiscountCurve,
@@ -487,22 +586,39 @@ def swap_npv_from_ore_legs_dual_curve_torch(
                     live_coupon[~fixed], nan=0.0, posinf=0.0, neginf=0.0
                 ) * tau2[:, None]
             else:
-                p_ts_f2 = discount_bond_paths_torch(
-                    model,
-                    float(t),
-                    s2,
-                    x,
-                    p_t_f,
-                    fwd_curve.discount(s2),
-                )
-                p_te_f2 = discount_bond_paths_torch(
-                    model,
-                    float(t),
-                    e2,
-                    x,
-                    p_t_f,
-                    fwd_curve.discount(e2),
-                )
+                node_tenors = np.asarray(legs.get("node_tenors", np.array([], dtype=float)), dtype=float)
+                # At the valuation date retain exact initial-curve pricing;
+                # ORE's simulated-node interpolation applies to scenario
+                # curves after the first time step.
+                if node_tenors.size and float(t) > 1.0e-14:
+                    n_start = s2.numel()
+                    curve_dfs = _scenario_curve_discount_torch(
+                        model,
+                        fwd_curve,
+                        float(t),
+                        x,
+                        torch.cat((s2, e2)),
+                        node_tenors,
+                    )
+                    p_ts_f2 = curve_dfs[:n_start]
+                    p_te_f2 = curve_dfs[n_start:]
+                else:
+                    p_ts_f2 = discount_bond_paths_torch(
+                        model,
+                        float(t),
+                        s2,
+                        x,
+                        p_t_f,
+                        fwd_curve.discount(s2),
+                    )
+                    p_te_f2 = discount_bond_paths_torch(
+                        model,
+                        float(t),
+                        e2,
+                        x,
+                        p_t_f,
+                        fwd_curve.discount(e2),
+                    )
                 fwd2 = (p_ts_f2 / p_te_f2 - 1.0) / index_tau2[:, None]
                 fwd2 = torch.nan_to_num(fwd2, nan=0.0, posinf=0.0, neginf=0.0)
                 amount[~fixed, :] = sign2[:, None] * n2[:, None] * (fwd2 + spread2[:, None]) * tau2[:, None]
@@ -624,6 +740,24 @@ def swap_npv_paths_from_ore_legs_dual_curve_torch(
             h_fwd = torch.as_tensor(np.asarray(model.H(fwd_union), dtype=float), dtype=x.dtype, device=x.device)
             p_fwd_union = fwd_curve.discount(torch.as_tensor(fwd_union, dtype=x.dtype, device=x.device))
             fwd_grid_union = _discount_bond_path_grid_from_terms_torch(x, h_eval, z_eval, h_fwd, fwd_eval, p_fwd_union)
+            node_tenors = np.asarray(
+                legs.get("scenario_node_tenor_grid", legs.get("node_tenors", np.array([], dtype=float))),
+                dtype=float,
+            )
+            if node_tenors.size:
+                # ORE projects off-grid fixings from its simulated tenor curve,
+                # reconstructed from conditional node DFs with LogLinear
+                # interpolation. Preserve exact initial-curve valuation at t0.
+                scenario_grid = _scenario_curve_discount_grid_torch(
+                    model,
+                    fwd_curve,
+                    eval_times_np,
+                    x,
+                    fwd_union,
+                    node_tenors,
+                )
+                after_t0 = torch.as_tensor(eval_times_np > 1.0e-14, dtype=torch.bool, device=x.device)
+                fwd_grid_union = torch.where(after_t0[:, None, None], scenario_grid, fwd_grid_union)
         else:
             fwd_grid_union = torch.empty((eval_times.numel(), 0, x.shape[1]), dtype=x.dtype, device=x.device)
 
