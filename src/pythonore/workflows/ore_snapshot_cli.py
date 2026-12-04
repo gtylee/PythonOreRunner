@@ -6802,8 +6802,11 @@ def _compute_portfolio_xva_case(
             if key in {
                 "dates",
                 "times",
+                "valuation_epe",
+                "valuation_ene",
                 "closeout_epe",
                 "closeout_ene",
+                "valuation_pfe",
                 "pfe",
                 "basel_ee",
                 "basel_eee",
@@ -6914,6 +6917,14 @@ def _compute_portfolio_xva_case(
         "pv_total_trade_pricing_abs_diff": abs(float(result.pv_total) - pricing_t0_npv_total),
         "python_trade_exposure_profiles": per_trade_exposure_profiles,
         "python_exposure_profiles_by_netting_set": netting_profiles,
+        "python_exposure_profiles_use_closeout_values": str(
+            config_params.get("xva.exposureProfilesUseCloseOutValues", "N")
+        ).strip().upper() in {"Y", "YES", "TRUE", "1"},
+        "python_active_csa_netting_sets": sorted(
+            str(netting_set_id)
+            for netting_set_id, netting_set in snapshot.netting.netting_sets.items()
+            if bool(netting_set.active_csa)
+        ),
         "python_xva_by_netting_set": dict(result.metadata.get("xva_by_netting_set", {})),
         "python_xva_by_trade": dict(result.metadata.get("xva_by_trade", {})),
         "python_allocated_xva_by_trade": dict(result.metadata.get("allocated_xva_by_trade", {})),
@@ -8152,12 +8163,34 @@ def _write_ore_compatible_reports(case_out_dir: Path, case_summary: dict[str, An
     portfolio_trade_rows = list(case_summary.get("portfolio_trade_rows") or [])
     trade_profile = dict(case_summary.get("exposure_profile_by_trade") or {})
     netting_profile = dict(case_summary.get("exposure_profile_by_netting_set") or {})
+    diagnostics = dict(case_summary.get("diagnostics") or {})
+    use_closeout_values = bool(diagnostics.get("python_exposure_profiles_use_closeout_values", False))
+    active_csa_netting_sets = {
+        str(value) for value in diagnostics.get("python_active_csa_netting_sets", ())
+    }
+
+    def selected_exposure(profile: dict[str, Any], metric: str, *, active_csa: bool = False) -> list[Any]:
+        use_closeout = use_closeout_values or active_csa
+        closeout_key = f"closeout_{metric}" if metric in {"epe", "ene"} else metric
+        valuation_key = f"valuation_{metric}"
+        selected_key = closeout_key if use_closeout else valuation_key
+        selected = profile.get(selected_key)
+        if selected is None:
+            selected = profile.get(closeout_key)
+        return list(selected or [])
+
     exposure_dates = list(trade_profile.get("dates") or case_summary.get("exposure_dates") or [])
     exposure_times = list(trade_profile.get("times") or case_summary.get("exposure_times") or [])
-    py_epe = list(trade_profile.get("closeout_epe") or case_summary.get("py_epe") or [])
-    py_ene = list(trade_profile.get("closeout_ene") or case_summary.get("py_ene") or [])
-    py_pfe = list(trade_profile.get("pfe") or case_summary.get("py_pfe") or [])
     netting_set_id = str(case_summary.get("netting_set_id", ""))
+    py_epe = selected_exposure(trade_profile, "epe", active_csa=netting_set_id in active_csa_netting_sets)
+    py_ene = selected_exposure(trade_profile, "ene", active_csa=netting_set_id in active_csa_netting_sets)
+    py_pfe = selected_exposure(trade_profile, "pfe", active_csa=netting_set_id in active_csa_netting_sets)
+    if not py_epe:
+        py_epe = list(case_summary.get("py_epe") or [])
+    if not py_ene:
+        py_ene = list(case_summary.get("py_ene") or [])
+    if not py_pfe:
+        py_pfe = list(trade_profile.get("pfe") or case_summary.get("py_pfe") or [])
     counterparty = str(case_summary.get("counterparty", ""))
     report_ctx = _report_context_from_case_summary(case_summary)
     entity_id = str(report_ctx["entity_id"])
@@ -8403,9 +8436,10 @@ def _write_ore_compatible_reports(case_out_dir: Path, case_summary: dict[str, An
         trade_basel_eee = list(trade_profile.get("basel_eee") or py_epe)
         trade_tw_epe = list(trade_profile.get("time_weighted_basel_epe") or py_epe)
         trade_tw_eepe = list(trade_profile.get("time_weighted_basel_eepe") or py_epe)
-        netting_epe = list(netting_profile.get("closeout_epe") or py_epe)
-        netting_ene = list(netting_profile.get("closeout_ene") or py_ene)
-        netting_pfe = list(netting_profile.get("pfe") or py_pfe)
+        netting_uses_closeout = use_closeout_values or netting_set_id in active_csa_netting_sets
+        netting_epe = selected_exposure(netting_profile, "epe", active_csa=netting_uses_closeout and not use_closeout_values) or py_epe
+        netting_ene = selected_exposure(netting_profile, "ene", active_csa=netting_uses_closeout and not use_closeout_values) or py_ene
+        netting_pfe = selected_exposure(netting_profile, "pfe", active_csa=netting_uses_closeout and not use_closeout_values) or py_pfe
         netting_expected_collateral = list(netting_profile.get("expected_collateral") or [])
         netting_basel_ee = list(netting_profile.get("basel_ee") or netting_epe)
         netting_basel_eee = list(netting_profile.get("basel_eee") or netting_epe)
@@ -8474,15 +8508,16 @@ def _write_ore_compatible_reports(case_out_dir: Path, case_summary: dict[str, An
             name: list(profile.get(key) or [])
             for name, key in (
                 ("times", "times"),
-                ("epe", "closeout_epe"),
-                ("ene", "closeout_ene"),
-                ("pfe", "pfe"),
                 ("basel_ee", "basel_ee"),
                 ("basel_eee", "basel_eee"),
                 ("time_weighted_basel_epe", "time_weighted_basel_epe"),
                 ("time_weighted_basel_eepe", "time_weighted_basel_eepe"),
             )
         }
+        per_trade_uses_closeout = use_closeout_values
+        fields["epe"] = selected_exposure(profile, "epe", active_csa=per_trade_uses_closeout)
+        fields["ene"] = selected_exposure(profile, "ene", active_csa=per_trade_uses_closeout)
+        fields["pfe"] = selected_exposure(profile, "pfe", active_csa=per_trade_uses_closeout)
         n_rows = len(dates)
         if n_rows == 0 or any(len(values) != n_rows for values in fields.values()):
             raise ValueError(f"invalid Python per-trade exposure profile for '{trade_id}'")
@@ -8520,9 +8555,15 @@ def _write_ore_compatible_reports(case_out_dir: Path, case_summary: dict[str, An
         dates = list(profile.get("dates") or [])
         series = {
             "times": list(profile.get("times") or []),
-            "epe": list(profile.get("closeout_epe") or []),
-            "ene": list(profile.get("closeout_ene") or []),
-            "pfe": list(profile.get("pfe") or []),
+            "epe": selected_exposure(
+                profile, "epe", active_csa=(str(ns_id) in active_csa_netting_sets)
+            ),
+            "ene": selected_exposure(
+                profile, "ene", active_csa=(str(ns_id) in active_csa_netting_sets)
+            ),
+            "pfe": selected_exposure(
+                profile, "pfe", active_csa=(str(ns_id) in active_csa_netting_sets)
+            ),
             "collateral": list(profile.get("expected_collateral") or []),
             "basel_ee": list(profile.get("basel_ee") or []),
             "basel_eee": list(profile.get("basel_eee") or []),

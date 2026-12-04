@@ -153,7 +153,7 @@ def build_ore_exposure_profile_from_paths(
         closeout_epe[0] = valuation_epe[0]
         closeout_ene[0] = valuation_ene[0]
         pfe[0] = ore_pfe_quantile(val[:1, :], pfe_quantile)[0]
-    return build_ore_exposure_profile_from_series(
+    profile = build_ore_exposure_profile_from_series(
         entity_id,
         exposure_dates,
         exposure_times,
@@ -167,6 +167,8 @@ def build_ore_exposure_profile_from_paths(
         expected_collateral=expected_collateral,
         asof_date=asof_date,
     )
+    profile["valuation_pfe"] = ore_pfe_quantile(val, pfe_quantile).tolist()
+    return profile
 
 
 def build_ore_exposure_profile_from_series(

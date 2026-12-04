@@ -217,12 +217,10 @@ ORE's `CubeInterpretation::getCloseOutNpv()` divides each raw closeout-date mark
 by the numeraire at the valuation/default date. Python now applies that same
 valuation-date numeraire to raw closeout marks. ORE's sticky-date aggregation
 also sets MPOR cashflow contribution to zero, matching this runtime path. The
-remaining residuals are in the underlying marks, not date mapping, numeraire,
-or collateral aggregation: on the first future date Python minus ORE default
-mark bias is `+€54,297` for the netting set, led by Swap_3 at `+€55,217`;
-closeout-value bias is `+€64,325`; net-exposure bias after collateral is
-`+€10,028` (RMSE `€11,554`). On the second future date closeout-value bias is
-`+€309,719`, leaving net-exposure bias `+€264,613` (RMSE `€269,932`).
+Those earlier pointwise residuals were computed before correcting the
+Actual/Actual time-to-date mapping and are superseded by the fresh results
+below. The date conversion is now a proven source of off-grid coupon-forward
+error; the remaining mark and XVA gaps still fail the acceptance criteria.
 
 The fresh 128-path run with the corrected collateral measure and date mapping
 still fails XVA parity. Python/ORE CVA is `€7,409.22/€5,913.41`, DVA
@@ -234,6 +232,17 @@ corresponding EPE/ENE is `€322,043/€325,696` versus `€286,628/€368,526`,
 and expected collateral is `€1,632,487` versus `€1,686,392`. Both engines
 report zero netting exposure and collateral on Sep 5, 2025 after the portfolio
 and MPOR account close. The XVA acceptance gate remains closed.
+
+The no-CSA control (same portfolio, seed, paths, and native baseline with
+`ActiveCSAFlag=false`) is materially closer: Python/ORE CVA is
+`€7,409.21/€7,013.77`, DVA `€12,815.37/€12,680.83`, FBA
+`€6,242.53/€6,099.89`, and FCA `-€1,179.69/-€1,118.19`. On Feb 19,
+no-CSA netting EPE/ENE is `€332,994/€322,839` versus
+`€320,773/€334,378`; on Mar 4 it is `€322,043/€325,697` versus
+`€310,945/€338,999`. The active-CSA exposure and XVA residuals are therefore
+larger than the no-CSA pricing residual, focusing the next reconciliation on
+pathwise collateral and sticky closeout handling rather than standalone
+valuation curve fit.
 
 ### Exact calendar mapping for simulated curve nodes
 
@@ -574,6 +583,23 @@ was `0.007496594750` (about `6.77 bp` residual). Thus node interpolation
 removes most of that specific coupon-forward error. The remaining node DF
 level gap and large trade/netting exposure residuals show that node
 interpolation is a necessary correction, not the complete exposure fix.
+
+The `6.77 bp` and `0.30 bp` coupon differences above are historical values
+from before the time-to-date inversion below. They are superseded by the fresh
+`0.019 bp` residual measured after correcting the Actual/Actual calendar map.
+
+### Exposure report mark selection
+
+ORE's `ExposureCalculator` reports trade EPE/ENE/PFE from default-date cube
+marks unless `exposureProfilesUseCloseOutValues` is enabled. For NoLag netting
+sets, ORE uses closeout marks when the CSA is active (or when that flag is
+enabled). The Python report writer now selects each profile's valuation or
+closeout series using those rules. A regression checks both the trade and
+active-CSA netting rows. In the fresh active-CSA report, the Feb 19 trade EPE
+is now the default mark distribution (`€1,627,107` versus ORE `€1,680,189`);
+the netting-set row remains a closeout exposure (`€332,994` versus ORE
+`€293,825`). This fixes which metric is written, but the remaining numeric
+gaps still fail exposure and XVA acceptance.
 
 ## Raw quote curve fit and no-CSA follow-up
 
