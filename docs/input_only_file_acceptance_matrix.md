@@ -662,3 +662,45 @@ EPE/ENE differences are `€105,474.40`/`€103,253.25`. This scoped correction
 does not close acceptance; the case remains diagnostic-only. Next isolate the
 applied USD curve node construction and the roughly 9.7 bp USD-to-EUR path spot
 offset independently, then repeat the paired closeout comparison.
+
+### Default-to-closeout curve and FX isolation
+
+The same instrumented native build was used for fresh 128-path no-CSA and
+active-CSA runs (seed 42, overlay enabled), each compared to Python from its
+own raw-input copy. At the default Feb 19 state, Python's July payment DF is
+`0.99614101648` vs native `0.99614139694`, and its first future coupon forward
+is `0.00816994905` vs native `0.00817330122`. At the Mar 4 closeout state,
+Python's payment DF is `0.99646615982` vs native `0.99603821886`, while the
+forward is `0.00822559837` vs `0.00829395598`. The default curve is therefore
+close at these dates; the closeout conditional discount curve is not.
+
+At sample 0, the USD mark difference at closeout is `+$23,697`. Holding the
+native FX rate fixed, that mark gap contributes about `+€20,900` to the
+converted value. Holding the native USD mark fixed, Python's FX rate
+`0.88109893` vs native `0.88195679` contributes about `-€1,544` (plus a
+`-€20` interaction). The combined pre-numeraire difference is about
+`+€19,335`. This separates the FX conversion effect from the larger USD
+discounting/floating-mark gap; it does not attribute aggregate CVA linearly.
+
+An additional runtime trace found two Python pricing contexts for the same
+Swap_3 run. The second context still reports as-of Feb 5 and the same input
+spot/vol quotes, but its USD/EUR FX path starts at `0.88213933`, which is the
+first context's Feb 19 state rather than its initial `0.88312932`. Its value
+at the Feb 19 time row is `0.88109893`, the first context's Mar 4 state. This
+matches the observed FX path offset, but the caller that constructs this
+second path context has not yet been identified. No speculative path shift
+was applied.
+
+The fresh active-CSA raw-input run also completes with the configured ORE
+output path absent, and its schemas and 27 exposure dates match the independent
+native baseline. Python/ORE XVA is CVA `€10,438.11/€5,304.69`, DVA
+`€11,032.70/€13,787.30`, FBA `€5,424.89/€6,689.55`, and FCA
+`-€1,663.15/-€856.47`; max EPE/ENE differences are `€154,346.63`/`€69,709.33`.
+For no CSA, the same fresh run gives CVA `€62,267.62/€64,922.41`, DVA
+`€79,479.37/€79,000.65`, FBA `€38,885.60/€38,174.99`, and FCA
+`-€9,981.07/-€10,377.74`; max EPE/ENE differences are
+`€105,474.40`/`€103,253.25`. Thus the market/FX mark issue is present in the
+no-CSA control, while the active-CSA aggregation adds a separate, larger CVA
+residual. Both cases remain diagnostic-only. Next trace the second Python
+pricing context back to its creator and establish whether its initial spot
+and time grid are intended to reset or must reuse the as-of path.
