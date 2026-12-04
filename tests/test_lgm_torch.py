@@ -154,6 +154,38 @@ class TestTorchLGM(unittest.TestCase):
         )
         self.assertTrue(torch.allclose(grid_actual, grid_expected, atol=1.0e-13, rtol=1.0e-13))
 
+        # ORE uses simulation-clock tenors to generate node quotes, but the
+        # rebuilt curve's interpolation knots use its own fixed curve clock.
+        one_t = np.array([0.2])
+        one_x = x.reshape(1, -1)
+        node_model_tenors = np.array([0.25, 0.5])
+        node_curve_tenors = np.array([0.3, 0.6])
+        query_curve_tenors = np.array([[0.45]])
+        actual_split_clock = _scenario_curve_discount_grid_torch(
+            self.torch_model,
+            curve,
+            one_t,
+            one_x,
+            np.array([0.65]),
+            node_model_tenors,
+            interpolation_node_tenors=node_curve_tenors,
+            maturity_interpolation_tenors=query_curve_tenors,
+        )
+        node_values = discount_bond_paths_torch(
+            self.torch_model,
+            float(one_t[0]),
+            float(one_t[0]) + node_model_tenors,
+            x,
+            curve.discount(float(one_t[0])),
+            curve.discount(float(one_t[0]) + node_model_tenors),
+        )
+        expected_split_clock = torch.exp(
+            0.5 * (torch.log(node_values[0]) + torch.log(node_values[1]))
+        )
+        self.assertTrue(
+            torch.allclose(actual_split_clock[0, 0], expected_split_clock, atol=1.0e-13, rtol=1.0e-13)
+        )
+
         legs = {
             "fixed_pay_time": np.array([], dtype=float),
             "fixed_amount": np.array([], dtype=float),

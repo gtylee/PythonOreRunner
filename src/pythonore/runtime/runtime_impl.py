@@ -2347,6 +2347,31 @@ class PythonLgmAdapter:
             self._time_date_cache[cache_key] = cached
         return cached
 
+    def _calendar_date_from_model_time(
+        self, snapshot: XVASnapshot, t: float, model_day_counter: str
+    ) -> date:
+        """Invert the configured simulation clock without assuming 365.25 days.
+
+        ORE's scenario clock defaults to Actual/Actual (ISDA). Converting a
+        model time to a date with a fixed 365.25 multiplier can move dates
+        across leap years, which changes scenario quote and interpolation nodes.
+        """
+        self._ensure_py_lgm_imports()
+        asof = self._irs_utils._parse_yyyymmdd(self._normalized_asof(snapshot))
+        estimate = asof + timedelta(days=int(round(float(t) * 365.25)))
+        year_fraction = getattr(self._irs_utils, "_year_fraction", None)
+        if not callable(year_fraction):
+            return self._irs_utils._parse_yyyymmdd(self._date_from_time_cached(snapshot, float(t)))
+        candidates = (estimate + timedelta(days=offset) for offset in range(-5, 6))
+        best = min(
+            candidates,
+            key=lambda candidate: abs(float(year_fraction(asof, candidate, model_day_counter)) - float(t)),
+        )
+        residual = abs(float(year_fraction(asof, best, model_day_counter)) - float(t))
+        if residual > 1.0e-9:
+            return self._irs_utils._parse_yyyymmdd(self._date_from_time_cached(snapshot, float(t)))
+        return best
+
     def _portfolio_cache_key(
         self,
         trade: Trade,
@@ -2471,9 +2496,7 @@ class PythonLgmAdapter:
             raise EngineRunError("cannot construct date-specific simulation tenor nodes")
         grid = np.empty((len(inputs.times), len(periods)), dtype=float)
         for i, t in enumerate(np.asarray(inputs.times, dtype=float)):
-            valuation_date = self._irs_utils._parse_yyyymmdd(
-                self._date_from_time_cached(snapshot, float(t))
-            )
+            valuation_date = self._calendar_date_from_model_time(snapshot, float(t), dc)
             for j, tenor in enumerate(periods):
                 amount, unit = parse_tenor(tenor)
                 maturity_date = shift_date(valuation_date, amount, unit)
@@ -2481,6 +2504,50 @@ class PythonLgmAdapter:
         if np.any(~np.isfinite(grid)) or np.any(grid <= 0.0):
             raise EngineRunError("simulation yield-curve tenor grid is invalid")
         return grid
+
+    def _scenario_curve_time_coordinates(self, legs, inputs, snapshot, curve, maturities):
+        """Return ORE's fixed curve-knot axis and date-based query offsets.
+
+        Scenario nodes are generated at each process date using the simulation
+        clock, but ScenarioSimMarket interpolates those quotes at knot times
+        fixed from the original asof using the target curve's day counter.
+        Keep the two clocks separate when rebuilding an off-grid curve value.
+        """
+        curve_dc = getattr(curve, "curve_day_counter", None)
+        periods = tuple(str(x) for x in legs.get("node_tenor_periods", ()))
+        if not curve_dc or not periods:
+            return None
+        parse_tenor = getattr(self._irs_utils, "_parse_tenor_value_unit", None)
+        shift_date = getattr(self._irs_utils, "_shift_date_by_tenor", None)
+        year_fraction = getattr(self._irs_utils, "_year_fraction", None)
+        if not all(callable(fn) for fn in (parse_tenor, shift_date, year_fraction)):
+            raise EngineRunError("cannot construct target-curve interpolation coordinates")
+        asof_date = self._irs_utils._parse_yyyymmdd(inputs.asof)
+        node_axis = np.empty(len(periods), dtype=float)
+        for j, tenor in enumerate(periods):
+            amount, unit = parse_tenor(tenor)
+            node_date = shift_date(asof_date, amount, unit)
+            node_axis[j] = float(year_fraction(asof_date, node_date, curve_dc))
+        maturity_values = np.asarray(maturities, dtype=float)
+        query_axis = np.empty((len(inputs.times), maturity_values.size), dtype=float)
+        model_day_counter = str(
+            getattr(curve, "model_day_counter", self._day_counter_from_sim_xml(
+                (snapshot.config.xml_buffers or {}).get("simulation.xml", "")
+            ))
+        )
+        maturity_dates = [
+            self._calendar_date_from_model_time(snapshot, float(value), model_day_counter)
+            for value in maturity_values
+        ]
+        for i, process_time in enumerate(np.asarray(inputs.times, dtype=float)):
+            ref_date = self._calendar_date_from_model_time(snapshot, float(process_time), model_day_counter)
+            for j, maturity_date in enumerate(maturity_dates):
+                query_axis[i, j] = max(0.0, float(year_fraction(ref_date, maturity_date, curve_dc)))
+        if np.any(~np.isfinite(node_axis)) or np.any(node_axis <= 0.0):
+            raise EngineRunError("target-curve interpolation knot axis is invalid")
+        if np.any(~np.isfinite(query_axis)):
+            raise EngineRunError("target-curve maturity coordinates are invalid")
+        return node_axis, query_axis
 
     def _build_hazard_rates(
         self, snapshot: "XVASnapshot", hazards: Dict, recoveries: Dict
@@ -3222,6 +3289,10 @@ class PythonLgmAdapter:
                 def evaluate(model_time: float) -> float:
                     return float(curve(curve_time_from_model_time(float(model_time), curve_dc)))
 
+                # Preserve the target curve's own time axis for ORE-style
+                # simulated-curve interpolation (whose knots are fixed at asof).
+                evaluate.curve_day_counter = str(curve_dc)  # type: ignore[attr-defined]
+                evaluate.model_day_counter = str(model_day_counter)  # type: ignore[attr-defined]
                 return evaluate
 
             discount_curve_ids = {
@@ -6842,6 +6913,36 @@ class PythonLgmAdapter:
         if node_grid is not None:
             pricing_legs["scenario_node_tenor_grid"] = node_grid
             pricing_legs["scenario_discount_node_tenor_grid"] = node_grid
+            fwd_query_times = np.unique(
+                np.maximum(np.concatenate(
+                    (
+                        np.asarray(legs.get("float_start_time", []), dtype=float),
+                        np.asarray(legs.get("float_end_time", []), dtype=float),
+                    )
+                ), 0.0)
+            )
+            disc_query_times = np.unique(
+                np.maximum(np.concatenate(
+                    (
+                        np.asarray(legs.get("fixed_pay_time", []), dtype=float),
+                        np.asarray(legs.get("float_pay_time", []), dtype=float),
+                    )
+                ), 0.0)
+            )
+            fwd_coordinates = self._scenario_curve_time_coordinates(
+                legs, inputs, ctx.snapshot, p_fwd, fwd_query_times
+            )
+            disc_coordinates = self._scenario_curve_time_coordinates(
+                legs, inputs, ctx.snapshot, p_disc, disc_query_times
+            )
+            if fwd_coordinates is not None:
+                pricing_legs["scenario_fwd_interpolation_node_tenors"] = fwd_coordinates[0]
+                pricing_legs["scenario_fwd_query_times"] = fwd_query_times
+                pricing_legs["scenario_fwd_query_tenors"] = fwd_coordinates[1]
+            if disc_coordinates is not None:
+                pricing_legs["scenario_disc_interpolation_node_tenors"] = disc_coordinates[0]
+                pricing_legs["scenario_disc_query_times"] = disc_query_times
+                pricing_legs["scenario_disc_query_tenors"] = disc_coordinates[1]
         vals = torch_pricer(
             model,
             curve_state["disc_curve"],

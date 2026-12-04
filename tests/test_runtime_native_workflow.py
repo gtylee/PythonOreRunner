@@ -74,6 +74,22 @@ def test_capfloor_cubic_vol_interpolation_matches_quantlib_kruger_extrapolation(
         assert actual == pytest.approx(expected(query, True), abs=2.0e-15)
 
 
+def test_model_time_to_date_uses_actual_actual_leap_year_clock():
+    from datetime import date
+
+    snapshot = _make_snapshot()
+    snapshot = replace(
+        snapshot,
+        market=replace(snapshot.market, asof="2016-02-05"),
+        config=replace(snapshot.config, asof="2016-02-05"),
+    )
+    adapter = PythonLgmAdapter(fallback_to_swig=False)
+    actual = adapter._calendar_date_from_model_time(
+        snapshot, 262.0 / 366.0, "ActualActual(ISDA)"
+    )
+    assert actual == date(2016, 10, 24)
+
+
 def _make_snapshot(*, include_unsupported: bool = False, runtime: RuntimeConfig | None = None, params=None) -> XVASnapshot:
     trades = [
         Trade(

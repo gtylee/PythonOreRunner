@@ -458,6 +458,9 @@ def _scenario_curve_discount_grid_torch(
     x_paths,
     maturities: np.ndarray,
     node_tenors: np.ndarray,
+    *,
+    interpolation_node_tenors: np.ndarray | None = None,
+    maturity_interpolation_tenors: np.ndarray | None = None,
 ):
     """Vectorized conditional DFs from ORE's log-linear scenario node curve."""
     torch = _require_torch()
@@ -489,8 +492,30 @@ def _scenario_curve_discount_grid_torch(
         (torch.zeros((x.shape[0], 1, x.shape[1]), dtype=x.dtype, device=x.device), torch.log(torch.clamp(node_dfs, min=1.0e-18))),
         dim=1,
     )
-    curve_tenors = torch.cat((torch.zeros((t_t.numel(), 1), dtype=x.dtype, device=x.device), tenor_grid), dim=1)
-    rel = torch.as_tensor(maturity_np[None, :] - t_np[:, None], dtype=x.dtype, device=x.device)
+    if interpolation_node_tenors is None:
+        interpolation_grid = tenor_grid
+    else:
+        interpolation_t = torch.as_tensor(
+            np.asarray(interpolation_node_tenors, dtype=float), dtype=x.dtype, device=x.device
+        )
+        if interpolation_t.ndim == 1:
+            interpolation_grid = interpolation_t[None, :].expand(t_t.numel(), -1)
+        elif interpolation_t.ndim == 2 and interpolation_t.shape[0] == t_t.numel():
+            interpolation_grid = interpolation_t
+        else:
+            raise ValueError("interpolation_node_tenors must be [nodes] or [evaluation_times, nodes]")
+        if interpolation_grid.shape != tenor_grid.shape:
+            raise ValueError("interpolation_node_tenors must match node_tenors shape")
+    curve_tenors = torch.cat(
+        (torch.zeros((t_t.numel(), 1), dtype=x.dtype, device=x.device), interpolation_grid), dim=1
+    )
+    if maturity_interpolation_tenors is None:
+        rel_np = maturity_np[None, :] - t_np[:, None]
+    else:
+        rel_np = np.asarray(maturity_interpolation_tenors, dtype=float)
+        if rel_np.shape != (t_t.numel(), maturity_np.size):
+            raise ValueError("maturity_interpolation_tenors must have shape [evaluation_times, maturities]")
+    rel = torch.as_tensor(rel_np, dtype=x.dtype, device=x.device)
     right = torch.searchsorted(curve_tenors.contiguous(), rel.contiguous(), right=True)
     right = torch.clamp(right, min=1, max=curve_tenors.shape[1] - 1)
     left = right - 1
@@ -724,6 +749,17 @@ def swap_npv_paths_from_ore_legs_dual_curve_torch(
                 legs.get("scenario_discount_node_tenor_grid", np.array([], dtype=float)), dtype=float
             )
             if disc_node_tenors.size:
+                disc_query_times = np.asarray(legs.get("scenario_disc_query_times", []), dtype=float)
+                disc_query_tenors = np.asarray(legs.get("scenario_disc_query_tenors", []), dtype=float)
+                disc_interp_tenors = legs.get("scenario_disc_interpolation_node_tenors")
+                query_grid = None
+                if disc_query_times.size and disc_query_tenors.size:
+                    query_idx = np.searchsorted(disc_query_times, disc_union)
+                    if np.any(query_idx >= disc_query_times.size) or not np.allclose(
+                        disc_query_times[query_idx], disc_union, rtol=0.0, atol=1.0e-12
+                    ):
+                        raise ValueError("discount interpolation query grid does not cover all cashflow dates")
+                    query_grid = disc_query_tenors[:, query_idx]
                 scenario_disc_grid = _scenario_curve_discount_grid_torch(
                     model,
                     disc_curve,
@@ -731,6 +767,8 @@ def swap_npv_paths_from_ore_legs_dual_curve_torch(
                     x,
                     disc_union,
                     disc_node_tenors,
+                    interpolation_node_tenors=disc_interp_tenors,
+                    maturity_interpolation_tenors=query_grid,
                 )
                 after_t0 = torch.as_tensor(eval_times_np > 1.0e-14, dtype=torch.bool, device=x.device)
                 disc_grid_union = torch.where(after_t0[:, None, None], scenario_disc_grid, disc_grid_union)
@@ -762,6 +800,17 @@ def swap_npv_paths_from_ore_legs_dual_curve_torch(
                 # ORE projects off-grid fixings from its simulated tenor curve,
                 # reconstructed from conditional node DFs with LogLinear
                 # interpolation. Preserve exact initial-curve valuation at t0.
+                fwd_query_times = np.asarray(legs.get("scenario_fwd_query_times", []), dtype=float)
+                fwd_query_tenors = np.asarray(legs.get("scenario_fwd_query_tenors", []), dtype=float)
+                fwd_interp_tenors = legs.get("scenario_fwd_interpolation_node_tenors")
+                query_grid = None
+                if fwd_query_times.size and fwd_query_tenors.size:
+                    query_idx = np.searchsorted(fwd_query_times, fwd_union)
+                    if np.any(query_idx >= fwd_query_times.size) or not np.allclose(
+                        fwd_query_times[query_idx], fwd_union, rtol=0.0, atol=1.0e-12
+                    ):
+                        raise ValueError("forward interpolation query grid does not cover all fixing dates")
+                    query_grid = fwd_query_tenors[:, query_idx]
                 scenario_grid = _scenario_curve_discount_grid_torch(
                     model,
                     fwd_curve,
@@ -769,6 +818,8 @@ def swap_npv_paths_from_ore_legs_dual_curve_torch(
                     x,
                     fwd_union,
                     node_tenors,
+                    interpolation_node_tenors=fwd_interp_tenors,
+                    maturity_interpolation_tenors=query_grid,
                 )
                 after_t0 = torch.as_tensor(eval_times_np > 1.0e-14, dtype=torch.bool, device=x.device)
                 fwd_grid_union = torch.where(after_t0[:, None, None], scenario_grid, fwd_grid_union)

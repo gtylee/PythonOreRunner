@@ -201,19 +201,17 @@ future Swap_1/Swap_2 offsets to particular coupons without reconstructing
 ORE's scenario-dependent curve state. No output marks were used to tune the
 Python values; these closeout gaps remain open and acceptance remains closed.
 
-Active-CSA aggregate XVA remains diagnostic. A source audit of ORE's
-`NettedExposureCalculator::collateralPaths()` and
-`CollateralExposureHelper::collateralBalancePaths()` showed that margin calls
-use the raw default-date netting NPV cube; for this zero-threshold, zero-MTA,
-zero-spread EUR CSA with daily `NoLag` calls, settled collateral at observation
-dates equals that raw NPV. Python had used numeraire-deflated default NPVs as
-collateral. It now passes raw default NPVs to the collateral path calculation.
-The diagnostic derives native collateral independently as normalized closeout
-value minus `netcube.csv` exposure and confirms the source identity. Python and
-ORE numeraires match on the first three future dates to RMSEs of
+Active-CSA aggregate XVA remains diagnostic. A second source review corrected
+the collateral-measure interpretation: ORE writes the cube cell as local NPV
+times FX divided by the numeraire (`NPVCalculator::npv()`), and the default
+cube cell is the mark passed to the collateral helper. Python now passes the
+same numeraire-deflated, reporting-currency default mark (`vals_xva_val`) to
+the collateral-path calculation. In the fresh 128-path run below, native
+depth-0 cube means agree with native `ExpectedCollateral` to cents on Feb 19
+and Mar 4. The Python collateral still differs because its pathwise marks
+differ; this is not evidence for changing the collateral convention. Python
+and ORE numeraires match on the first three future dates to RMSEs of
 `4.4e-7`, `1.5e-6`, and `6.8e-7`.
-Python's `ExpectedCollateral` report matches its raw default-NPV mean within
-`€0.005` at each of those dates (CSV rounding).
 
 ORE's `CubeInterpretation::getCloseOutNpv()` divides each raw closeout-date mark
 by the numeraire at the valuation/default date. Python now applies that same
@@ -226,17 +224,34 @@ closeout-value bias is `+€64,325`; net-exposure bias after collateral is
 `+€10,028` (RMSE `€11,554`). On the second future date closeout-value bias is
 `+€309,719`, leaving net-exposure bias `+€264,613` (RMSE `€269,932`).
 
-With these source-matched conventions, Python/ORE aggregate XVA is CVA
-`€28,297.71/€13,882.81` (`+€14,414.90`, `+103.8%`), DVA
-`€25,798.96/€24,204.80` (`+€1,594.16`, `+6.6%`), FBA
-`€12,414.65/€11,580.80` (`+€833.85`, `+7.2%`), and FCA
-`-€4,359.51/-€2,193.30` (`-€2,166.21`, `98.8%` by absolute relative
-difference). The earlier smaller residual used the wrong collateral measure and
-is superseded. Standalone NPV parity remains `€4.38` for the portfolio, while
-XVA/exposure parity fails. Do not compensate by changing correct standalone
-pricing or widening tolerance; keep the active-CSA gate closed until the
-trade-level simulation valuation mismatch, especially Swap_3 and later-date
-Swap_1 closeout, is resolved.
+The fresh 128-path run with the corrected collateral measure and date mapping
+still fails XVA parity. Python/ORE CVA is `€7,409.22/€5,913.41`, DVA
+`€12,815.34/€15,321.64`, FBA `€6,242.51/€7,347.47`, and FCA
+`-€1,179.69/-€946.17`. On Feb 19, netting EPE/ENE is
+`€332,994/€322,839` in Python versus `€293,825/€361,274` in ORE;
+expected collateral is `€1,622,126` versus `€1,675,994`. On Mar 4 the
+corresponding EPE/ENE is `€322,043/€325,696` versus `€286,628/€368,526`,
+and expected collateral is `€1,632,487` versus `€1,686,392`. Both engines
+report zero netting exposure and collateral on Sep 5, 2025 after the portfolio
+and MPOR account close. The XVA acceptance gate remains closed.
+
+### Exact calendar mapping for simulated curve nodes
+
+The node-level discrepancy was narrowed to the simulation time-to-date
+conversion. The scenario grid uses Actual/Actual (ISDA), but Python converted
+model times with a fixed 365.25-day multiplier. For a 2016-10-24 payment this
+mapped the query to Oct 23, shifting the off-grid conditional forward. The
+runtime now inverts the configured simulation day counter when mapping model
+times to calendar dates, for both the scenario node generation date and the
+curve interpolation query date. A leap-year regression covers this inversion.
+
+For the Oct 24, 2016 coupon on the Feb 19, path-0 valuation, the reconstructed
+Python conditional forward moves from `0.00860625` to `0.00870128`; the fresh
+native diagnostic reports `0.0087014694` (residual `0.019 bp`). The neighboring
+Jul 22 coupon is `0.00817342` in Python versus `0.0081733012` in ORE. This
+establishes the one-day date conversion as a concrete off-grid forward error.
+The improvement does not materially change portfolio exposure or XVA, so the
+remaining closeout-mark and XVA residuals above stay diagnostic-only.
 
 Strict USD3M fit failures now stop rather than substituting the generic
 bootstrap, and QuantLib is listed as a runtime dependency. The two prior curve
