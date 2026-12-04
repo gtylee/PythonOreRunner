@@ -388,3 +388,63 @@ the simulation-market discount factors/fixings used by the AMC calculator; if
 that build is unavailable, reproduce the AMC calculator's state-dependent leg
 valuation with native ORE using its serialized path data, separately from the
 Python process.
+
+## Sticky-date fixing convention trace (local Engine source revision)
+
+This bounded source check used the existing independent 128-path Swap_3
+baselines above; it did not alter or rebuild the Engine checkout. In the local
+`OREAnalytics/orea/engine/valuationengine.cpp`, `populateCube()` executes
+`preUpdate()`, updates the evaluation date only for value dates or non-sticky
+marks, applies the scenario, then calls `postUpdate(d, !isStickyDate || isValueDate)`.
+`ScenarioSimMarket::postUpdate()` refreshes scenario-backed curves before it
+calls `FixingManager::update()`. Therefore the closeout mark in sticky-date
+mode receives the closeout scenario while the evaluation date and fixing
+manager remain at the associated default date; a fixing between default and
+closeout is not recorded as historical by ORE at that closeout mark.
+
+The Python path differs for a closeout mark: it obtains the mark from
+`vals[obs_closeout_idx]`; `compute_realized_float_coupons()` evaluates coupon
+resets along the simulated path, and the path pricer treats a fixing whose time
+has passed at the closeout time as realized. Its separate
+`sticky_closeout_npv_paths` candidate instead values at the default time with
+the closeout state substituted.
+
+The raw-input Python schedule and ORE's fresh `flows.csv` agree on the first
+floating coupon and its first projected successor. The first coupon reset was
+2016-01-20 at `0.006213`, present in the copied fixing file; accrual is
+`0.2527777778`. Its local USD amount/PV is `-78,525.4167/-78,385.1248` in
+Python versus `-78,525.4167/-78,385.1086` in ORE; discount factors are
+`0.9982134212/0.9982132150`, FX is `0.8831293157` in both, and base EUR PV is
+`-69,224.2016/-69,224.1874`. The next coupon resets 2016-04-20 and is
+projected at `0.007494336834` in Python versus `0.0074943368` in ORE. Its
+accrual is again `0.2527777778`; local amount/PV is
+`-94,720.0905/-94,323.6477` versus `-94,720.0905/-94,323.6963`; discount
+factors are `0.9958145859/0.9958150984`; base EUR PV is
+`-83,299.9785/-83,300.0214`. The Python and ORE t0 base portfolio NPVs differ
+by about `€1.02`. These deterministic schedule, fixing, forward, discount and
+currency-conversion components are too close to explain the first pair's
+roughly `€75k` pathwise closeout offset.
+
+The first two paired observations do not cross the Apr 20 reset during their
+2W MPORs: Feb 19 -> Mar 4, then Mar 4 -> Mar 18. Python-minus-ORE pathwise
+bias/RMSE is respectively `+€75,543/€75,729` and `+€74,346/€74,538` for
+closeout marks. Thus the sticky fixing-manager convention does not explain
+those first two residuals. It becomes relevant at the Apr 15 -> Apr 29 pair,
+which crosses the Apr 20 reset: the direct Python closeout path has
+`-€82,164` bias and `€84,115` RMSE, while the default-time valuation with
+closeout-state substitution has `+€79,403` bias and `€79,611` RMSE. That
+large change supports the source-derived fixing difference as a contributor
+to the reset-crossing pair, but neither Python candidate is close enough to
+ORE to select as a fix. No mark or collateral behavior was changed.
+
+**Proven:** ORE's sticky closeout does not advance the evaluation date or
+fixing manager; the Python direct closeout path can realize reset dates crossed
+by MPOR; the schedule and first two coupon inputs above match closely.
+**Unresolved:** The first two closeout offsets precede any new reset and remain
+unexplained. The local scenario export lacks scenario discount curves and
+coupon-level path PVs, so it cannot separate remaining pathwise discount,
+forecast-forward and currency conversion effects. Keep acceptance closed. The
+next diagnostic should instrument the local ORE trade calculator on a separate
+Engine worktree to emit the two leg NPVs and the first live floating coupon's
+scenario fixing/discount components for the Feb 19, Mar 4 and Apr 15 default
+and closeout marks; do not change the primary Engine checkout.
