@@ -1104,3 +1104,49 @@ backend-matched trace explains the residual and fresh active/no-CSA XVA runs
 confirm a source-grounded correction. The previously measured 20 broad-suite
 failures reproduce on base `abd3e3e5a`; they are baseline failures, not evidence
 from this coupon discrepancy.
+
+### Three-engine swap pricing follow-up (4 Dec 2026)
+
+A fresh ten-case manifest compared raw-input PythonORE CLI results with
+separately executed fresh native ORE and Ingot runs. Python received only each
+fixture's `Input` tree; each engine wrote to a separate output directory. The
+Python pass now accepts six cases for NPV and cashflow output: the minimal EUR
+swap, EUR OIS bootstrap swap, 2Y and 10Y payer swaps, and 5Y and 30Y receiver
+swaps. Across the six cases, all 261 cashflow rows match schedule keys and
+amounts, have zero sign mismatches, and have maximum present-value residual
+`9.90e-10` against ORE (test tolerance `1e-6`). Trade NPVs match at the
+reported precision and match the Ingot results.
+
+Two causes were fixed from input conventions and implementation semantics:
+
+* Swap leg loading already applies the payer direction to `fixed_amount`.
+  Cashflow reporting applied `fixed_sign` a second time, reversing payer fixed
+  amounts and PVs while leaving standalone NPV correct. Removing that second
+  sign application makes the 2Y payer's 6 rows and 10Y payer's 30 rows agree
+  with both independent engines; maximum flow-PV residuals are about
+  `1.0e-10` and `3.0e-10`, respectively.
+* EUR OIS bootstrapping previously used hardcoded helper conventions. The
+  configured builder now reads OIS/deposit segments and convention XML for the
+  bounded supported overnight indices, including spot/payment lag, frequency,
+  day counter, calendars and schedule rule. The 20Y discount factor moves from
+  `0.6022078650` to `0.6063194404`, matching native ORE and Ingot to report
+  precision. The resulting swap NPV moves from `-2,958.967279` to
+  `-2,690.682086`, matching both engines; all 60 flow PVs agree within
+  `9.90e-10`.
+
+Four of ten manifest cases remain explicitly unsupported by this input-only
+pricing path and fail closed: cap/floor lacks a configured EUR zero curve;
+FX forward pricing and GBP/USD OIS bootstrapping currently require exactly one
+trade; the multi-swap portfolio requires exactly one vanilla swap. Native ORE
+and Ingot completed those fixture runs, but that is not evidence PythonORE
+supports them. No acceptance gate was relaxed. Focused regression command:
+
+```bash
+PYTHONPATH=src /path/to/project-python -m pytest -q \
+  tests/test_ore_snapshot_cli.py::TestOreSnapshotCli::test_input_only_eur_payer_swap_cashflow_signs_match_ore \
+  tests/test_ore_snapshot_cli.py::TestOreSnapshotCli::test_configured_eur_ois_curve_uses_xml_helper_conventions \
+  tests/test_ore_snapshot_cli.py::TestOreSnapshotCli::test_input_only_eur_swap_generates_npv_and_cashflows
+```
+
+Result: 3 passed. This pricing pass does not alter the outstanding Torch/MPS
+paired closeout investigation or establish XVA parity.

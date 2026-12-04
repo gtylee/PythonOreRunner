@@ -8672,7 +8672,8 @@ def _input_only_swap_cashflow_rows(ore_xml: Path, trade_id: str, curves: dict[st
     float_leg_no = legs_xml.index(float_leg)
     for i in range(len(legs["fixed_pay_time"])):
         coupon = float(legs["fixed_rate"][i])
-        amount = float(legs["fixed_sign"][i] * legs["fixed_amount"][i])
+        # load_swap_legs_from_portfolio already applies Payer to fixed_amount.
+        amount = float(legs["fixed_amount"][i])
         add_flow(fixed_leg_no, "Interest", legs["fixed_pay_time"][i], legs["fixed_start_time"][i],
                  legs["fixed_end_time"][i], legs["fixed_accrual"][i], amount, coupon,
                  legs["fixed_notional"][i])

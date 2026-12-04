@@ -3161,6 +3161,17 @@ def fit_configured_curves_from_quote_inputs(
                     payload["node"],
                     conventions_root,
                 )
+            elif any(
+                (segment.findtext("./Type") or "").strip().upper() == "OIS"
+                for segment in node.findall("./Segments/Simple")
+            ):
+                ts = _fit_quantlib_configured_ois_curve(
+                    ref,
+                    curve_id,
+                    payload["instruments"],
+                    node,
+                    conventions_root,
+                )
             elif curve_id.startswith("EUR"):
                 times, zeros = _fit_quantlib_helper_eur_nodes(asof_date, payload["instruments"])
                 dates = [ref + int(round(float(t) * 365.0)) for t in times]
@@ -3564,6 +3575,147 @@ def _fit_quantlib_cross_currency_curve(
         raise ValueError(
             f"cross-currency curve {curve_id} failed quote repricing; max abs error {max(errors):.6g}"
         )
+    return curve
+
+
+def _fit_quantlib_configured_ois_curve(
+    ref,
+    curve_id: str,
+    instruments: list[Dict[str, object]],
+    curve_node,
+    conventions_root,
+):
+    """Bootstrap OIS curves from the helper conventions selected in curveconfig."""
+    import QuantLib as ql
+
+    segments_by_quote: dict[str, tuple[object, str]] = {}
+    for segment in curve_node.findall("./Segments/Simple"):
+        segment_type = (segment.findtext("./Type") or "").strip().upper()
+        convention_id = (segment.findtext("./Conventions") or "").strip()
+        for quote_node in segment.findall("./Quotes/Quote"):
+            quote_key = (quote_node.text or "").strip()
+            if quote_key:
+                segments_by_quote[quote_key] = (segment, segment_type)
+
+    overnight_indices: dict[str, object] = {}
+
+    def overnight_index(name: str):
+        key = str(name).strip().upper()
+        if key not in overnight_indices:
+            if key in {"EUR-EONIA", "EONIA"}:
+                overnight_indices[key] = ql.Eonia()
+            elif key in {"GBP-SONIA", "SONIA"}:
+                overnight_indices[key] = ql.Sonia()
+            elif key in {"USD-SOFR", "SOFR"} and hasattr(ql, "Sofr"):
+                overnight_indices[key] = ql.Sofr()
+            elif key in {"USD-FEDFUNDS", "FEDFUNDS"}:
+                overnight_indices[key] = ql.FedFunds()
+            else:
+                raise NotImplementedError(
+                    f"curve {curve_id} uses unsupported overnight index '{name}'"
+                )
+        return overnight_indices[key]
+
+    def convention_for(tag: str, convention_id: str):
+        convention = next(
+            (
+                candidate
+                for candidate in conventions_root.findall(f"./{tag}")
+                if (candidate.findtext("./Id") or "").strip() == convention_id
+            ),
+            None,
+        )
+        if convention is None:
+            raise ValueError(
+                f"curve {curve_id} requires configured {tag} convention '{convention_id}'"
+            )
+        return convention
+
+    helpers = []
+    for instrument in instruments:
+        quote_key = str(instrument.get("quote_key", "")).strip()
+        mapping = segments_by_quote.get(quote_key)
+        if mapping is None:
+            raise ValueError(f"curve {curve_id} has no curveconfig segment for quote '{quote_key}'")
+        segment, segment_type = mapping
+        convention_id = (segment.findtext("./Conventions") or "").strip()
+        parts = quote_key.split("/")
+        quote = ql.QuoteHandle(ql.SimpleQuote(float(instrument["quote_value"])))
+        if segment_type == "DEPOSIT":
+            convention = convention_for("Deposit", convention_id)
+            index = overnight_index(convention.findtext("./Index") or "")
+            fixing_text = parts[-2].strip().upper() if len(parts) >= 2 else ""
+            fixing_days = (
+                int(fixing_text[:-1])
+                if fixing_text.endswith("D") and fixing_text[:-1].isdigit()
+                else int(convention.findtext("./FixingDays") or index.fixingDays())
+            )
+            helpers.append(
+                ql.DepositRateHelper(
+                    quote,
+                    ql.Period(parts[-1]),
+                    fixing_days,
+                    index.fixingCalendar(),
+                    index.businessDayConvention(),
+                    index.endOfMonth(),
+                    index.dayCounter(),
+                )
+            )
+            continue
+        if segment_type != "OIS":
+            raise NotImplementedError(
+                f"curve {curve_id} configured OIS builder does not support segment '{segment_type}'"
+            )
+        convention = convention_for("OIS", convention_id)
+        index_name = (convention.findtext("./Index") or "").strip()
+        index = overnight_index(index_name)
+        frequency_text = (convention.findtext("./FixedFrequency") or "Annual").strip().lower()
+        frequency = {
+            "annual": ql.Annual,
+            "semiannual": ql.Semiannual,
+            "quarterly": ql.Quarterly,
+            "monthly": ql.Monthly,
+        }.get(frequency_text)
+        if frequency is None:
+            raise NotImplementedError(
+                f"curve {curve_id} uses unsupported OIS frequency '{frequency_text}'"
+            )
+        rule_text = (convention.findtext("./Rule") or "Backward").strip().lower()
+        rule = {"backward": ql.DateGeneration.Backward, "forward": ql.DateGeneration.Forward}.get(rule_text)
+        if rule is None:
+            raise NotImplementedError(f"curve {curve_id} uses unsupported OIS schedule rule '{rule_text}'")
+        eom_text = (convention.findtext("./EOM") or "false").strip().lower()
+        helpers.append(
+            ql.OISRateHelper(
+                int(convention.findtext("./SpotLag") or "0"),
+                ql.Period(parts[-1]),
+                quote,
+                index,
+                paymentLag=int(convention.findtext("./PaymentLag") or "0"),
+                paymentConvention=_ql_bdc_from_name(
+                    convention.findtext("./FixedPaymentConvention") or "Following"
+                ),
+                paymentFrequency=frequency,
+                paymentCalendar=index.fixingCalendar(),
+                endOfMonth=eom_text in {"true", "1", "yes"},
+                fixedCalendar=index.fixingCalendar(),
+                convention=_ql_bdc_from_name(
+                    convention.findtext("./FixedConvention") or "ModifiedFollowing"
+                ),
+                fixedDayCount=_ql_day_counter_from_name(
+                    convention.findtext("./FixedDayCounter") or "A360"
+                ),
+                rule=rule,
+            )
+        )
+    if not helpers:
+        raise ValueError(f"curve {curve_id} has no configured OIS helpers")
+    curve_dc = _ql_day_counter_from_name(
+        curve_node.findtext("./YieldCurveDayCounter") or "A365F"
+    )
+    curve = ql.PiecewiseLogLinearDiscount(ref, helpers, curve_dc)
+    curve.enableExtrapolation()
+    curve.discount(curve.maxDate())
     return curve
 
 

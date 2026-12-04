@@ -1562,6 +1562,91 @@ class TestOreSnapshotCli(unittest.TestCase):
             self.assertEqual(summary["diagnostics"]["engine"], "python_input_only_rates")
             self.assertEqual(summary["parity_status"], "not_compared")
 
+    def test_input_only_eur_payer_swap_cashflow_signs_match_ore(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ore_xml = _make_clean_room_eur_swap_case(root)
+            portfolio_path = ore_xml.parent / "portfolio_swap.xml"
+            portfolio_tree = ET.parse(portfolio_path)
+            legs = portfolio_tree.getroot().findall("./Trade/SwapData/LegData")
+            self.assertEqual(len(legs), 2)
+            legs[0].find("./Payer").text = "true"
+            legs[1].find("./Payer").text = "false"
+            portfolio_tree.write(portfolio_path, encoding="utf-8", xml_declaration=True)
+
+            result = ore_snapshot_cli.main(
+                [str(ore_xml), "--price", "--engine", "python", "--output-root", str(root / "artifacts")]
+            )
+
+            self.assertEqual(result, 0)
+            with (ore_xml.parent.parent / "Output" / "flows.csv").open(
+                newline="", encoding="utf-8"
+            ) as handle:
+                flows = list(csv.DictReader(handle))
+            fixed = [row for row in flows if row["LegNo"] == "0"]
+            floating = [row for row in flows if row["LegNo"] == "1"]
+            self.assertTrue(fixed)
+            self.assertTrue(floating)
+            self.assertTrue(all(float(row["Amount"]) < 0.0 for row in fixed))
+            self.assertTrue(all(float(row["PresentValue"]) < 0.0 for row in fixed))
+            self.assertTrue(all(float(row["Amount"]) > 0.0 for row in floating))
+            self.assertTrue(all(float(row["PresentValue"]) > 0.0 for row in floating))
+
+    def test_configured_eur_ois_curve_uses_xml_helper_conventions(self):
+        import QuantLib as ql
+
+        quotes = {
+            "MM/RATE/EUR/0D/1D": 0.015,
+            "IR_SWAP/RATE/EUR/2D/1D/1M": 0.0152,
+            "IR_SWAP/RATE/EUR/2D/1D/6M": 0.0160,
+            "IR_SWAP/RATE/EUR/2D/1D/1Y": 0.0170,
+            "IR_SWAP/RATE/EUR/2D/1D/2Y": 0.0190,
+            "IR_SWAP/RATE/EUR/2D/1D/5Y": 0.0220,
+            "IR_SWAP/RATE/EUR/2D/1D/10Y": 0.0240,
+        }
+        quote_xml = "".join(f"<Quote>{key}</Quote>" for key in list(quotes)[1:])
+        curve_config = ET.fromstring(
+            "<CurveConfiguration><YieldCurves><YieldCurve>"
+            "<CurveId>EUR1D</CurveId><Currency>EUR</Currency><DiscountCurve>EUR1D</DiscountCurve>"
+            "<Segments>"
+            "<Simple><Type>Deposit</Type><Quotes><Quote>MM/RATE/EUR/0D/1D</Quote></Quotes>"
+            "<Conventions>EUR-ON-DEPOSIT</Conventions></Simple>"
+            f"<Simple><Type>OIS</Type><Quotes>{quote_xml}</Quotes><Conventions>EUR-OIS</Conventions></Simple>"
+            "</Segments><InterpolationVariable>Discount</InterpolationVariable>"
+            "<InterpolationMethod>LogLinear</InterpolationMethod>"
+            "<YieldCurveDayCounter>A365</YieldCurveDayCounter></YieldCurve>"
+            "</YieldCurves></CurveConfiguration>"
+        )
+        todays_market = (
+            '<TodaysMarket><Configuration id="default"><DiscountingCurvesId>default</DiscountingCurvesId>'
+            '<YieldCurvesId>default</YieldCurvesId></Configuration><DiscountingCurves id="default">'
+            '<DiscountingCurve currency="EUR">Yield/EUR/EUR1D</DiscountingCurve>'
+            "</DiscountingCurves></TodaysMarket>"
+        )
+        conventions = (
+            "<Conventions><Deposit><Id>EUR-ON-DEPOSIT</Id><Index>EUR-EONIA</Index></Deposit>"
+            "<OIS><Id>EUR-OIS</Id><SpotLag>0</SpotLag><Index>EUR-EONIA</Index>"
+            "<FixedDayCounter>A365</FixedDayCounter><PaymentLag>0</PaymentLag><EOM>false</EOM>"
+            "<FixedFrequency>Annual</FixedFrequency><FixedConvention>Following</FixedConvention>"
+            "<FixedPaymentConvention>Following</FixedPaymentConvention><Rule>Backward</Rule>"
+            "</OIS></Conventions>"
+        )
+        fitted = ore_snapshot_io.fit_configured_curves_from_quote_inputs(
+            "2016-02-05",
+            [{"key": key, "value": value} for key, value in quotes.items()],
+            todays_market,
+            ET.tostring(curve_config, encoding="unicode"),
+            configuration_id="default",
+            currencies=("EUR",),
+            conventions_xml=conventions,
+        )
+        curve = fitted["curve_details"]["EUR1D"]["term_structure"]
+        self.assertAlmostEqual(
+            float(curve.discount(ql.Date(3, 3, 2036))),
+            0.606319440363538,
+            delta=1.0e-12,
+        )
+
     def test_input_only_eur_swap_rejects_unsupported_index(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
