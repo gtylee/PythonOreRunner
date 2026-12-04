@@ -96,6 +96,7 @@ class TestRuntimeCubeNpvOverlay(unittest.TestCase):
                 "python_trade_exposure_profiles": {"IRS_1": profile},
                 "python_exposure_profiles_by_netting_set": {"NS1": profile},
                 "python_active_csa_netting_sets": ["NS1"],
+                "python_xva_calculation_type": "NoLag",
             },
         }
         with tempfile.TemporaryDirectory() as tmp:
@@ -107,6 +108,37 @@ class TestRuntimeCubeNpvOverlay(unittest.TestCase):
                 netting_rows = list(csv.DictReader(handle))
         self.assertEqual(trade_rows[1]["EPE"], "90")
         self.assertEqual(netting_rows[1]["EPE"], "120.00")
+
+    def test_active_csa_symmetric_netting_uses_default_mark(self):
+        profile = {
+            "dates": ["2026-01-01", "2026-02-01"],
+            "times": [0.0, 0.084932],
+            "valuation_epe": [100.0, 90.0],
+            "valuation_ene": [0.0, 20.0],
+            "valuation_pfe": [100.0, 180.0],
+            "closeout_epe": [100.0, 120.0],
+            "closeout_ene": [0.0, 10.0],
+            "pfe": [100.0, 300.0],
+            "expected_collateral": [0.0, 0.0],
+            "basel_ee": [100.0, 121.0],
+            "basel_eee": [100.0, 121.0],
+            "time_weighted_basel_epe": [100.0, 110.0],
+            "time_weighted_basel_eepe": [100.0, 110.0],
+        }
+        summary = {
+            "ore_xml": "",
+            "diagnostics": {
+                "python_exposure_profiles_by_netting_set": {"NS1": profile},
+                "python_active_csa_netting_sets": ["NS1"],
+                "python_xva_calculation_type": "Symmetric",
+            },
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            output_dir = Path(tmp)
+            _write_ore_compatible_reports(output_dir, summary)
+            with (output_dir / "exposure_nettingset_NS1.csv").open(newline="") as handle:
+                rows = list(csv.DictReader(handle))
+        self.assertEqual(rows[1]["EPE"], "90.00")
 
     def test_overlay_adds_pricing_minus_cube_t0_to_every_date(self):
         paths = np.asarray(

@@ -2220,6 +2220,7 @@ def test_native_runtime_fva_with_mpor_uses_closeout_exposure_after_csa_threshold
             dva_name="BANK",
             fva_borrowing_curve="BANK_BORROW",
             fva_lending_curve="BANK_LEND",
+            collateral_calculation_type="NoLag",
         )
     )
     snapshot = _make_snapshot(runtime=runtime)

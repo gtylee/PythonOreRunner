@@ -6920,6 +6920,11 @@ def _compute_portfolio_xva_case(
         "python_exposure_profiles_use_closeout_values": str(
             config_params.get("xva.exposureProfilesUseCloseOutValues", "N")
         ).strip().upper() in {"Y", "YES", "TRUE", "1"},
+        "python_xva_calculation_type": str(
+            snapshot.config.runtime.xva_analytic.collateral_calculation_type
+            if snapshot.config.runtime is not None
+            else config_params.get("xva.calculationType", "Symmetric")
+        ),
         "python_active_csa_netting_sets": sorted(
             str(netting_set_id)
             for netting_set_id, netting_set in snapshot.netting.netting_sets.items()
@@ -8165,12 +8170,13 @@ def _write_ore_compatible_reports(case_out_dir: Path, case_summary: dict[str, An
     netting_profile = dict(case_summary.get("exposure_profile_by_netting_set") or {})
     diagnostics = dict(case_summary.get("diagnostics") or {})
     use_closeout_values = bool(diagnostics.get("python_exposure_profiles_use_closeout_values", False))
+    no_lag = str(diagnostics.get("python_xva_calculation_type", "Symmetric")).strip().lower() == "nolag"
     active_csa_netting_sets = {
         str(value) for value in diagnostics.get("python_active_csa_netting_sets", ())
     }
 
-    def selected_exposure(profile: dict[str, Any], metric: str, *, active_csa: bool = False) -> list[Any]:
-        use_closeout = use_closeout_values or active_csa
+    def selected_exposure(profile: dict[str, Any], metric: str, *, use_closeout: bool = False) -> list[Any]:
+        use_closeout = use_closeout_values or use_closeout
         closeout_key = f"closeout_{metric}" if metric in {"epe", "ene"} else metric
         valuation_key = f"valuation_{metric}"
         selected_key = closeout_key if use_closeout else valuation_key
@@ -8182,9 +8188,9 @@ def _write_ore_compatible_reports(case_out_dir: Path, case_summary: dict[str, An
     exposure_dates = list(trade_profile.get("dates") or case_summary.get("exposure_dates") or [])
     exposure_times = list(trade_profile.get("times") or case_summary.get("exposure_times") or [])
     netting_set_id = str(case_summary.get("netting_set_id", ""))
-    py_epe = selected_exposure(trade_profile, "epe", active_csa=netting_set_id in active_csa_netting_sets)
-    py_ene = selected_exposure(trade_profile, "ene", active_csa=netting_set_id in active_csa_netting_sets)
-    py_pfe = selected_exposure(trade_profile, "pfe", active_csa=netting_set_id in active_csa_netting_sets)
+    py_epe = selected_exposure(trade_profile, "epe")
+    py_ene = selected_exposure(trade_profile, "ene")
+    py_pfe = selected_exposure(trade_profile, "pfe")
     if not py_epe:
         py_epe = list(case_summary.get("py_epe") or [])
     if not py_ene:
@@ -8436,10 +8442,12 @@ def _write_ore_compatible_reports(case_out_dir: Path, case_summary: dict[str, An
         trade_basel_eee = list(trade_profile.get("basel_eee") or py_epe)
         trade_tw_epe = list(trade_profile.get("time_weighted_basel_epe") or py_epe)
         trade_tw_eepe = list(trade_profile.get("time_weighted_basel_eepe") or py_epe)
-        netting_uses_closeout = use_closeout_values or netting_set_id in active_csa_netting_sets
-        netting_epe = selected_exposure(netting_profile, "epe", active_csa=netting_uses_closeout and not use_closeout_values) or py_epe
-        netting_ene = selected_exposure(netting_profile, "ene", active_csa=netting_uses_closeout and not use_closeout_values) or py_ene
-        netting_pfe = selected_exposure(netting_profile, "pfe", active_csa=netting_uses_closeout and not use_closeout_values) or py_pfe
+        netting_uses_closeout = use_closeout_values or (
+            no_lag and netting_set_id in active_csa_netting_sets
+        )
+        netting_epe = selected_exposure(netting_profile, "epe", use_closeout=netting_uses_closeout) or py_epe
+        netting_ene = selected_exposure(netting_profile, "ene", use_closeout=netting_uses_closeout) or py_ene
+        netting_pfe = selected_exposure(netting_profile, "pfe", use_closeout=netting_uses_closeout) or py_pfe
         netting_expected_collateral = list(netting_profile.get("expected_collateral") or [])
         netting_basel_ee = list(netting_profile.get("basel_ee") or netting_epe)
         netting_basel_eee = list(netting_profile.get("basel_eee") or netting_epe)
@@ -8514,10 +8522,9 @@ def _write_ore_compatible_reports(case_out_dir: Path, case_summary: dict[str, An
                 ("time_weighted_basel_eepe", "time_weighted_basel_eepe"),
             )
         }
-        per_trade_uses_closeout = use_closeout_values
-        fields["epe"] = selected_exposure(profile, "epe", active_csa=per_trade_uses_closeout)
-        fields["ene"] = selected_exposure(profile, "ene", active_csa=per_trade_uses_closeout)
-        fields["pfe"] = selected_exposure(profile, "pfe", active_csa=per_trade_uses_closeout)
+        fields["epe"] = selected_exposure(profile, "epe")
+        fields["ene"] = selected_exposure(profile, "ene")
+        fields["pfe"] = selected_exposure(profile, "pfe")
         n_rows = len(dates)
         if n_rows == 0 or any(len(values) != n_rows for values in fields.values()):
             raise ValueError(f"invalid Python per-trade exposure profile for '{trade_id}'")
@@ -8553,17 +8560,14 @@ def _write_ore_compatible_reports(case_out_dir: Path, case_summary: dict[str, An
     ]
     for ns_id, profile in netting_profiles.items():
         dates = list(profile.get("dates") or [])
+        netting_uses_closeout = use_closeout_values or (
+            no_lag and str(ns_id) in active_csa_netting_sets
+        )
         series = {
             "times": list(profile.get("times") or []),
-            "epe": selected_exposure(
-                profile, "epe", active_csa=(str(ns_id) in active_csa_netting_sets)
-            ),
-            "ene": selected_exposure(
-                profile, "ene", active_csa=(str(ns_id) in active_csa_netting_sets)
-            ),
-            "pfe": selected_exposure(
-                profile, "pfe", active_csa=(str(ns_id) in active_csa_netting_sets)
-            ),
+            "epe": selected_exposure(profile, "epe", use_closeout=netting_uses_closeout),
+            "ene": selected_exposure(profile, "ene", use_closeout=netting_uses_closeout),
+            "pfe": selected_exposure(profile, "pfe", use_closeout=netting_uses_closeout),
             "collateral": list(profile.get("expected_collateral") or []),
             "basel_ee": list(profile.get("basel_ee") or []),
             "basel_eee": list(profile.get("basel_eee") or []),

@@ -859,7 +859,13 @@ def swap_npv_paths_from_ore_legs_dual_curve_torch(
         else:
             live = pay[None, :] > eval_times[:, None] + 1.0e-12
         if deterministic_fixings_cutoff is None:
-            fixed = fix_t[None, :] <= eval_times[:, None] + 1.0e-12
+            fixing_reference_times = np.asarray(
+                legs.get("scenario_fixing_reference_times", eval_times_np), dtype=float
+            )
+            if fixing_reference_times.shape != eval_times_np.shape:
+                raise ValueError("scenario_fixing_reference_times must match evaluation times")
+            fixing_eval = torch.as_tensor(fixing_reference_times, dtype=x.dtype, device=x.device)
+            fixed = fix_t[None, :] <= fixing_eval[:, None] + 1.0e-12
         else:
             cutoff = torch.as_tensor(float(deterministic_fixings_cutoff), dtype=x.dtype, device=x.device)
             fixed = fix_t[None, :] <= cutoff + 1.0e-12

@@ -109,6 +109,26 @@ decomposition differences ranged from `€201.78` to `€691.16`. Netting exposu
 maximum absolute residuals were EPE `€222,915`, ENE `€371,337`, PFE `€1,287,193`,
 and ExpectedCollateral `€60,146`.
 
+ORE's sticky-date closeout pricing keeps the valuation/reference date fixed
+while applying the closeout-date market scenario. Python now separates the
+closeout quote-generation time from the fixed scenario-curve knot reference
+time, and moves floating-fixing projection to the closeout observation. On
+the instrumented first paired Swap_3 path (Feb 19 default → Mar 4 closeout),
+the normalized Python mark is `€1,587,942.94` versus native ORE
+`€1,588,065.52` (residual `-€122.58`); using the ordinary Mar 4 valuation mark
+instead gives `€1,611,813.06`. This validates the sticky-date convention for
+that path, but not the full profile: a fresh 128-path active-CSA run still has
+Feb 19 netting EPE/ENE of `€320,148.76`/`€333,788.47` versus ORE
+`€293,825.34`/`€361,273.97`, and CVA/DVA/FBA/FCA of
+`€7,142.17`/`€13,331.92`/`€6,494.58`/`-€1,136.93` versus
+`€5,913.41`/`€15,321.64`/`€7,347.47`/`-€946.17`. XVA remains diagnostic.
+
+Exposure report mark selection follows ORE's configuration: trade profiles use
+default marks unless `exposureProfilesUseCloseOutValues` is enabled; active-CSA
+netting profiles use closeout marks for `calculationType=NoLag`, while other
+calculation types use default marks unless that explicit flag is enabled. A
+focused report regression covers both NoLag and Symmetric selection.
+
 An ORE source check found that its exposure calculators use cube t0 NPV for
 time-zero exposure; the first closeout mark belongs to a future observation.
 Python had used that first MPOR closeout mark at t0. The report fix now takes

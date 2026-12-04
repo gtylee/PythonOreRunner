@@ -72,6 +72,7 @@ class _PythonLgmInputs:
     discount_curve_dates: Dict[str, Tuple[str, ...]] = field(default_factory=dict)
     observation_dates: Tuple[str, ...] = ()
     discount_curve_dfs: Dict[str, Tuple[float, ...]] = field(default_factory=dict)
+    curve_reference_times: np.ndarray | None = None
 
 
 @dataclass(frozen=True)

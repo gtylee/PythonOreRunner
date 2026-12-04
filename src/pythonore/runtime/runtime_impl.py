@@ -1637,6 +1637,51 @@ class PythonLgmAdapter:
                     ],
                     axis=0,
                 )
+            sticky_closeout_npv_xva = None
+            if inputs.mpor.enabled and bool(inputs.mpor.sticky):
+                sticky_x = np.asarray(pricing_ctx.x_paths, dtype=float).copy()
+                sticky_x[obs_idx, :] = pricing_ctx.x_paths[obs_closeout_idx, :]
+                sticky_times = np.asarray(inputs.times, dtype=float).copy()
+                sticky_times[obs_idx] = np.asarray(inputs.times, dtype=float)[obs_closeout_idx]
+                sticky_inputs = replace(
+                    inputs,
+                    times=sticky_times,
+                    curve_reference_times=np.asarray(inputs.times, dtype=float).copy(),
+                )
+                sticky_sim = pricing_ctx.shared_fx_sim
+                if sticky_sim is not None:
+                    sim = dict(sticky_sim.sim)
+                    for section in ("x", "s", "log_s"):
+                        states = sim.get(section)
+                        if not isinstance(states, Mapping):
+                            continue
+                        shifted: dict[str, np.ndarray] = {}
+                        for key, values in states.items():
+                            array = np.asarray(values, dtype=float).copy()
+                            if array.ndim == 2 and obs_idx.size == obs_closeout_idx.size:
+                                array[obs_idx, :] = np.asarray(values, dtype=float)[obs_closeout_idx, :]
+                            shifted[str(key)] = array
+                        sim[section] = shifted
+                    sticky_sim = _SharedFxSimulation(
+                        hybrid=sticky_sim.hybrid, sim=sim, pair_keys=sticky_sim.pair_keys
+                    )
+                sticky_ctx = replace(
+                    pricing_ctx,
+                    inputs=sticky_inputs,
+                    x_paths=sticky_x,
+                    shared_fx_sim=sticky_sim,
+                    torch_curve_cache={},
+                    torch_rate_leg_value_cache={},
+                    capfloor_value_cache={},
+                    swaption_value_cache={},
+                    trade_value_cache={},
+                    irs_curve_cache={},
+                )
+                sticky_values, _ = self._price_trade_paths(spec, sticky_ctx)
+                if sticky_values is not None:
+                    sticky_closeout_npv_xva = normalize_ore_closeout_paths(
+                        sticky_values[obs_idx, :], base_numeraire_paths[obs_idx, :]
+                    )
             if spec.kind == "FXForward":
                 closeout_npv_raw = self._fx_forward_closeout_paths(
                     spec.trade,
@@ -1652,6 +1697,8 @@ class PythonLgmAdapter:
             vals_xva_obs = normalize_ore_closeout_paths(
                 closeout_npv_raw, base_numeraire_paths[obs_idx, :]
             )
+            if sticky_closeout_npv_xva is not None:
+                vals_xva_obs = sticky_closeout_npv_xva
             self._fail_on_trade_nan(spec, vals_xva_obs)
             trade_default_npv_paths[spec.trade.trade_id] = vals_xva_val
             # ORE Marginal allocation uses CubeInterpretation::getDefaultNpv,
@@ -1699,42 +1746,8 @@ class PythonLgmAdapter:
                 # ORE's AMC engine passes distinct pathIdx and timeIdx vectors.
                 # Keep this opt-in so ordinary runs do not pay for a second
                 # trade valuation.
-                if inputs.mpor.enabled and bool(inputs.mpor.sticky):
-                    sticky_x = np.asarray(pricing_ctx.x_paths, dtype=float).copy()
-                    sticky_x[obs_idx, :] = pricing_ctx.x_paths[obs_closeout_idx, :]
-                    sticky_sim = pricing_ctx.shared_fx_sim
-                    if sticky_sim is not None:
-                        sim = dict(sticky_sim.sim)
-                        for section in ("x", "s", "log_s"):
-                            states = sim.get(section)
-                            if not isinstance(states, Mapping):
-                                continue
-                            shifted: dict[str, np.ndarray] = {}
-                            for key, values in states.items():
-                                array = np.asarray(values, dtype=float).copy()
-                                if array.ndim == 2 and obs_idx.size == obs_closeout_idx.size:
-                                    array[obs_idx, :] = np.asarray(values, dtype=float)[obs_closeout_idx, :]
-                                shifted[str(key)] = array
-                            sim[section] = shifted
-                        sticky_sim = _SharedFxSimulation(
-                            hybrid=sticky_sim.hybrid, sim=sim, pair_keys=sticky_sim.pair_keys
-                        )
-                    sticky_ctx = replace(
-                        pricing_ctx,
-                        x_paths=sticky_x,
-                        shared_fx_sim=sticky_sim,
-                        torch_curve_cache={},
-                        torch_rate_leg_value_cache={},
-                        capfloor_value_cache={},
-                        swaption_value_cache={},
-                        trade_value_cache={},
-                        irs_curve_cache={},
-                    )
-                    sticky_values, _ = self._price_trade_paths(spec, sticky_ctx)
-                    if sticky_values is not None:
-                        cube_payload["sticky_closeout_npv_paths"] = normalize_ore_closeout_paths(
-                            sticky_values[obs_idx, :], base_numeraire_paths[obs_idx, :]
-                        ).tolist()
+                if sticky_closeout_npv_xva is not None:
+                    cube_payload["sticky_closeout_npv_paths"] = sticky_closeout_npv_xva.tolist()
             npv_cube_payload[spec.trade.trade_id] = cube_payload
             ns = spec.trade.netting_set
             ns_valuation_paths[ns] = ns_valuation_paths.get(ns, np.zeros_like(vals_xva_val)) + vals_xva_val
@@ -2539,8 +2552,16 @@ class PythonLgmAdapter:
             self._calendar_date_from_model_time(snapshot, float(value), model_day_counter)
             for value in maturity_values
         ]
-        for i, process_time in enumerate(np.asarray(inputs.times, dtype=float)):
-            ref_date = self._calendar_date_from_model_time(snapshot, float(process_time), model_day_counter)
+        reference_times = np.asarray(
+            inputs.curve_reference_times
+            if inputs.curve_reference_times is not None
+            else inputs.times,
+            dtype=float,
+        )
+        if reference_times.shape != np.asarray(inputs.times).shape:
+            raise EngineRunError("scenario curve reference times must match process times")
+        for i, reference_time in enumerate(reference_times):
+            ref_date = self._calendar_date_from_model_time(snapshot, float(reference_time), model_day_counter)
             for j, maturity_date in enumerate(maturity_dates):
                 query_axis[i, j] = max(0.0, float(year_fraction(ref_date, maturity_date, curve_dc)))
         if np.any(~np.isfinite(node_axis)) or np.any(node_axis <= 0.0):
@@ -6909,6 +6930,12 @@ class PythonLgmAdapter:
             }
             ctx.irs_curve_cache[curve_key] = curve_state
         pricing_legs = dict(legs)
+        pricing_legs["scenario_fixing_reference_times"] = np.asarray(
+            inputs.curve_reference_times
+            if inputs.curve_reference_times is not None
+            else inputs.times,
+            dtype=float,
+        )
         node_grid = self._scenario_node_tenor_grid(legs, inputs, ctx.snapshot)
         if node_grid is not None:
             pricing_legs["scenario_node_tenor_grid"] = node_grid
@@ -8711,6 +8738,16 @@ class PythonLgmAdapter:
         valuation_epe_by_ns_paths: Dict[str, np.ndarray] = {}
         valuation_ene_by_ns_paths: Dict[str, np.ndarray] = {}
         collateral_paths_by_ns: Dict[str, np.ndarray] = {}
+        runtime_xva = snapshot.config.runtime.xva_analytic if snapshot.config.runtime is not None else None
+        exposure_profiles_use_closeout = str(
+            snapshot.config.params.get("xva.exposureProfilesUseCloseOutValues", "N")
+        ).strip().upper() in {"Y", "YES", "TRUE", "1"}
+        calc_type = (
+            runtime_xva.collateral_calculation_type
+            if runtime_xva is not None
+            else snapshot.config.params.get("xva.calculationType", "Symmetric")
+        )
+        no_lag = str(calc_type or "Symmetric").strip().lower() == "nolag"
         for ns, valuation_paths in ns_valuation_paths.items():
             closeout_paths = ns_closeout_paths[ns]
             # ORE builds collateral account paths from the default-date cube
@@ -8727,6 +8764,12 @@ class PythonLgmAdapter:
             collateral_paths_by_ns[ns] = collateral_paths
             valuation_paths_net = valuation_paths - collateral_paths
             closeout_paths_net = closeout_paths - collateral_paths
+            ns_config = snapshot.netting.netting_sets.get(ns)
+            use_closeout_for_ns = exposure_profiles_use_closeout or bool(
+                ns_config is not None and ns_config.active_csa and no_lag
+            )
+            if not use_closeout_for_ns:
+                closeout_paths_net = valuation_paths_net.copy()
             # The time-zero row in ORE exposure reports always uses today's
             # cube NPV; closeout values begin at the first future observation.
             if closeout_paths_net.shape[0] and valuation_paths_net.shape[0]:
@@ -8751,7 +8794,6 @@ class PythonLgmAdapter:
         exposure_by_ns = {ns: float(np.max(vals)) for ns, vals in epe_by_ns_paths.items()}
         xva_by_metric: Dict[str, float] = {}
         metric_set = set(snapshot.config.analytics)
-        runtime_xva = snapshot.config.runtime.xva_analytic if snapshot.config.runtime is not None else None
         config_params = snapshot.config.params
         # Native ORE's XvaCalculator computes DVA when an own default name is
         # configured and funding adjustments when the corresponding funding
