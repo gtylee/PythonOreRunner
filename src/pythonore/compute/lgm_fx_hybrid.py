@@ -25,6 +25,25 @@ except ImportError:  # pragma: no cover - script-mode fallback
     from lgm import LGM1F, LGMParams
 
 
+def _instantaneous_forward_from_discount_curve(curve: Callable[[float], float], t_value: float) -> float:
+    """Estimate the local instantaneous forward from a discount curve.
+
+    Runtime curves can map model times back to calendar dates before evaluating
+    the underlying curve. A sub-day finite-difference step then maps both
+    endpoints to the same date and incorrectly returns a zero forward. Use a
+    one-day-scale central difference so date-mapped curves expose their local
+    slope; this remains a small step for smooth continuous-time curves.
+    """
+    eps = 1.0 / 365.25
+    left = max(0.0, float(t_value) - eps)
+    right = float(t_value) + eps
+    p_left = float(curve(left))
+    p_right = float(curve(right))
+    if p_left <= 0.0 or p_right <= 0.0:
+        raise ValueError("discount curve returned a non-positive value")
+    return float(-(np.log(p_right) - np.log(p_left)) / (right - left))
+
+
 def _as_sorted_unique_times(values: Iterable[float], name: str) -> np.ndarray:
     arr = np.asarray(list(values), dtype=float)
     if arr.ndim != 1:
@@ -256,15 +275,10 @@ class LgmFxHybrid:
         half_paths = (n_paths + 1) // 2 if antithetic else n_paths
 
         def instantaneous_forward(ccy: str, t_value: float) -> float:
-            curve = normalized_curves[ccy]
-            eps = 1.0e-4
-            left = max(0.0, t_value - eps)
-            right = t_value + eps
-            p_left = float(curve(left))
-            p_right = float(curve(right))
-            if p_left <= 0.0 or p_right <= 0.0:
-                raise ValueError(f"discount curve for {ccy} returned a non-positive value")
-            return float(-(np.log(p_right) - np.log(p_left)) / (right - left))
+            try:
+                return _instantaneous_forward_from_discount_curve(normalized_curves[ccy], t_value)
+            except ValueError as exc:
+                raise ValueError(f"discount curve for {ccy}: {exc}") from exc
 
         cam_transitions: list[Tuple[np.ndarray, np.ndarray, np.ndarray]] = []
         if cam_domestic:

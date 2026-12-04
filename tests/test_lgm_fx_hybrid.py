@@ -3,7 +3,11 @@ import unittest
 import numpy as np
 
 from py_ore_tools.lgm import LGMParams
-from py_ore_tools.lgm_fx_hybrid import LgmFxHybrid, MultiCcyLgmParams
+from py_ore_tools.lgm_fx_hybrid import (
+    LgmFxHybrid,
+    MultiCcyLgmParams,
+    _instantaneous_forward_from_discount_curve,
+)
 from py_ore_tools.lgm_fx_xva_utils import (
     FxForwardDef,
     aggregate_exposure_profile,
@@ -104,6 +108,15 @@ class TestLgmFxHybrid(unittest.TestCase):
             rtol=0.0,
             atol=1.0e-12,
         )
+
+    def test_instantaneous_forward_handles_calendar_snapped_discount_curves(self):
+        curve_day = 1.0 / 365.25
+        rate = 0.008
+        curve = lambda t: np.exp(-rate * round(float(t) / curve_day) * curve_day)
+
+        forward = _instantaneous_forward_from_discount_curve(curve, 14.0 / 366.0)
+
+        self.assertAlmostEqual(forward, rate, places=6)
 
     def test_simulation_antithetic_ir_pairs_cancel(self):
         m = self._make_model(0.1)

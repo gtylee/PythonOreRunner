@@ -719,53 +719,44 @@ residual. Both cases remain diagnostic-only. The second pricing-context
 question is resolved: it is the opt-in sticky-closeout candidate described
 above, not a shifted production path.
 
-### Matched active-CSA state, curve-node and FX trace
+### Matched active-CSA FX drift and curve-node trace
 
-To avoid mixing the active CSA configuration with the no-CSA closeout XML, I
-copied the active case's raw `Input` tree into separate fresh Python and native
-directories and reran both with 128 paths, seed 42, and Sobol Brownian bridge.
-The Python CLI used its normal `ore.xml` entry point; the configured
-`Output/overlay` directory was absent in the Python case. A temporary native
-diagnostic logged the actual applied USD discount and USD-LIBOR-3M forwarding
-curve values at 3M, 6M and 1Y, plus FX spot, for matching path IDs. No output
-artifact was exposed to Python.
+Both engines were rerun from separate fresh copies of the active case's raw
+`Input` tree with 128 paths, seed 42 and Sobol Brownian bridge. Python used its
+ordinary `ore.xml` CLI entry point and had no configured output directory
+available as input. The native comparison came from a separate fresh ORE run
+and a diagnostic build. No ORE output artifact was exposed to Python.
 
-The USD LGM state is closely paired: at the Feb 19 observation, paths 0, 1
-and 127 differ from native by less than `2.2e-6`; at the Mar 4 closeout, by
-less than `5.3e-6`. The state therefore does not explain the measured market
-node differences. For path 0, the actual conditional node comparisons are:
+The earlier node table in this section was invalid: the temporary Python
+tracer passed relative tenor offsets to an API that expects absolute maturity
+times. Correcting the diagnostic arguments shows the USD discount and USD3M
+forward conditional DFs agree closely at the requested nodes (typically within
+about `5e-7` in the sampled dates and tenors). Paired rate states also agree to
+about `5e-6`. The prior node-bias conclusion is withdrawn; it was a diagnostic
+indexing error, not a product-runtime finding.
 
-| Date / measure | Python | Native ORE | Python minus ORE |
-| --- | ---: | ---: | ---: |
-| Feb 19, USD3M forward DF, 3M node | 0.99828285 | 0.99796681 | +0.00031604 |
-| Feb 19, USD discount DF, 3M node | 0.99819207 | 0.99785949 | +0.00033258 |
-| Feb 19, USD3M forward DF, 6M node | 0.99620074 | 0.99588409 | +0.00031665 |
-| Feb 19, USD discount DF, 6M node | 0.99576539 | 0.99539066 | +0.00037473 |
-| Feb 19, USD3M forward DF, 1Y node | 0.99170214 | 0.99135874 | +0.00034340 |
-| Feb 19, USD discount DF, 1Y node | 0.99024510 | 0.98982376 | +0.00042135 |
-| Mar 4 closeout, USD3M forward DF, 3M node | 0.99854803 | 0.99791343 | +0.00063461 |
-| Mar 4 closeout, USD discount DF, 3M node | 0.99843621 | 0.99775320 | +0.00068301 |
-| Mar 4 closeout, USD3M forward DF, 6M node | 0.99644989 | 0.99581022 | +0.00063967 |
-| Mar 4 closeout, USD discount DF, 6M node | 0.99603766 | 0.99528884 | +0.00074882 |
-| Mar 4 closeout, USD3M forward DF, 1Y node | 0.99201018 | 0.99131701 | +0.00069317 |
-| Mar 4 closeout, USD discount DF, 1Y node | 0.99044061 | 0.98955875 | +0.00088185 |
+The FX spot still had a nearly path-independent relative bias: Python/native
+was about `0.999527` at Feb 19 and `0.999026` at Mar 4. Source tracing found the
+first divergence in Python's deterministic FX drift. The runtime adapts model
+times to calendar-backed curves by snapping each query to a date. Its original
+finite-difference interval was `1e-4` years, so both endpoints often snapped to
+the same date and produced zero domestic and foreign forwards. ORE evaluates
+nonzero instantaneous forwards at those times. The FX drift now uses a
+one-day-scale central interval (`1/365.25` years), which resolves the snapped
+curve slope without fitting to ORE outputs.
 
-Paths 1 and 127 show the same direction of node bias. The USD/EUR spot path
-also differs by an almost path-independent factor: Python/native is about
-`0.999527` on Feb 19 (roughly `-4.7 bp`) and `0.999026` on Mar 4 (roughly
-`-9.7 bp`) for each of the three sampled paths. This is consistent with a
-deterministic carry/drift difference and does not support an FX coordinate
-index shift. The spot gap grows over time; no correction was applied.
+At the Feb 19 path-0 state, the native drift's domestic/foreign forwards were
+`-0.00137083` and `0.00847740`; Python's old interval returned zero for both.
+With the new interval, Python gives `-0.00134539` and `0.00848223`. At Mar 4,
+the corresponding native values were `-0.00243836` and `0.00847740`; Python
+gives `-0.00236881` and `0.00848223`. On sampled FX spots (paths 0, 1 and 127),
+the relative spot residual improves from about `-4.7 bp` to `-0.3 bp` at Feb
+19 and from `-9.7 bp` to `-0.7 bp` at Mar 4. The remaining drift difference
+and broader exposure residual are still material; active-CSA XVA acceptance
+remains gated.
 
-The native generator's source uses `ModelImpliedYtsFwdFwdCorrected` and
-`discountBond(t, t + tenor, state, targetCurve)` for both rate curve families.
-Python's conditional-DF implementation has the same Gaussian form. Yet with
-paired states and matched raw inputs, both USD curve node families differ, and
-the FX spot level accumulates a stable relative offset. This pass therefore
-does not identify a safe correction. The remaining blocker is the dynamic
-curve/model parameter mapping (including `H(t)`, `zeta(t)`, target-curve ratios
-and FX carry inputs) between ORE's calibrated model and Python's runtime.
-Next compare those quantities directly at Feb 19 and Mar 4 for USD discount,
-USD3M forwarding, EUR discount and the USD/EUR FX drift; then change code only
-if a specific source-level mismatch is demonstrated. Keep active-CSA XVA
-acceptance gated.
+The 128-path fresh input-only Python run reports CVA/DVA/FBA/FCA of
+`€11,471/€13,018/€6,329/-€1,800`, versus fresh native ORE's
+`€5,913/€15,322/€7,347/-€946`. The FX path improvement therefore does not
+establish XVA parity. The active-CSA case remains diagnostic-only pending
+further reconciliation of scenario marks and collateral exposure.
