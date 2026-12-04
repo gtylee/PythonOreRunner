@@ -53,6 +53,7 @@ def _as_date(pricer: Any, snapshot: Any, t: float) -> str:
 
 def _capture_coupon_rows(path_index: int, allowed_trades: set[str], leg_indices: dict[tuple[str, str], int]):
     from pythonore.compute import irs_xva_utils
+    from pythonore.compute import lgm_torch_xva
 
     method = irs_xva_utils.swap_npv_from_ore_legs_dual_curve
     source, first_line = inspect.getsourcelines(method)
@@ -67,14 +68,208 @@ def _capture_coupon_rows(path_index: int, allowed_trades: set[str], leg_indices:
     capture_lines = fixed_capture_lines | float_capture_lines
     rows: list[dict[str, Any]] = []
     pricer_code = method.__code__
+    torch_method = lgm_torch_xva.swap_npv_paths_from_ore_legs_dual_curve_torch
+    torch_source, torch_first_line = inspect.getsourcelines(torch_method)
+    torch_capture_lines = {
+        torch_first_line + offset for offset, line in enumerate(torch_source)
+        if "pv = pv + torch.sum(amount * p_tp_d * live[:, :, None]" in line
+    }
+    torch_captures: list[dict[str, Any]] = []
+    torch_code = torch_method.__code__
+    scenario_helper = lgm_torch_xva._scenario_curve_discount_grid_torch
+    scenario_source, scenario_first_line = inspect.getsourcelines(scenario_helper)
+    scenario_capture_lines = {
+        scenario_first_line + offset for offset, line in enumerate(scenario_source)
+        if "return torch.where((rel <= 1.0e-14)[:, :, None]" in line
+    }
+    scenario_node_captures: list[dict[str, Any]] = []
+    scenario_code = scenario_helper.__code__
+
+    def _numpy(value):
+        if hasattr(value, "detach"):
+            value = value.detach().cpu().numpy()
+        return np.asarray(value)
+
+    def _path_slice(value):
+        array = _numpy(value)
+        return array[..., path_index].tolist() if array.ndim >= 2 and array.shape[-1] > path_index else array.tolist()
 
     def trace(frame, event, arg):
         if event == "call":
             if frame.f_code is pricer_code:
                 frame.f_trace_lines = True
                 return trace
+            if frame.f_code is torch_code:
+                frame.f_trace_lines = True
+                return trace
+            if frame.f_code is scenario_code:
+                frame.f_trace_lines = True
+                return trace
             return None
-        if event != "line" or frame.f_lineno not in capture_lines:
+        if event != "line":
+            return trace
+        if frame.f_code is scenario_code and frame.f_lineno in scenario_capture_lines:
+            local = frame.f_locals
+            try:
+                ancestor = frame.f_back
+                runtime_frame = None
+                pricing_frame = None
+                while ancestor is not None:
+                    if ancestor.f_code.co_name == "swap_npv_paths_from_ore_legs_dual_curve_torch":
+                        pricing_frame = ancestor
+                    if ancestor.f_code.co_name == "_price_trade_irs_paths":
+                        runtime_frame = ancestor
+                        break
+                    ancestor = ancestor.f_back
+                if runtime_frame is None or pricing_frame is None:
+                    return trace
+                spec = runtime_frame.f_locals["spec"]
+                trade_id = str(spec.trade.trade_id)
+                if trade_id not in allowed_trades:
+                    return trace
+                curve = local["curve"]
+                pricing_local = pricing_frame.f_locals
+                model = pricing_local["model"]
+                t_np = _numpy(local["t_np"])
+                if curve is pricing_local.get("fwd_curve"):
+                    curve_role = "forward"
+                elif curve is pricing_local.get("scenario_fwd_curve"):
+                    curve_role = "forward_scenario_target"
+                elif curve is pricing_local.get("disc_curve"):
+                    curve_role = "discount"
+                else:
+                    curve_role = "unknown"
+                raw_target_base_ratios = None
+                converted_target_base_ratios = None
+                if curve_role == "forward":
+                    inputs = runtime_frame.f_locals["ctx"].inputs
+                    index_name = str((spec.legs or {}).get("float_index", "")).strip().upper()
+                    wrapped_target = inputs.forward_curves_by_name.get(index_name)
+                    if wrapped_target is not None:
+                        raw_target = wrapped_target
+                        freevars = getattr(getattr(wrapped_target, "__code__", None), "co_freevars", ())
+                        closure = getattr(wrapped_target, "__closure__", None) or ()
+                        cells = dict(zip(freevars, (cell.cell_contents for cell in closure)))
+                        if callable(cells.get("curve")):
+                            raw_target = cells["curve"]
+                        node_times_np = _numpy(local["node_times"])
+                        raw_target_base_ratios = []
+                        converted_target_base_ratios = []
+                        for row_i, row_times in enumerate(node_times_np):
+                            raw_t = float(raw_target(float(t_np[row_i])))
+                            wrapped_t = float(wrapped_target(float(t_np[row_i])))
+                            raw_target_base_ratios.append(
+                                [float(raw_target(float(nt))) / raw_t for nt in row_times]
+                            )
+                            converted_target_base_ratios.append(
+                                [float(wrapped_target(float(nt))) / wrapped_t for nt in row_times]
+                            )
+                scenario_node_captures.append({
+                    "trade_id": trade_id,
+                    "curve_role": curve_role,
+                    "eval_times": _numpy(local["t_np"]).tolist(),
+                    "node_times": _numpy(local["node_times"]).tolist(),
+                    "node_tenors": _numpy(local["tenor_grid"]).tolist(),
+                    "interpolation_tenors": _numpy(local["interpolation_grid"]).tolist(),
+                    "node_dfs": _path_slice(local["node_dfs"]),
+                    "model_state_x": _path_slice(local["x"]),
+                    "model_H": _numpy(model.H(t_np)).tolist(),
+                    "model_zeta": _numpy(model.zeta(t_np)).tolist(),
+                    "base_discount_at_nodes": _numpy(local["p_nodes_0"]).tolist(),
+                    "base_discount_at_eval": _path_slice(local["p_t"]),
+                    "raw_target_base_ratios": raw_target_base_ratios,
+                    "converted_target_base_ratios": converted_target_base_ratios,
+                })
+            except Exception as exc:
+                scenario_node_captures.append({"trace_error": f"{type(exc).__name__}: {exc}"})
+            return trace
+        if frame.f_code is torch_code and frame.f_lineno in torch_capture_lines:
+            local = frame.f_locals
+            try:
+                caller = frame.f_back
+                if caller is None or caller.f_code.co_name != "_price_trade_irs_paths":
+                    return trace
+                caller_local = caller.f_locals
+                spec = caller_local["spec"]
+                trade_id = str(spec.trade.trade_id)
+                if trade_id not in allowed_trades:
+                    return trace
+                ctx = caller_local["ctx"]
+                inputs = ctx.inputs
+                pricer = caller_local["self"]
+                snapshot = ctx.snapshot
+                p = int(path_index)
+                eval_times = _numpy(local["eval_times_np"])
+                def path_slice(name):
+                    value = local.get(name)
+                    if value is None:
+                        return None
+                    array = _numpy(value)
+                    return array[..., p].tolist() if array.ndim >= 2 and array.shape[-1] > p else array.tolist()
+
+                def path_slice_from(value):
+                    array = _numpy(value)
+                    return array[..., p].tolist() if array.ndim >= 2 and array.shape[-1] > p else array.tolist()
+
+                shared_fx = getattr(ctx, "shared_fx_sim", None)
+                fx_paths = {}
+                if shared_fx is not None:
+                    for key, values in shared_fx.sim.get("s", {}).items():
+                        fx_paths[str(key)] = path_slice_from(values)
+
+                ref_times = getattr(inputs, "curve_reference_times", None)
+                if ref_times is None:
+                    ref_times = inputs.times
+                legs = local.get("legs", {})
+                torch_captures.append({
+                    "trade_id": trade_id,
+                    "path_index": p,
+                    "eval_times": eval_times.tolist(),
+                    "observation_times": _numpy(inputs.observation_times).tolist(),
+                    "observation_closeout_times": _numpy(inputs.observation_closeout_times).tolist(),
+                    "observation_dates": [str(x) for x in inputs.observation_dates],
+                    "curve_reference_times": _numpy(ref_times).tolist(),
+                    "curve_reference_dates": [_as_date(pricer, snapshot, float(t)) for t in _numpy(ref_times)],
+                    "evaluation_dates": [_as_date(pricer, snapshot, float(t)) for t in eval_times],
+                    "model_state_x": path_slice("x"),
+                    "floating_forward": path_slice("fwd"),
+                    "forward_df_start": path_slice("p_ts_f"),
+                    "forward_df_end": path_slice("p_te_f"),
+                    "discount_df_payment": path_slice("p_tp_d"),
+                    "cashflow_amount": path_slice("amount"),
+                    "live_mask": _numpy(local["live"]).tolist(),
+                    "fixed_mask": _numpy(local["fixed"]).tolist(),
+                    "fixing_times": _numpy(local["fix_t"]).tolist(),
+                    "fixing_dates": [
+                        _as_date(pricer, snapshot, float(t))
+                        for t in _numpy(local["fix_t"])
+                    ],
+                    "start_times": _numpy(local["start"]).tolist(),
+                    "start_dates": [_as_date(pricer, snapshot, float(t)) for t in _numpy(local["start"])],
+                    "end_times": _numpy(local["end"]).tolist(),
+                    "end_dates": [_as_date(pricer, snapshot, float(t)) for t in _numpy(local["end"])],
+                    "pay_times": _numpy(local["pay"]).tolist(),
+                    "pay_dates": [_as_date(pricer, snapshot, float(t)) for t in _numpy(local["pay"])],
+                    "index_accrual": _numpy(local["index_tau"]).tolist(),
+                    "notionals": _numpy(local["notionals"]).tolist(),
+                    "sign": _numpy(local["sign"]).tolist(),
+                    "spread": _numpy(local["spread"]).tolist(),
+                    "gearing": _numpy(local.get("legs", {}).get("float_gearing", [])).tolist(),
+                    "fx_paths": fx_paths,
+                    "scenario_fwd_node_tenors": _numpy(legs.get("scenario_node_tenor_grid", [])).tolist(),
+                    "scenario_fwd_interpolation_node_tenors": _numpy(legs.get("scenario_fwd_interpolation_node_tenors", [])).tolist(),
+                    "scenario_fwd_node_grid": path_slice("scenario_grid"),
+                    "scenario_fwd_query_times": _numpy(legs.get("scenario_fwd_query_times", [])).tolist(),
+                    "scenario_fwd_query_tenors": _numpy(legs.get("scenario_fwd_query_tenors", [])).tolist(),
+                    "fwd_union": _numpy(local.get("fwd_union", [])).tolist(),
+                    "fwd_grid_union": path_slice("fwd_grid_union"),
+                    "discount_union": _numpy(local.get("disc_union", [])).tolist(),
+                    "discount_grid_union": path_slice("disc_grid_union"),
+                })
+            except Exception as exc:
+                torch_captures.append({"trace_error": f"{type(exc).__name__}: {exc}"})
+            return trace
+        if frame.f_code is not pricer_code or frame.f_lineno not in capture_lines:
             return trace
         local = frame.f_locals
         try:
@@ -227,7 +422,7 @@ def _capture_coupon_rows(path_index: int, allowed_trades: set[str], leg_indices:
             rows.append({"trace_error": f"{type(exc).__name__}: {exc}", "line": frame.f_lineno})
         return trace
 
-    return trace, rows
+    return trace, rows, torch_captures, scenario_node_captures
 
 
 def _read_ore_trace(path: Path) -> tuple[list[dict[str, Any]], dict[tuple[str, str, str], dict[str, Any]]]:
@@ -367,6 +562,54 @@ def _compare_traces(
     }
 
 
+def _compare_torch_forward_traces(torch_captures, ore_flows):
+    """Compare matched Torch projected fixings with separate native trace rows."""
+    comparisons = []
+    seen = set()
+    for capture in torch_captures:
+        eval_indices = {str(d): i for i, d in enumerate(capture["evaluation_dates"])}
+        fixing_indices: dict[str, int] = {}
+        for i, value in enumerate(capture.get("fixing_dates", [])):
+            if value:
+                fixing_indices.setdefault(str(value), i)
+        for flow in ore_flows:
+            if flow.get("trade_id") != capture.get("trade_id") or int(flow.get("leg_index", -1)) != 1:
+                continue
+            fixing_date = flow.get("fixing_date")
+            closeout_date = flow.get("closeout_date")
+            native_rate = flow.get("rate")
+            if fixing_date not in fixing_indices or closeout_date not in eval_indices or native_rate is None:
+                continue
+            key = (
+                capture.get("trade_id"), capture.get("path_index"),
+                flow.get("observation_date"), closeout_date, fixing_date,
+            )
+            if key in seen:
+                continue
+            seen.add(key)
+            python_rate = float(
+                capture["floating_forward"][eval_indices[closeout_date]][fixing_indices[fixing_date]]
+            )
+            comparisons.append({
+                "trade_id": capture["trade_id"],
+                "path_index": capture["path_index"],
+                "observation_date": flow.get("observation_date"),
+                "closeout_date": closeout_date,
+                "fixing_date": fixing_date,
+                "python_forward": python_rate,
+                "ore_forward": float(native_rate),
+                "gap_bp": (python_rate - float(native_rate)) * 1.0e4,
+            })
+    gaps = np.asarray([row["gap_bp"] for row in comparisons], dtype=float)
+    return {
+        "matched_forward_rows": len(comparisons),
+        "forward_bias_bp": float(np.mean(gaps)) if gaps.size else None,
+        "forward_rmse_bp": float(np.sqrt(np.mean(gaps * gaps))) if gaps.size else None,
+        "forward_max_abs_gap_bp": float(np.max(np.abs(gaps))) if gaps.size else None,
+        "forward_comparisons": comparisons,
+    }
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("ore_xml", type=Path)
@@ -402,7 +645,9 @@ def main(argv: list[str] | None = None) -> int:
                 if key in leg_indices:
                     raise ValueError(f"multiple {kind} legs for {trade_id} are not supported by this diagnostic")
                 leg_indices[key] = index
-    trace, rows = _capture_coupon_rows(args.path_index, allowed, leg_indices)
+    trace, rows, torch_captures, scenario_node_captures = _capture_coupon_rows(
+        args.path_index, allowed, leg_indices
+    )
     cli_args = [
         str(args.ore_xml.resolve()), "--price", "--xva", "--engine", "python",
         "--paths", str(args.paths), "--seed", str(args.seed), "--xva-mode", "ore",
@@ -416,10 +661,20 @@ def main(argv: list[str] | None = None) -> int:
         sys.settrace(None)
         threading.settrace(None)
     args.trace_output.parent.mkdir(parents=True, exist_ok=True)
-    summary: dict[str, Any] = {"python_rows": rows, "python_row_count": len(rows)}
+    summary: dict[str, Any] = {
+        "python_rows": rows,
+        "python_row_count": len(rows),
+        "torch_captures": torch_captures,
+        "torch_capture_count": len(torch_captures),
+        "scenario_node_captures": scenario_node_captures,
+        "scenario_node_capture_count": len(scenario_node_captures),
+    }
     if args.ore_stderr:
         ore_flows, ore_marks = _read_ore_trace(args.ore_stderr)
         summary["comparison"] = _compare_traces(rows, ore_flows, ore_marks)
+        summary["torch_forward_comparison"] = _compare_torch_forward_traces(
+            torch_captures, ore_flows
+        )
     args.trace_output.write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
     print(f"Wrote {len(rows)} Python coupon trace rows to {args.trace_output}")
     if "comparison" in summary:
@@ -427,6 +682,12 @@ def main(argv: list[str] | None = None) -> int:
         print(
             "Matched coupon rows: {matched_coupon_rows}; max normalized PV gap: {max_abs_normalized_coupon_pv_gap}; "
             "max amount gap: {max_abs_cashflow_amount_gap}; max DF gap: {max_abs_discount_factor_gap}".format(**comp)
+        )
+        print(
+            "Torch matched forward rows: {matched_forward_rows}; bias: {forward_bias_bp} bp; "
+            "RMSE: {forward_rmse_bp} bp; max abs: {forward_max_abs_gap_bp} bp".format(
+                **summary["torch_forward_comparison"]
+            )
         )
     return int(result)
 

@@ -703,6 +703,7 @@ def swap_npv_paths_from_ore_legs_dual_curve_torch(
     times: np.ndarray,
     x_paths,
     *,
+    scenario_fwd_curve: Optional[TorchDiscountCurve] = None,
     realized_float_coupon: Optional[np.ndarray] = None,
     live_float_coupon: Optional[np.ndarray] = None,
     exercise_into_whole_periods: bool = False,
@@ -813,7 +814,7 @@ def swap_npv_paths_from_ore_legs_dual_curve_torch(
                     query_grid = fwd_query_tenors[:, query_idx]
                 scenario_grid = _scenario_curve_discount_grid_torch(
                     model,
-                    fwd_curve,
+                    scenario_fwd_curve or fwd_curve,
                     eval_times_np,
                     x,
                     fwd_union,

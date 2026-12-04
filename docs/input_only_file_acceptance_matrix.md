@@ -166,6 +166,36 @@ The corrected closeout-value RMSE still peaks at `€2.29m` for FX over the full
 grid and `€1.11m`, `€1.08m`, `€0.63m` for Swap_1, Swap_2 and Swap_3. These
 differences remain diagnostic-only; no tolerance was widened.
 
+## Torch GBP forward target-curve correction
+
+The ordinary CLI selects Torch/MPS on this host. Its scenario-node forward
+curve construction had reused the already reconstructed ScenarioSimMarket
+curve as the target curve. ORE instead samples the configured, date-converted
+index curve to form conditional nodes, then rebuilds a separate log-linear
+ScenarioSimMarket curve from those nodes. The Torch path now keeps these two
+representations separate: the reconstructed curve still serves the existing
+t0 calculation, and the configured target curve feeds nonzero-time conditional
+node generation. The NumPy backend is unchanged.
+
+On the fresh active-CSA 128-path seed-42 case, comparing sample 0 by closeout
+date and fixing date against the separately generated ORE trace reduced the
+Swap_1 GBP-LIBOR-6M forward error from the prior Torch trace's 2.998 bp RMSE
+and 12.056 bp maximum to 1.014 bp RMSE and 3.218 bp maximum over 190 matched
+rows. For the 2022-02-07 observation / 2022-02-22 closeout / 2022-03-07
+fixing, the forward gap fell from 12.056 bp to 0.789 bp. This validates the
+curve-base correction for the sampled forward marks, not overall exposure
+parity. Active-CSA aggregate CVA/DVA/FBA/FCA remain `€13,295.85`/`€24,158.01`/
+`€11,856.87`/`-€2,124.94` versus fresh ORE `€12,773.93`/`€22,623.83`/
+`€10,957.74`/`-€2,041.04`; the file-level gate remains closed.
+
+A separate fresh no-CSA 128-path run confirmed both runtime backends still
+execute from raw inputs. Torch/MPS reports CVA/DVA/FBA/FCA of
+`€149,551.97`/`€198,152.50`/`€96,428.85`/`-€23,619.55`; NumPy reports
+`€149,203.23`/`€199,313.05`/`€96,997.88`/`-€23,563.28`; fresh native ORE
+reports `€150,573.80`/`€200,856.98`/`€96,549.20`/`-€23,739.69`. The backend
+differences are reported separately because NumPy does not use the corrected
+Torch scenario-node path. Both remain diagnostic-only against ORE.
+
 ## Swap_3 raw-input valuation trace
 
 The active-CSA 128-path case was rerun through the ordinary Python CLI from a

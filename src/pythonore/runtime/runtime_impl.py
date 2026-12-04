@@ -7095,6 +7095,7 @@ class PythonLgmAdapter:
             dtype=float,
         )
         node_grid = self._scenario_node_tenor_grid(legs, inputs, ctx.snapshot)
+        scenario_fwd_curve = None
         if node_grid is not None:
             pricing_legs["scenario_node_tenor_grid"] = node_grid
             pricing_legs["scenario_discount_node_tenor_grid"] = node_grid
@@ -7128,6 +7129,24 @@ class PythonLgmAdapter:
                 pricing_legs["scenario_disc_interpolation_node_tenors"] = disc_coordinates[0]
                 pricing_legs["scenario_disc_query_times"] = disc_query_times
                 pricing_legs["scenario_disc_query_tenors"] = disc_coordinates[1]
+            # ORE's ModelImpliedYtsFwdFwdCorrected samples the configured target
+            # curve first, then ScenarioSimMarket rebuilds a separate log-linear
+            # curve from those conditional nodes.  Do not use the already
+            # reconstructed simulation curve as the target for that first step.
+            target_fwd = self._resolve_index_curve(
+                inputs, spec.ccy, index_name, simulation=False
+            )
+            target_times = np.unique(np.concatenate((
+                np.asarray(inputs.times, dtype=float),
+                (np.asarray(inputs.times, dtype=float)[:, None]
+                 + np.asarray(node_grid, dtype=float)).reshape(-1),
+            )))
+            target_times = target_times[np.isfinite(target_times) & (target_times >= 0.0)]
+            scenario_fwd_curve = torch_curve_ctor(
+                times=target_times,
+                dfs=np.asarray([float(target_fwd(float(t))) for t in target_times], dtype=float),
+                device=torch_device,
+            )
         vals = torch_pricer(
             model,
             curve_state["disc_curve"],
@@ -7137,6 +7156,7 @@ class PythonLgmAdapter:
                 x_paths,
                 realized_float_coupon=realized_coupon,
                 live_float_coupon=realized_coupon if use_exact_overnight else None,
+                scenario_fwd_curve=scenario_fwd_curve,
                 return_numpy=True,
             )
         return self._convert_path_grid_to_reporting_ccy(

@@ -268,6 +268,66 @@ class TestTorchLGM(unittest.TestCase):
         )
         self.assertGreater(float(np.max(np.abs(actual - direct))), 1.0e-8)
 
+    def test_swap_forward_scenario_nodes_use_separate_target_curve(self):
+        simulation_curve = TorchDiscountCurve(
+            np.array([0.0, 1.0, 2.0], dtype=float),
+            np.array([1.0, 0.97, 0.93], dtype=float),
+        )
+        target_curve = TorchDiscountCurve(
+            np.array([0.0, 1.0, 2.0], dtype=float),
+            np.array([1.0, 0.99, 0.975], dtype=float),
+        )
+        eval_times = np.array([0.0, 0.2], dtype=float)
+        states = torch.tensor([[0.0, 0.0], [-0.002, 0.003]], dtype=torch.float64)
+        node_tenors = np.array([0.25, 0.5, 1.0], dtype=float)
+        legs = {
+            "fixed_pay_time": np.array([], dtype=float),
+            "fixed_amount": np.array([], dtype=float),
+            "float_start_time": np.array([0.3], dtype=float),
+            "float_end_time": np.array([0.6], dtype=float),
+            "float_pay_time": np.array([0.7], dtype=float),
+            "float_accrual": np.array([0.3], dtype=float),
+            "float_index_accrual": np.array([0.3], dtype=float),
+            "float_notional": np.array([1_000_000.0], dtype=float),
+            "float_sign": np.array([1.0], dtype=float),
+            "float_spread": np.array([0.0], dtype=float),
+            "float_coupon": np.array([0.0], dtype=float),
+            "float_fixing_time": np.array([0.3], dtype=float),
+            "scenario_node_tenor_grid": node_tenors,
+        }
+        common = (self.torch_model, simulation_curve, simulation_curve, legs, eval_times, states)
+        actual = swap_npv_paths_from_ore_legs_dual_curve_torch(
+            *common, scenario_fwd_curve=target_curve, return_numpy=False
+        )
+        expected_target_grid = _scenario_curve_discount_grid_torch(
+            self.torch_model, target_curve, eval_times, states, np.array([0.3, 0.6]), node_tenors
+        )
+        expected_simulation_grid = _scenario_curve_discount_grid_torch(
+            self.torch_model, simulation_curve, eval_times, states, np.array([0.3, 0.6]), node_tenors
+        )
+        expected_target_forward = (
+            expected_target_grid[1, 0, :] / expected_target_grid[1, 1, :] - 1.0
+        ) / 0.3
+        expected_simulation_forward = (
+            expected_simulation_grid[1, 0, :] / expected_simulation_grid[1, 1, :] - 1.0
+        ) / 0.3
+        discount_to_pay = discount_bond_paths_torch(
+            self.torch_model,
+            0.2,
+            np.array([0.7]),
+            states[1],
+            simulation_curve.discount(0.2).reshape(1),
+            simulation_curve.discount(0.7).reshape(1),
+        )[0]
+        expected_target_pv = expected_target_forward * 1_000_000.0 * 0.3 * discount_to_pay
+        self.assertTrue(torch.allclose(actual[1], expected_target_pv, atol=1.0e-8, rtol=1.0e-12))
+        self.assertGreater(float(torch.max(torch.abs(expected_target_forward - expected_simulation_forward))), 1.0e-5)
+        without_target = swap_npv_paths_from_ore_legs_dual_curve_torch(
+            *common, return_numpy=False
+        )
+        self.assertTrue(torch.allclose(actual[0], without_target[0], atol=1.0e-10, rtol=1.0e-12))
+        self.assertGreater(float(torch.max(torch.abs(actual[1] - without_target[1]))), 1.0e-3)
+
     def test_torch_swap_npv_uses_explicit_live_coupons_for_averaged_overnight_legs(self):
         disc_curve = TorchDiscountCurve(np.array([0.0, 1.0], dtype=float), np.array([1.0, 0.98], dtype=float))
         fwd_curve = TorchDiscountCurve(np.array([0.0, 1.0], dtype=float), np.array([1.0, 0.99], dtype=float))
