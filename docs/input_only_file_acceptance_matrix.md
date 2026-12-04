@@ -16,6 +16,7 @@ separately and compared after both programs finish.
 | Cap, floor and collar portfolio, `Examples/Exposure/Input/ore_capfloor.xml` | Per-trade `npv.csv` rows; 128-path XVA and exposure diagnostics | Yes; a separate fresh native ORE run from raw inputs | **Pricing accepted narrowly; XVA diagnostic only** | Three unique rows (`cap_01`, `floor_01`, `collar_02`); each USD NPV residual is under `$150` (observed `$67.17`, `$68.66`, `$135.82`). For XVA, CVA/DVA/FBA/FCA signs agree, but numerical and exposure differences below remain; no overall file-level acceptance. |
 | Three swaps plus GBP/USD forward, no active CSA, `Examples/ExposureWithCollateral` with `ActiveCSAFlag=false` | NPV, trade/netting EPE/ENE/PFE, CVA/DVA/FBA/FCA | Yes; separate fresh ORE baseline, 1,024 paths, seed 42, Sobol bridge | **Diagnostic only** | Portfolio NPV differs by `€3,769.79`; trade NPV differences range from `€0.10` to `€7,463.67`. CVA differs `€348.64` (0.23%), DVA `€2,925.21` (1.45%), FBA `€275.25` (0.29%), FCA `€78.01` (0.33%). Maximum trade EPE residuals range from `€16,954` to `€61,570`; max netting EPE residual after as-of is `€55,019`. These are not accepted as report parity. |
 | Same mixed rates/FX portfolio with active CSA and 2W sticky-date MPOR | Process/report date mapping, paired closeout trade marks, exposure/XVA | Yes; fresh separate ORE run, paired 128-path diagnostic | **Diagnostic only; fail-closed** | Python process grid has 308 points (291 valuation dates plus closeout dates), consistent with ORE. On the first future date, after valuation-date numeraire normalization, paired closeout-value RMSE is `€19,933` (Swap_1), `€20,591` (Swap_2), `€75,729` (Swap_3), and `€12,035` (FX forward). Grid alignment is established; mark-level parity is not. |
+| Single USD Swap_3, inactive CSA and active CSA with 2W sticky-date MPOR | Input-only CLI run; paired default and closeout marks; CVA/DVA/FBA/FCA | Yes; 128 Sobol bridge paths, seed 42, native ORE from separate fresh inputs | **Diagnostic only; fail-closed** | Input-only Python XVA CLI runs for one swap. ORE depth-0 overlay changes first-date default RMSE `€55,248` to `€2,310`, but closeout RMSE remains `€75,729`; overlay-on XVA still differs materially. |
 
 The XVA comparator checks the netting-set aggregate by key and reports row
 coverage. ORE writes an aggregate row and one row per trade; Python currently
@@ -329,3 +330,61 @@ tolerances. Cap/floor/collar price rows have a narrow observed price tolerance,
 but XVA decomposition and exposure are not accepted. Mixed rates/FX XVA and
 active-CSA MPOR are diagnostic only. Missing report analytics and the existing
 shared test failures remain open work.
+
+## Single-swap default and closeout mark isolation (128 paths, seed 42)
+
+A clean input-only `Swap_3` case was run twice through the ordinary Python
+`ore.xml` CLI, once with inactive CSA and once with active CSA/2W sticky-date
+MPOR. Each Python input directory contained only copied inputs; no `Output` or
+`ExpectedOutput` directory was present or used. Native ORE was executed
+separately on its own input copy. Both used 128 Sobol Brownian-bridge paths,
+seed 42 and the same 290-date ORE valuation grid. The paired path correlation
+for default marks was 1.0 on the first future dates.
+
+The standalone ORE trade NPV is `€1,682,932.84`; Python's t0 simulation mark
+is `€1,682,933.61`. With ORE's default `cubeNpvOverlay=false`, its AMC cube t0
+mark is `€1,629,089.38`, a `€53,843.46` gap from its own standalone NPV. ORE
+source confirms that `OverlayNPVCube` adds this same depth-0 correction at all
+cube dates, and never changes depth 1. A separate fresh ORE run with
+`cubeNpvOverlay=Y` under the simulation analytic moved t0 to `€1,682,932.84`.
+
+| Paired point | ORE overlay off: Python minus ORE | ORE overlay on: Python minus ORE |
+| --- | ---: | ---: |
+| First future default mark bias | +€55,216.71 | +€1,373.25 |
+| First future default mark RMSE | €55,247.93 | €2,309.70 |
+| Second future default mark bias | +€51,442.56 | -€2,400.90 |
+| Second future default mark RMSE | €51,511.60 | €3,587.79 |
+| First future closeout mark bias | +€75,543.13 | +€75,543.13 |
+| First future closeout mark RMSE | €75,729.42 | €75,729.42 |
+
+The overlay explains most of the early **default** mark gap, but not the
+closeout mark residual. Later default residuals also grow: with overlay on,
+the 2016-06-24 bias/RMSE is `-€14,400.94/€29,570.63`, and the 2017-03-31
+bias/RMSE is `-€77,805.75/€144,079.02`. Thus a constant t0 correction alone
+cannot establish full pathwise parity.
+
+On the active-CSA case, overlay-off ORE reports CVA/DVA/FBA/FCA
+`€7,013.77/€12,680.83/€6,099.89/-€1,118.19`; Python reports
+`€10,511.63/€12,201.33/€5,939.95/-€1,653.13`. The separately rerun overlay-on
+ORE values are `€5,913.41/€15,321.64/€7,347.47/-€946.17`, so overlay does not
+close the XVA differences. The earlier collateral convention correction is
+retained: the margin call uses raw default-date NPV per ORE source even though
+that increases the Python CVA residual. No report tolerance or acceptance gate
+was weakened.
+
+The normal CLI's prior single-trade swap XVA branch fell through to a
+reference-report snapshot and could not run without ORE output. It now routes a
+one-trade swap portfolio through the native input-only portfolio runtime. The
+end-to-end regression confirms the runtime completes with one trade, reports
+`ore_output_artifacts_used_by_runtime=false`, and creates no ORE output tree.
+
+**Remaining blocker:** ORE's exported scenario data has rates, FX and
+numeraire, but not scenario discount curves or coupon-level PVs. The aggregate
+cube cannot distinguish forward-fixing, discounting or leg conversion as the
+source of the later closeout level offset. Do not tune the Python mark to the
+cube. The next discriminating experiment is a temporary ORE diagnostic build
+that exports, for the first paired date/path, the two USD Swap_3 leg NPVs and
+the simulation-market discount factors/fixings used by the AMC calculator; if
+that build is unavailable, reproduce the AMC calculator's state-dependent leg
+valuation with native ORE using its serialized path data, separately from the
+Python process.

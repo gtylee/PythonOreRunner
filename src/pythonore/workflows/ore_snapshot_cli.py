@@ -4600,7 +4600,7 @@ def _portfolio_contains_swap_like_trade(ore_xml: Path) -> bool:
         portfolio_summary = _portfolio_trade_summary(ore_xml)
     except Exception:
         return False
-    if int(portfolio_summary.get("trade_count", 0)) <= 1:
+    if int(portfolio_summary.get("trade_count", 0)) < 1:
         return False
     portfolio_xml = Path(portfolio_summary["portfolio_xml"])
     portfolio_root = ET.parse(portfolio_xml).getroot()
@@ -9428,6 +9428,8 @@ def _run_case(
         )
         input_only_rates_candidate = (
             engine != "ore"
+            and not modes.xva
+            and not modes.sensi
             and not configured_npv.exists()
             and not available_reference_npv
             and _is_input_only_eur_swap_candidate(ore_xml, portfolio_xml)

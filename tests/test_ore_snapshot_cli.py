@@ -2168,6 +2168,46 @@ class TestOreSnapshotCli(unittest.TestCase):
             self.assertEqual(payload["trade_id"], "swap_01")
             self.assertIn("py_cva", payload["xva"])
 
+    def test_single_swap_python_xva_uses_input_only_portfolio_runtime(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            case_root = root / "Examples" / "Legacy" / "Example_6"
+            input_dir = case_root / "Input"
+            shutil.copytree(PORTFOLIO_SWAP_CASE_XML.parent, input_dir)
+            shutil.copytree(TOOLS_DIR / "Examples" / "Input", root / "Examples" / "Input")
+
+            portfolio_path = input_dir / "portfolio_4.xml"
+            portfolio = ET.parse(portfolio_path)
+            portfolio_root = portfolio.getroot()
+            for trade in list(portfolio_root.findall("./Trade")):
+                if trade.get("id") != "swap_01":
+                    portfolio_root.remove(trade)
+            portfolio.write(portfolio_path, encoding="utf-8", xml_declaration=True)
+            ore_xml = input_dir / "ore_portfolio_4.xml"
+
+            rc = ore_snapshot_cli.main(
+                [
+                    str(ore_xml),
+                    "--xva",
+                    "--engine",
+                    "python",
+                    "--paths",
+                    "8",
+                    "--output-root",
+                    str(root / "artifacts"),
+                ]
+            )
+
+            self.assertIn(rc, (0, 1))
+            payload = json.loads(
+                (root / "artifacts" / "Example_6" / "summary.json").read_text(encoding="utf-8")
+            )
+            self.assertEqual(payload["diagnostics"]["engine"], "python-lgm-portfolio")
+            self.assertEqual(payload["diagnostics"]["portfolio_trade_count"], 1)
+            self.assertFalse(payload["diagnostics"]["ore_output_artifacts_used_by_runtime"])
+            self.assertFalse((case_root / "Output").exists())
+            self.assertIn("py_cva", payload["xva"])
+
     def test_capfloor_portfolio_price_reports_net_portfolio_value(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
