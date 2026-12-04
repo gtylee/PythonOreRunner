@@ -1418,6 +1418,9 @@ class PythonLgmAdapter:
         xva_deflated_by_ns: Dict[str, bool] = {}
         npv_cube_payload: Dict[str, Dict[str, object]] = {}
         exposure_profiles_by_trade: Dict[str, Dict[str, object]] = {}
+        trade_default_npv_paths: Dict[str, np.ndarray] = {}
+        trade_allocation_default_npv_paths: Dict[str, np.ndarray] = {}
+        trade_closeout_npv_paths: Dict[str, np.ndarray] = {}
         reporter.start("native pricing", len(native_trade_specs))
         irs_curve_cache: Dict[tuple[str, str], Dict[str, object]] = {}
         torch_curve_cache: Dict[tuple[str, str], object] = {}
@@ -1611,6 +1614,12 @@ class PythonLgmAdapter:
             else:
                 vals_xva_obs = vals_xva[obs_closeout_idx, :]
             self._fail_on_trade_nan(spec, vals_xva_obs)
+            trade_default_npv_paths[spec.trade.trade_id] = vals_xva_val
+            # ORE Marginal allocation uses CubeInterpretation::getDefaultNpv,
+            # which reads the raw default-date cube depth. Keep that measure
+            # separate from the numeraire-deflated paths used for XVA profiles.
+            trade_allocation_default_npv_paths[spec.trade.trade_id] = vals[obs_idx, :]
+            trade_closeout_npv_paths[spec.trade.trade_id] = vals_xva_obs
             profile = build_ore_exposure_profile_from_paths(
                 spec.trade.trade_id,
                 obs_dates,
@@ -1778,6 +1787,9 @@ class PythonLgmAdapter:
             exposure_profiles_by_trade_precomputed=exposure_profiles_by_trade,
             ns_valuation_paths_precomputed=ns_valuation_paths,
             ns_closeout_paths_precomputed=ns_closeout_paths,
+            trade_default_npv_paths_precomputed=trade_default_npv_paths,
+            trade_allocation_default_npv_paths_precomputed=trade_allocation_default_npv_paths,
+            trade_closeout_npv_paths_precomputed=trade_closeout_npv_paths,
             xva_deflated_by_ns_precomputed=xva_deflated_by_ns,
             fallback=fallback_result,
             fallback_trades=fallback_trades,
@@ -8277,6 +8289,9 @@ class PythonLgmAdapter:
         exposure_profiles_by_trade_precomputed: Dict[str, Dict[str, object]] | None = None,
         ns_valuation_paths_precomputed: Dict[str, np.ndarray] | None = None,
         ns_closeout_paths_precomputed: Dict[str, np.ndarray] | None = None,
+        trade_default_npv_paths_precomputed: Dict[str, np.ndarray] | None = None,
+        trade_allocation_default_npv_paths_precomputed: Dict[str, np.ndarray] | None = None,
+        trade_closeout_npv_paths_precomputed: Dict[str, np.ndarray] | None = None,
         xva_deflated_by_ns_precomputed: Dict[str, bool] | None = None,
         amc_lsmc_train_x_paths: np.ndarray | None = None,
         amc_lsmc_train_shared_fx_sim: _SharedFxSimulation | None = None,
@@ -8291,6 +8306,11 @@ class PythonLgmAdapter:
         obs_df_vec = df_vec[obs_idx]
         ns_valuation_paths: Dict[str, np.ndarray] = dict(ns_valuation_paths_precomputed or {})
         ns_closeout_paths: Dict[str, np.ndarray] = dict(ns_closeout_paths_precomputed or {})
+        trade_default_npv_paths: Dict[str, np.ndarray] = dict(trade_default_npv_paths_precomputed or {})
+        trade_allocation_default_npv_paths: Dict[str, np.ndarray] = dict(
+            trade_allocation_default_npv_paths_precomputed or {}
+        )
+        trade_closeout_npv_paths: Dict[str, np.ndarray] = dict(trade_closeout_npv_paths_precomputed or {})
         xva_deflated_by_ns: Dict[str, bool] = dict(xva_deflated_by_ns_precomputed or {})
         pv_total = float(pv_total_precomputed or 0.0)
         npv_cube_payload: Dict[str, Dict[str, object]] = dict(npv_cube_payload_precomputed or {})
@@ -8347,6 +8367,9 @@ class PythonLgmAdapter:
                     )
                 else:
                     v_xva_obs = v_xva[obs_closeout_idx, :]
+                trade_default_npv_paths[spec.trade.trade_id] = v_xva_val
+                trade_allocation_default_npv_paths[spec.trade.trade_id] = v[obs_idx, :]
+                trade_closeout_npv_paths[spec.trade.trade_id] = v_xva_obs
                 trade_profile = build_ore_exposure_profile_from_paths(
                     spec.trade.trade_id,
                     obs_dates,
@@ -8482,6 +8505,7 @@ class PythonLgmAdapter:
         ene_by_ns_paths: Dict[str, np.ndarray] = {}
         valuation_epe_by_ns_paths: Dict[str, np.ndarray] = {}
         valuation_ene_by_ns_paths: Dict[str, np.ndarray] = {}
+        collateral_paths_by_ns: Dict[str, np.ndarray] = {}
         for ns, valuation_paths in ns_valuation_paths.items():
             closeout_paths = ns_closeout_paths[ns]
             collateral_paths = _estimate_vm_collateral_paths(
@@ -8492,6 +8516,7 @@ class PythonLgmAdapter:
                 shared_fx_sim=shared_fx_sim,
                 converter=self._convert_path_grid_to_reporting_ccy,
             )
+            collateral_paths_by_ns[ns] = collateral_paths
             valuation_paths_net = valuation_paths - collateral_paths
             closeout_paths_net = closeout_paths - collateral_paths
             # The time-zero row in ORE exposure reports always uses today's
@@ -8561,6 +8586,74 @@ class PythonLgmAdapter:
             funding_names_configured
             and (obs_funding_borrow_df is not None or obs_funding_lend_df is not None)
         )
+        xva_allocation_method = (
+            str(runtime_xva.exposure_allocation_method or "None").strip()
+            if runtime_xva is not None
+            else str(config_params.get("xva.allocationMethod", "None")).strip()
+        ) or "None"
+        marginal_allocation_limit = (
+            float(runtime_xva.marginal_allocation_limit)
+            if runtime_xva is not None
+            else float(config_params.get("xva.marginalAllocationLimit", 1.0))
+        )
+        exposure_profiles_use_closeout = str(
+            config_params.get("xva.exposureProfilesUseCloseOutValues", "N")
+        ).strip().upper() in {"Y", "YES", "TRUE", "1"}
+        if xva_allocation_method.lower() not in {"none", "marginal"}:
+            raise EngineRunError(
+                "Python XVA report supports allocationMethod None or Marginal; "
+                f"received {xva_allocation_method!r}"
+            )
+        if (
+            xva_allocation_method.lower() == "marginal"
+            and inputs.mpor.enabled
+            and not inputs.mpor.sticky
+        ):
+            raise EngineRunError(
+                "Python Marginal XVA allocation currently supports sticky-date MPOR or no MPOR; "
+                "actual-date MPOR cashflow allocation is unsupported"
+            )
+        trade_xva_by_id: Dict[str, Dict[str, float]] = {}
+        allocated_xva_by_id: Dict[str, Dict[str, float]] = {}
+
+        def _trade_xva_metrics(
+            epe_values: np.ndarray,
+            ene_values: np.ndarray,
+            cpty_survival: np.ndarray,
+            own_survival: np.ndarray,
+            counterparty: str,
+        ) -> Dict[str, float]:
+            cpty_lgd = 1.0 - float(inputs.recovery_rates.get(counterparty, 0.4))
+            own_lgd = 1.0 - float(inputs.recovery_rates.get(own_name, 0.4))
+            cva = float(np.sum(epe_values[1:] * np.maximum(cpty_survival[:-1] - cpty_survival[1:], 0.0) * cpty_lgd))
+            dva = (
+                float(np.sum(ene_values[1:] * np.maximum(own_survival[:-1] - own_survival[1:], 0.0) * own_lgd))
+                if "DVA" in metric_set or dva_configured
+                else 0.0
+            )
+            result = {"CVA": cva, "DVA": dva, "FBA": 0.0, "FCA": 0.0,
+                      "FBAexOwnSP": 0.0, "FCAexOwnSP": 0.0,
+                      "FBAexAllSP": 0.0, "FCAexAllSP": 0.0}
+            if obs_funding_borrow_df is not None and obs_funding_ois_df is not None:
+                dcf_borrow = (
+                    obs_funding_borrow_df[:-1] / obs_funding_borrow_df[1:]
+                    - obs_funding_ois_df[:-1] / obs_funding_ois_df[1:]
+                )
+                epe_interval = epe_values[1:]
+                result["FCA"] = float(np.sum(cpty_survival[:-1] * own_survival[:-1] * epe_interval * dcf_borrow))
+                result["FCAexOwnSP"] = float(np.sum(cpty_survival[:-1] * epe_interval * dcf_borrow))
+                result["FCAexAllSP"] = float(np.sum(epe_interval * dcf_borrow))
+            if obs_funding_lend_df is not None and obs_funding_ois_df is not None:
+                dcf_lend = (
+                    obs_funding_lend_df[:-1] / obs_funding_lend_df[1:]
+                    - obs_funding_ois_df[:-1] / obs_funding_ois_df[1:]
+                )
+                ene_interval = ene_values[1:]
+                result["FBA"] = float(np.sum(cpty_survival[:-1] * own_survival[:-1] * ene_interval * dcf_lend))
+                result["FBAexOwnSP"] = float(np.sum(cpty_survival[:-1] * ene_interval * dcf_lend))
+                result["FBAexAllSP"] = float(np.sum(ene_interval * dcf_lend))
+            return result
+
         for ns, epe_vec in epe_by_ns_paths.items():
             ene_vec = ene_by_ns_paths.get(ns, np.zeros_like(epe_vec))
             cpty = _counterparty_for_netting(snapshot, ns)
@@ -8642,6 +8735,87 @@ class PythonLgmAdapter:
                 # (its EAB convention), independently of the simulated VM.
                 "t0_npv": float(np.mean(ns_valuation_paths[ns][0, :])),
             }
+
+            trade_specs_in_ns = [
+                spec for spec in inputs.trade_specs if spec.trade.netting_set == ns
+            ]
+            trade_default_by_id = {
+                spec.trade.trade_id: trade_allocation_default_npv_paths[spec.trade.trade_id]
+                for spec in trade_specs_in_ns
+                if spec.trade.trade_id in trade_allocation_default_npv_paths
+            }
+            allocated_profiles: Dict[str, Tuple[np.ndarray, np.ndarray]] = {
+                trade_id: (np.zeros_like(epe_vec), np.zeros_like(ene_vec))
+                for trade_id in trade_default_by_id
+            }
+            if xva_allocation_method.lower() == "marginal" and trade_default_by_id:
+                ns_config = snapshot.netting.netting_sets.get(ns)
+                calc_type = (
+                    str(runtime_xva.collateral_calculation_type or "Symmetric").upper()
+                    if runtime_xva is not None
+                    else str(config_params.get("xva.calculationType", "Symmetric")).upper()
+                )
+                use_closeout_data = bool(
+                    ((ns_config is not None and ns_config.active_csa) or exposure_profiles_use_closeout)
+                    and calc_type == "NOLAG"
+                )
+                netting_data = ns_closeout_paths[ns] if use_closeout_data else ns_valuation_paths[ns]
+                collateral_data = collateral_paths_by_ns.get(ns, np.zeros_like(netting_data))
+                allocated_profiles = marginal_allocate_trade_exposure_profiles(
+                    netting_data,
+                    collateral_data,
+                    trade_default_by_id,
+                    marginal_allocation_limit,
+                )
+
+            for spec in trade_specs_in_ns:
+                trade_id = spec.trade.trade_id
+                default_paths = trade_default_npv_paths.get(trade_id)
+                closeout_trade_paths = trade_closeout_npv_paths.get(trade_id)
+                if default_paths is None or closeout_trade_paths is None:
+                    continue
+                selected_paths = closeout_trade_paths if exposure_profiles_use_closeout else default_paths
+                trade_epe = np.mean(np.maximum(selected_paths, 0.0), axis=1)
+                trade_ene = np.mean(np.maximum(-selected_paths, 0.0), axis=1)
+                trade_cpty = _counterparty_for_netting(snapshot, ns)
+                trade_cpty_curve = inputs.survival_curves.get(trade_cpty)
+                if trade_cpty_curve is not None:
+                    trade_q_c = np.asarray([trade_cpty_curve(float(t)) for t in obs_times], dtype=float)
+                else:
+                    trade_q_c = self._irs_utils.survival_probability_from_hazard(
+                        obs_times,
+                        inputs.hazard_times.get(trade_cpty, np.array([1.0, 5.0])),
+                        inputs.hazard_rates.get(trade_cpty, np.array([0.02, 0.02])),
+                    )
+                trade_xva = _trade_xva_metrics(trade_epe, trade_ene, trade_q_c, own_q, trade_cpty)
+                profile_for_basel = build_ore_exposure_profile_from_paths(
+                    trade_id,
+                    obs_dates,
+                    obs_times.tolist(),
+                    selected_paths,
+                    selected_paths,
+                    discount_factors=obs_df_vec.tolist(),
+                    closeout_times=obs_times.tolist(),
+                    pfe_quantile=pfe_quantile,
+                    asof_date=inputs.asof,
+                )
+                trade_xva["BaselEPE"] = one_year_profile_value(
+                    profile_for_basel, "time_weighted_basel_epe", asof_date=inputs.asof
+                )
+                trade_xva["BaselEEPE"] = one_year_profile_value(
+                    profile_for_basel, "time_weighted_basel_eepe", asof_date=inputs.asof
+                )
+                trade_xva_by_id[trade_id] = trade_xva
+                allocated_epe, allocated_ene = allocated_profiles.get(
+                    trade_id, (np.zeros_like(epe_vec), np.zeros_like(ene_vec))
+                )
+                allocated_xva = _trade_xva_metrics(
+                    allocated_epe, allocated_ene, trade_q_c, own_q, trade_cpty
+                )
+                allocated_xva_by_id[trade_id] = {
+                    "AllocatedCVA": allocated_xva["CVA"],
+                    "AllocatedDVA": allocated_xva["DVA"],
+                }
             exposure_cube_payload[ns] = {
                 "times": obs_times.tolist(),
                 "closeout_times": obs_closeout_times.tolist(),
@@ -8711,6 +8885,8 @@ class PythonLgmAdapter:
                 xva_by_metric[k] = xva_by_metric.get(k, 0.0) + float(v)
             reports.update(fallback.reports)
             cubes.update(fallback.cubes)
+            trade_xva_by_id.update(dict(fallback.metadata.get("xva_by_trade", {})))
+            allocated_xva_by_id.update(dict(fallback.metadata.get("allocated_xva_by_trade", {})))
 
         total_notional = sum(lgm_inputs._trade_notional(t) for t in snapshot.portfolio.trades) or 1.0
         py_notional = sum(lgm_inputs._trade_notional(s.trade) for s in inputs.trade_specs if s.trade.trade_id in npv_by_trade)
@@ -8764,6 +8940,9 @@ class PythonLgmAdapter:
             "mpor_mode": "sticky",
             "mpor_source": inputs.mpor.source,
             "xva_by_netting_set": xva_by_netting_set,
+            "xva_by_trade": trade_xva_by_id,
+            "allocated_xva_by_trade": allocated_xva_by_id,
+            "xva_allocation_method": xva_allocation_method,
         }
         cmsspread_trades = [
             spec.trade.trade_id
@@ -9541,6 +9720,63 @@ def _counterparty_for_netting(snapshot: XVASnapshot, netting_set: str) -> str:
         if t.netting_set == netting_set:
             return t.counterparty
     return netting_set
+
+
+def marginal_allocate_trade_exposure_profiles(
+    netting_path_values: np.ndarray,
+    collateral_balance_paths: np.ndarray,
+    trade_default_npv_paths: Mapping[str, np.ndarray],
+    marginal_allocation_limit: float,
+) -> Dict[str, Tuple[np.ndarray, np.ndarray]]:
+    """Apply ORE's pathwise Marginal allocation and average EPE/ENE by date.
+
+    ORE allocates the collateral-adjusted netting exposure using default-date
+    trade NPVs. A zero collateral balance uses trade NPV directly; a netting
+    value within the configured limit splits exposure equally by trade count.
+    The returned arrays are (allocated EPE, allocated ENE), each indexed by
+    observation date.
+    """
+    netting = np.asarray(netting_path_values, dtype=float)
+    collateral = np.asarray(collateral_balance_paths, dtype=float)
+    limit = float(marginal_allocation_limit)
+    if netting.ndim != 2 or collateral.shape != netting.shape:
+        raise ValueError("netting and collateral paths must share (dates, paths) shape")
+    if not np.isfinite(limit) or limit <= 0.0:
+        raise ValueError("marginal allocation limit must be finite and positive")
+    if not trade_default_npv_paths:
+        raise ValueError("marginal allocation requires at least one trade")
+    trades = {
+        str(trade_id): np.asarray(values, dtype=float)
+        for trade_id, values in trade_default_npv_paths.items()
+    }
+    if any(values.shape != netting.shape for values in trades.values()):
+        raise ValueError("trade default NPV paths must match netting path shape")
+    if not np.all(np.isfinite(netting)) or not np.all(np.isfinite(collateral)):
+        raise ValueError("netting and collateral paths must be finite")
+    if any(not np.all(np.isfinite(values)) for values in trades.values()):
+        raise ValueError("trade default NPV paths must be finite")
+
+    exposure = netting - collateral
+    zero_balance = collateral == 0.0
+    small_netting = np.abs(netting) <= limit
+    allocated: Dict[str, Tuple[np.ndarray, np.ndarray]] = {}
+    trade_count = len(trades)
+    for trade_id, trade_npv in trades.items():
+        amount = np.empty_like(netting)
+        amount[zero_balance] = trade_npv[zero_balance]
+        equal_split = ~zero_balance & small_netting
+        amount[equal_split] = exposure[equal_split] / trade_count
+        proportional = ~zero_balance & ~small_netting
+        amount[proportional] = (
+            exposure[proportional] * trade_npv[proportional] / netting[proportional]
+        )
+        epe_paths = np.where(exposure > 0.0, amount, 0.0)
+        ene_paths = np.where(exposure > 0.0, 0.0, -amount)
+        allocated[trade_id] = (
+            np.mean(epe_paths, axis=1),
+            np.mean(ene_paths, axis=1),
+        )
+    return allocated
 
 
 def _estimate_vm_collateral_paths(

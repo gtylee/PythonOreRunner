@@ -2961,6 +2961,25 @@ class TestOreSnapshotCli(unittest.TestCase):
                             "t0_npv": 123.0,
                         }
                     },
+                    "python_xva_by_trade": {
+                        "T1": {
+                            "CVA": 0.75,
+                            "DVA": 1.25,
+                            "FBA": 2.0,
+                            "FCA": 2.5,
+                            "FBAexOwnSP": 1.5,
+                            "FCAexOwnSP": 2.0,
+                            "FBAexAllSP": 1.0,
+                            "FCAexAllSP": 1.5,
+                            "BaselEPE": 15.0,
+                            "BaselEEPE": 12.0,
+                        }
+                    },
+                    "python_allocated_xva_by_trade": {
+                        "T1": {"AllocatedCVA": 0.5, "AllocatedDVA": 0.8}
+                    },
+                    "python_xva_allocation_method": "Marginal",
+                    "portfolio_trade_ids_by_netting_set": {"CPTY_A": ["T1"]},
                     "python_exposure_profiles_by_netting_set": {
                         "CPTY_A": {
                             "dates": ["2020-01-01", "2021-01-01"],
@@ -2994,6 +3013,12 @@ class TestOreSnapshotCli(unittest.TestCase):
             self.assertEqual(xva_rows[0]["FCAexOwnSP"], "3.50")
             self.assertEqual(xva_rows[0]["FBAexAllSP"], "2.00")
             self.assertEqual(xva_rows[0]["FCAexAllSP"], "3.00")
+            self.assertEqual(len(xva_rows), 2)
+            self.assertEqual(xva_rows[0]["AllocationMethod"], "Marginal")
+            self.assertEqual(xva_rows[1]["#TradeId"], "T1")
+            self.assertEqual(xva_rows[1]["AllocationMethod"], "Marginal")
+            self.assertEqual(xva_rows[1]["AllocatedCVA"], "0.50")
+            self.assertEqual(xva_rows[1]["CVA"], "0.75")
 
     def test_profile_builder_uses_ore_quantile_and_discounted_basel_fields(self):
         profile = ore_snapshot_cli._build_ore_style_exposure_profile(

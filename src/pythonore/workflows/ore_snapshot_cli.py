@@ -6915,6 +6915,9 @@ def _compute_portfolio_xva_case(
         "python_trade_exposure_profiles": per_trade_exposure_profiles,
         "python_exposure_profiles_by_netting_set": netting_profiles,
         "python_xva_by_netting_set": dict(result.metadata.get("xva_by_netting_set", {})),
+        "python_xva_by_trade": dict(result.metadata.get("xva_by_trade", {})),
+        "python_allocated_xva_by_trade": dict(result.metadata.get("allocated_xva_by_trade", {})),
+        "python_xva_allocation_method": str(result.metadata.get("xva_allocation_method", "None")),
         "parity_not_compared": npv_csv is None or xva_csv is None,
         "ore_output_artifacts_used_by_runtime": False,
         "portfolio_trade_ids_by_netting_set": portfolio_summary.get("trade_ids_by_netting_set", {}),
@@ -8289,6 +8292,9 @@ def _write_ore_compatible_reports(case_out_dir: Path, case_summary: dict[str, An
             "TheirKVACVA", "CollateralFloor", "AllocatedCVA", "AllocatedDVA", "AllocationMethod",
             "BaselEPE", "BaselEEPE",
         ]
+        allocation_method = str(
+            (case_summary.get("diagnostics") or {}).get("python_xva_allocation_method", "None")
+        )
         agg_row = [
             "",
             netting_set_id,
@@ -8299,7 +8305,7 @@ def _write_ore_compatible_reports(case_out_dir: Path, case_summary: dict[str, An
             "0.00", "0.00", "0.00", "0.00", "0.00", "0.00", "0.00", "0.00", "0.00", "0.00", "0.00",
             f"{xva.get('py_cva', 0.0):.2f}",
             f"{xva.get('py_dva', 0.0):.2f}",
-            "None",
+            allocation_method,
             f"{_one_year_profile_value(netting_profile, 'time_weighted_basel_epe') or xva.get('py_basel_epe', 0.0):.2f}",
             f"{_one_year_profile_value(netting_profile, 'time_weighted_basel_eepe') or xva.get('py_basel_eepe', 0.0):.2f}",
         ]
@@ -8319,6 +8325,15 @@ def _write_ore_compatible_reports(case_out_dir: Path, case_summary: dict[str, An
         ]
         xva_by_netting_set = dict(
             (case_summary.get("diagnostics") or {}).get("python_xva_by_netting_set") or {}
+        )
+        xva_by_trade = dict(
+            (case_summary.get("diagnostics") or {}).get("python_xva_by_trade") or {}
+        )
+        allocated_xva_by_trade = dict(
+            (case_summary.get("diagnostics") or {}).get("python_allocated_xva_by_trade") or {}
+        )
+        trade_ids_by_netting_set = dict(
+            (case_summary.get("diagnostics") or {}).get("portfolio_trade_ids_by_netting_set") or {}
         )
         with open(case_out_dir / "xva.csv", "w", encoding="utf-8", newline="") as handle:
             writer = csv.writer(handle)
@@ -8343,10 +8358,32 @@ def _write_ore_compatible_reports(case_out_dir: Path, case_summary: dict[str, An
                         "0.00", "0.00", "0.00", "0.00", "0.00", "0.00", "0.00",
                         f"{float(values.get('CVA', 0.0)):.2f}",
                         f"{float(values.get('DVA', 0.0)):.2f}",
-                        "None",
+                        allocation_method,
                         f"{_one_year_profile_value(profile, 'time_weighted_basel_epe') or 0.0:.2f}",
                         f"{_one_year_profile_value(profile, 'time_weighted_basel_eepe') or 0.0:.2f}",
                     ])
+                    for trade_id in trade_ids_by_netting_set.get(ns_id, []):
+                        trade_values = xva_by_trade.get(str(trade_id))
+                        if not isinstance(trade_values, dict):
+                            continue
+                        allocated_values = allocated_xva_by_trade.get(str(trade_id), {})
+                        writer.writerow([
+                            str(trade_id), ns_id,
+                            f"{float(trade_values.get('CVA', 0.0)):.2f}",
+                            f"{float(trade_values.get('DVA', 0.0)):.2f}",
+                            f"{float(trade_values.get('FBA', 0.0)):.2f}",
+                            f"{float(trade_values.get('FCA', 0.0)):.2f}",
+                            f"{float(trade_values.get('FBAexOwnSP', 0.0)):.2f}",
+                            f"{float(trade_values.get('FCAexOwnSP', 0.0)):.2f}",
+                            f"{float(trade_values.get('FBAexAllSP', 0.0)):.2f}",
+                            f"{float(trade_values.get('FCAexAllSP', 0.0)):.2f}",
+                            "#N/A", "#N/A", "#N/A", "#N/A", "#N/A", "#N/A", "#N/A",
+                            f"{float(allocated_values.get('AllocatedCVA', 0.0)):.2f}",
+                            f"{float(allocated_values.get('AllocatedDVA', 0.0)):.2f}",
+                            allocation_method,
+                            f"{float(trade_values.get('BaselEPE', 0.0)):.2f}",
+                            f"{float(trade_values.get('BaselEEPE', 0.0)):.2f}",
+                        ])
             else:
                 writer.writerow(agg_row)
                 writer.writerow(trade_row)

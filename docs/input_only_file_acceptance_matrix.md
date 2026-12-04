@@ -231,9 +231,25 @@ construction. The focused strict-fit regression separately verifies that the
 USD3M curve cannot fall back to the generic bootstrap when QuantLib fitting is
 unavailable.
 
-The comparator reports Python's one netting-set XVA row versus ORE's five rows
-(aggregate plus four allocated trade rows). It compares the blank-TradeId ORE
-aggregate row and lists the four missing Python trade keys explicitly.
+The fresh 128-path run now writes five Python XVA rows with the same 22-column
+schema as ORE: one netting-set aggregate plus all four trade IDs. The comparator
+matches rows by `(NettingSetId, TradeId)`, so repeated trade IDs in different
+netting sets remain distinct. Python's allocation method is `Marginal` on both
+aggregate and trade rows. Its allocation inputs follow ORE's
+`NettedExposureCalculator`: raw default-date trade cube NPVs are kept separate
+from the numeraire-adjusted netting closeout data, and the zero-balance,
+near-zero-netting and proportional branches are applied pathwise.
+
+This establishes report coverage and source-level formula correspondence, not
+numerical allocation parity. For this case, Python/ORE trade `AllocatedCVA`
+values are GBPUSD `€208.61/€769.49`, Swap_1 `-€10,943.85/€16,981.82`, Swap_2
+`€16,471.26/-€19,081.75`, and Swap_3 `€6,918.28/€21,776.84`. Trade allocated
+row sums are Python/ORE `€12,654.30/€20,446.40` for AllocatedCVA and
+`€31,007.03/€22,550.30` for AllocatedDVA; they need not equal aggregate XVA
+because ORE's zero-balance branch assigns default trade NPVs individually.
+The large per-trade residuals remain material, consistent with the documented
+pathwise closeout level offsets. Allocation and broader active-CSA acceptance
+therefore remain diagnostic and fail closed.
 
 ## Reproduction commands
 

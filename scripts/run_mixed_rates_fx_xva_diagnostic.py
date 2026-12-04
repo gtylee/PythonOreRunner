@@ -227,6 +227,72 @@ def _ore_xva_allocation_method(ore_output: Path) -> str | None:
     return value.strip() if value and value.strip() else "None"
 
 
+def _compare_trade_xva_rows(
+    python_rows: list[dict[str, str]], ore_rows: list[dict[str, str]]
+) -> dict[str, Any]:
+    fields = (
+        "CVA", "DVA", "FBA", "FCA", "FBAexOwnSP", "FCAexOwnSP",
+        "FBAexAllSP", "FCAexAllSP", "AllocatedCVA", "AllocatedDVA",
+        "BaselEPE", "BaselEEPE",
+    )
+
+    def _key(row: dict[str, str]) -> tuple[str, str]:
+        return (
+            str(row.get("NettingSetId") or "").strip(),
+            str(row.get("#TradeId") or row.get("TradeId") or "").strip(),
+        )
+
+    py_by_key = {_key(row): row for row in python_rows if _key(row)[1]}
+    ore_by_key = {_key(row): row for row in ore_rows if _key(row)[1]}
+    common = sorted(set(py_by_key) & set(ore_by_key))
+    comparisons = {}
+    for ns_id, trade_id in common:
+        py_row = py_by_key[(ns_id, trade_id)]
+        ore_row = ore_by_key[(ns_id, trade_id)]
+        comparisons[f"{ns_id}/{trade_id}"] = {
+            field: {
+                "python": _number(py_row, field),
+                "ore": _number(ore_row, field),
+                "absolute_difference": _absolute_difference(
+                    _number(py_row, field), _number(ore_row, field)
+                ),
+            }
+            for field in fields
+        }
+
+    def _allocation_sums(rows: list[dict[str, str]]) -> dict[str, dict[str, Any]]:
+        out: dict[str, dict[str, Any]] = {}
+        netting_sets = sorted({key[0] for key in map(_key, rows) if key[0]})
+        for ns_id in netting_sets:
+            aggregate = next((r for r in rows if _key(r) == (ns_id, "")), None)
+            trade_rows = [r for r in rows if _key(r)[0] == ns_id and _key(r)[1]]
+            if aggregate is None:
+                continue
+            out[ns_id] = {}
+            for field in ("AllocatedCVA", "AllocatedDVA"):
+                total = sum(float(_number(r, field) or 0.0) for r in trade_rows)
+                aggregate_value = _number(aggregate, field)
+                out[ns_id][field] = {
+                    "trade_row_sum": total,
+                    "aggregate_row": aggregate_value,
+                    "difference": (
+                        None if aggregate_value is None else total - aggregate_value
+                    ),
+                }
+        return out
+
+    return {
+        "common_trade_row_count": len(common),
+        "python_only_trade_keys": sorted(set(py_by_key) - set(ore_by_key)),
+        "ore_only_trade_keys": sorted(set(ore_by_key) - set(py_by_key)),
+        "by_trade": comparisons,
+        "allocation_row_sums": {
+            "python": _allocation_sums(python_rows),
+            "ore": _allocation_sums(ore_rows),
+        },
+    }
+
+
 def _build_diagnostic(python_artifacts: Path, ore_output: Path) -> dict[str, Any]:
     py_npv_path = python_artifacts / "npv.csv"
     ore_npv_path = ore_output / "npv.csv"
@@ -323,6 +389,7 @@ def _build_diagnostic(python_artifacts: Path, ore_output: Path) -> dict[str, Any
                 "AllocatedCVA/AllocatedDVA from allocated exposure profiles",
             ],
             "python_trade_rows_present": any(trade_id for _, trade_id in py_xva_keys),
+            "trade_row_comparison": _compare_trade_xva_rows(py_xva_rows, ore_xva_rows),
             "aggregate_fields": {
                 field: {
                     "python": _number(py_xva_total, field),
