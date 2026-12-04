@@ -8372,19 +8372,23 @@ class PythonLgmAdapter:
             lgd = 1.0 - float(inputs.recovery_rates.get(cpty, 0.4))
             lgd_own = 1.0 - float(inputs.recovery_rates.get(own_name, 0.4))
             ns_cva = float(np.sum(discount_weight * epe_vec * dpd_c * lgd))
-            ns_dva = float(np.sum(discount_weight * ene_vec * dpd_b * lgd_own))
+            ns_dva = (
+                float(np.sum(discount_weight * ene_vec * dpd_b * lgd_own))
+                if "DVA" in metric_set
+                else 0.0
+            )
             cva_total += ns_cva
             dva_total += ns_dva
             ns_fba = 0.0
             ns_fca = 0.0
             dt = np.diff(obs_times, prepend=0.0)
-            if obs_funding_borrow_df is not None and obs_funding_lend_df is not None:
+            if "FVA" in metric_set and obs_funding_borrow_df is not None and obs_funding_lend_df is not None:
                 surv_joint = q_c[:-1] * own_q[:-1]
                 dcf_borrow = obs_funding_borrow_df[:-1] / obs_funding_borrow_df[1:] - obs_funding_ois_df[:-1] / obs_funding_ois_df[1:]
                 dcf_lend = obs_funding_lend_df[:-1] / obs_funding_lend_df[1:] - obs_funding_ois_df[:-1] / obs_funding_ois_df[1:]
                 ns_fca = float(np.sum(surv_joint * epe_vec[1:] * dcf_borrow))
                 ns_fba = float(np.sum(surv_joint * ene_vec[1:] * dcf_lend))
-            else:
+            elif "FVA" in metric_set:
                 # Exposures are already in the base numeraire, so the spread-only
                 # approximation must not apply a second discount factor.
                 ns_fba = float(np.sum(ene_vec * dt * lend_spread))
@@ -8393,7 +8397,7 @@ class PythonLgmAdapter:
             fca_total += ns_fca
             # Use a liability-side IM funding proxy with negative sign to align
             # with ORE report convention direction.
-            ns_mva = float(-np.sum(ene_vec * dt * 0.00012))
+            ns_mva = float(-np.sum(ene_vec * dt * 0.00012)) if "MVA" in metric_set else 0.0
             mva_total += ns_mva
             xva_by_netting_set[ns] = {
                 "CVA": ns_cva, "DVA": ns_dva, "FBA": ns_fba,

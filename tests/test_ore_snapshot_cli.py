@@ -75,6 +75,13 @@ def _clone_example3_case(tmp_root: Path) -> Path:
     return case_root / "Input" / "ore.xml"
 
 
+def _clone_clean_capfloor_case(tmp_root: Path) -> Path:
+    case_root = tmp_root / "Examples" / "Exposure"
+    shutil.copytree(TOOLS_DIR / "Examples" / "Exposure" / "Input", case_root / "Input")
+    shutil.copytree(TOOLS_DIR / "Examples" / "Input", tmp_root / "Examples" / "Input")
+    return case_root / "Input" / "ore_capfloor.xml"
+
+
 def _clone_basis_case_with_simulation(tmp_root: Path, case_name: str) -> Path:
     case_root = tmp_root / "Examples" / "Generated" / case_name
     shutil.copytree(TOOLS_DIR / "Examples" / "Generated" / case_name, case_root)
@@ -4172,6 +4179,95 @@ class TestOreSnapshotCli(unittest.TestCase):
         self.assertEqual([row["#TradeId"] for row in rows], ["T1", "T2"])
         self.assertEqual([float(row["NPV(Base)"]) for row in rows], [5.0, 7.0])
         self.assertEqual([float(row["Notional"]) for row in rows], [100.0, 120.0])
+
+    def test_portfolio_capfloor_price_dispatches_each_trade_and_writes_unique_npv_rows(self):
+        portfolio = ore_snapshot_cli._portfolio_trade_summary(CAPFLOOR_CASE_XML)
+        expected_ids = [row["trade_id"] for row in portfolio["trade_rows"]]
+        dispatched_ids = []
+
+        def build_payload(_ore_xml, *, use_reference_artifacts=False, trade_id_override=None):
+            _ = use_reference_artifacts
+            trade_id = str(trade_id_override or "")
+            dispatched_ids.append(trade_id)
+            trade = next(row for row in portfolio["trade_rows"] if row["trade_id"] == trade_id)
+            return {
+                "trade_id": trade_id,
+                "trade_type": "CapFloor",
+                "counterparty": trade["counterparty"],
+                "netting_set_id": trade["netting_set_id"],
+                "maturity_date": "2026-01-01",
+                "maturity_time": 1.0,
+                "ore_t0_npv": None,
+                "discount_column": "USD",
+                "forward_column": "USD-LIBOR-3M",
+                "currency": "USD",
+                "capfloor_defs": [object()],
+                "model": object(),
+                "p0_disc": object(),
+                "p0_fwd": object(),
+                "reference_output_dirs": [],
+                "using_expected_output": False,
+            }
+
+        with patch("py_ore_tools.ore_snapshot_cli._build_capfloor_pricing_payload", side_effect=build_payload), patch(
+            "py_ore_tools.ore_snapshot_cli.capfloor_npv", return_value=np.asarray([1.0])
+        ):
+            summary = ore_snapshot_cli._compute_portfolio_price_case(
+                CAPFLOOR_CASE_XML,
+                anchor_t0_npv=False,
+                use_reference_artifacts=False,
+                portfolio_summary=portfolio,
+            )
+
+        self.assertEqual(dispatched_ids, expected_ids)
+        self.assertEqual([row["trade_id"] for row in summary["portfolio_trade_rows"]], expected_ids)
+        self.assertEqual(len({row["trade_id"] for row in summary["portfolio_trade_rows"]}), len(expected_ids))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ore_snapshot_cli._write_ore_compatible_reports(Path(tmp), summary)
+            with open(Path(tmp) / "npv.csv", newline="", encoding="utf-8") as handle:
+                npv_rows = list(csv.DictReader(handle))
+        written_ids = [row["#TradeId"] for row in npv_rows]
+        self.assertEqual(written_ids, expected_ids)
+        self.assertEqual(len(set(written_ids)), len(expected_ids))
+
+    def test_clean_room_capfloor_cli_prices_all_trades_without_reference_outputs(self):
+        ore_values = {
+            "cap_01": -33040.494949,
+            "floor_01": 17982.499506,
+            "collar_02": 15057.995443,
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ore_xml = _clone_clean_capfloor_case(root)
+            self.assertFalse((ore_xml.parents[1] / "Output").exists())
+            self.assertFalse((ore_xml.parents[1] / "ExpectedOutput").exists())
+            output_root = root / "python-output"
+            rc = ore_snapshot_cli.main(
+                [
+                    str(ore_xml), "--price", "--engine", "python",
+                    "--output-root", str(output_root),
+                ]
+            )
+            self.assertEqual(rc, 0)
+            summary_files = list(output_root.rglob("summary.json"))
+            self.assertEqual(len(summary_files), 1)
+            summary = json.loads(summary_files[0].read_text(encoding="utf-8"))
+            self.assertFalse(summary["diagnostics"].get("reference_output_dirs"))
+            self.assertFalse(summary["diagnostics"].get("using_expected_output", False))
+            npv_files = list(output_root.rglob("npv.csv"))
+            self.assertEqual(len(npv_files), 1)
+            with npv_files[0].open(newline="", encoding="utf-8") as handle:
+                rows = list(csv.DictReader(handle))
+
+        self.assertEqual([row["#TradeId"] for row in rows], list(ore_values))
+        self.assertEqual(len({row["#TradeId"] for row in rows}), 3)
+        for row in rows:
+            trade_id = row["#TradeId"]
+            with self.subTest(trade_id=trade_id):
+                self.assertEqual(row["NpvCurrency"], "USD")
+                self.assertEqual(row["BaseCurrency"], "EUR")
+                self.assertLess(abs(float(row["NPV"])-ore_values[trade_id]), 150.0)
 
     def test_bond_price_only_case_uses_python_dispatch(self):
         with tempfile.TemporaryDirectory() as tmp:

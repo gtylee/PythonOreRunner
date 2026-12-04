@@ -14,6 +14,7 @@ import sys
 import tempfile
 import threading
 import time
+from types import SimpleNamespace
 import xml.etree.ElementTree as ET
 from collections import Counter
 from contextlib import redirect_stdout
@@ -756,7 +757,11 @@ def _build_minimal_pricing_payload(
                 "pricing_mode": f"python_inflation_{curve_type.lower()}_capfloor",
                 **_inflation_model_diagnostics(ore_xml, index_name),
             }
-        return _build_capfloor_pricing_payload(ore_xml, use_reference_artifacts=use_reference_artifacts)
+        return _build_capfloor_pricing_payload(
+            ore_xml,
+            use_reference_artifacts=use_reference_artifacts,
+            trade_id_override=trade_id,
+        )
     if trade_type == "Swap" and _is_inflation_swap_trade(ore_xml):
         ore_xml_path2, asof_date2, market_data_path2, _, _ = ore_snapshot_mod._resolve_ore_run_files(ore_xml)
         trade = next((t for t in portfolio_root.findall("./Trade") if (t.attrib.get("id", "") or "").strip() == trade_id), None)
@@ -1527,7 +1532,7 @@ def _build_equity_pricing_payload(ore_xml: Path, *, use_reference_artifacts: boo
         raise ValueError(f"trade '{trade_id}' not found in {portfolio_xml}")
     trade_type = (trade.findtext("./TradeType") or "").strip()
     quotes = _parse_market_quotes(market_data_path, asof_date)
-    npv_csv = _find_reference_npv_file(ore_xml, trade_id=trade_id)
+    npv_csv = _find_reference_npv_file(ore_xml, trade_id=trade_id) if use_reference_artifacts else None
     if npv_csv is None:
         raise FileNotFoundError(f"pricing reference not found for trade '{trade_id}'")
     npv_details = ore_snapshot_mod._load_ore_npv_details(npv_csv, trade_id=trade_id)
@@ -2583,7 +2588,7 @@ def _build_fx_option_pricing_payload(ore_xml: Path, *, use_reference_artifacts: 
         raise ValueError(
             f"todaysmarket.xml is missing discounting curve mappings for FX pair {bought_ccy}/{sold_ccy} under config '{pricing_config_id}'"
         )
-    npv_csv = _find_reference_npv_file(ore_xml, trade_id=trade_id)
+    npv_csv = _find_reference_npv_file(ore_xml, trade_id=trade_id) if use_reference_artifacts else None
     curves_csv = _find_reference_output_file(ore_xml, "curves.csv") if use_reference_artifacts else None
     if curves_csv is not None:
         curve_dates = ore_snapshot_mod._load_ore_discount_pairs_by_columns_with_day_counter(
@@ -3405,7 +3410,12 @@ def _first_trade_id_from_portfolio(portfolio_xml: Path) -> str:
     return ore_snapshot_mod._get_first_trade_id(root)
 
 
-def _build_capfloor_pricing_payload(ore_xml: Path, *, use_reference_artifacts: bool = False) -> dict[str, Any]:
+def _build_capfloor_pricing_payload(
+    ore_xml: Path,
+    *,
+    use_reference_artifacts: bool = False,
+    trade_id_override: str | None = None,
+) -> dict[str, Any]:
     ore_xml_path = ore_xml.resolve()
     ore_root = ET.parse(ore_xml_path).getroot()
     setup_params = {n.attrib.get("name", ""): (n.text or "").strip() for n in ore_root.findall("./Setup/Parameter")}
@@ -3423,7 +3433,7 @@ def _build_capfloor_pricing_payload(ore_xml: Path, *, use_reference_artifacts: b
     todaysmarket_xml = (input_dir / setup_params.get("marketConfigFile", "../../Input/todaysmarket.xml")).resolve()
     portfolio_xml = (input_dir / setup_params.get("portfolioFile", "portfolio.xml")).resolve()
     portfolio_root = ET.parse(portfolio_xml).getroot()
-    trade_id = ore_snapshot_mod._get_first_trade_id(portfolio_root)
+    trade_id = str(trade_id_override or ore_snapshot_mod._get_first_trade_id(portfolio_root)).strip()
     trade = next((t for t in portfolio_root.findall("./Trade") if (t.attrib.get("id", "") or "").strip() == trade_id), None)
     if trade is None or (trade.findtext("./TradeType") or "").strip() != "CapFloor":
         raise ValueError(f"Unsupported cap/floor trade in {portfolio_xml}")
@@ -3438,7 +3448,7 @@ def _build_capfloor_pricing_payload(ore_xml: Path, *, use_reference_artifacts: b
     tm_root = ET.parse(todaysmarket_xml).getroot()
     discount_column = ore_snapshot_mod._resolve_discount_column(tm_root, pricing_config_id, ccy)
     forward_column = _resolve_forward_column_from_index(tm_root, pricing_config_id, float_index)
-    npv_csv = _find_reference_npv_file(ore_xml, trade_id=trade_id)
+    npv_csv = _find_reference_npv_file(ore_xml, trade_id=trade_id) if use_reference_artifacts else None
     flows_csv = _find_reference_output_file(ore_xml, "flows.csv") if use_reference_artifacts else None
     curves_csv = _find_reference_output_file(ore_xml, "curves.csv") if use_reference_artifacts else None
     report_ccy = (
@@ -3515,6 +3525,10 @@ def _build_capfloor_pricing_payload(ore_xml: Path, *, use_reference_artifacts: b
             asof_date=asof_date,
             option_bias=option_bias,
         )
+    input_only_market_t0_npv = _input_only_capfloor_market_t0_npv(
+        ore_xml,
+        trade_id=trade_id,
+    ) if not use_reference_artifacts else None
     fx_to_report = _load_fx_conversion_to_report(tm_root, market_data_path, asof_date, pricing_config_id, ccy, report_ccy)
     npv_details = ore_snapshot_mod._load_ore_npv_details(npv_csv, trade_id=trade_id) if npv_csv is not None else None
     return {
@@ -3531,6 +3545,7 @@ def _build_capfloor_pricing_payload(ore_xml: Path, *, use_reference_artifacts: b
         "p0_disc": p0_disc,
         "p0_fwd": p0_fwd,
         "capfloor_defs": defs,
+        "input_only_market_t0_npv": input_only_market_t0_npv,
         "currency": ccy,
         "report_ccy": report_ccy,
         "fx_to_report": float(fx_to_report),
@@ -3545,6 +3560,47 @@ def _build_capfloor_pricing_payload(ore_xml: Path, *, use_reference_artifacts: b
             if p is not None
         ),
     }
+
+
+def _input_only_capfloor_market_t0_npv(ore_xml: Path, *, trade_id: str) -> float | None:
+    """Price a cap/floor trade from XML and raw quotes through the native runtime."""
+    from pythonore.mapping.mapper import map_snapshot
+    from pythonore.runtime.runtime import PythonLgmAdapter
+    from pythonore.runtime.lgm.products.capfloor_market import market_capfloor_t0_value
+
+    ore_root = ET.parse(ore_xml).getroot()
+    setup = {n.attrib.get("name", ""): (n.text or "").strip() for n in ore_root.findall("./Setup/Parameter")}
+    run_dir = ore_xml.resolve().parent.parent
+    input_dir = (run_dir / setup.get("inputPath", "Input")).resolve()
+    snapshot = XVALoader.from_files(str(input_dir), ore_file=ore_xml.name)
+    params = {
+        **snapshot.config.params,
+        "python.curve_fit_mode": "ore_fit",
+        "python.strict_ore_inputs": "Y",
+        "python.use_ore_output_curves": "N",
+        "python.use_ore_output_lgm_params": "N",
+        "python.lgm_param_source": "python",
+    }
+    snapshot = replace(snapshot, config=replace(snapshot.config, params=params))
+    adapter = PythonLgmAdapter(fallback_to_swig=False)
+    adapter._ensure_py_lgm_imports()
+    inputs = adapter._extract_inputs(snapshot, map_snapshot(snapshot))
+    spec = next((item for item in inputs.trade_specs if item.trade.trade_id == trade_id), None)
+    if spec is None or not isinstance(spec.sticky_state, dict):
+        return None
+    ctx = SimpleNamespace(snapshot=snapshot, inputs=inputs)
+    state = spec.sticky_state
+    definitions = state.get("definitions") or (state.get("definition"),)
+    values: list[float] = []
+    for definition in definitions:
+        if definition is None:
+            continue
+        component_spec = replace(spec, sticky_state={**state, "definition": definition})
+        value = market_capfloor_t0_value(adapter, component_spec, ctx)
+        if value is None or not math.isfinite(float(value)):
+            return None
+        values.append(float(value))
+    return float(sum(values)) if values else None
 
 
 def _resolve_case_output_dir(ore_xml: Path) -> Path:
@@ -5095,24 +5151,33 @@ def _compute_price_only_case(
             },
         }
     if payload.get("trade_type") == "CapFloor":
-        py_t0_npv = 0.0
-        for capfloor_def in payload["capfloor_defs"]:
-            py_t0_npv += float(
-                capfloor_npv(
-                    payload["model"],
-                    payload["p0_disc"],
-                    payload["p0_fwd"],
-                    capfloor_def,
-                    0.0,
-                    np.array([0.0], dtype=float),
-                )[0]
+        py_local_npv = payload.get("input_only_market_t0_npv")
+        if py_local_npv is None:
+            py_local_npv = sum(
+                float(
+                    capfloor_npv(
+                        payload["model"],
+                        payload["p0_disc"],
+                        payload["p0_fwd"],
+                        capfloor_def,
+                        0.0,
+                        np.array([0.0], dtype=float),
+                    )[0]
+                )
+                for capfloor_def in payload["capfloor_defs"]
             )
+        py_local_npv = float(py_local_npv)
+        py_t0_npv = py_local_npv * float(payload.get("fx_to_report", 1.0))
         pricing = {
             "py_t0_npv": py_t0_npv,
+            "py_local_npv": py_local_npv,
+            "py_base_npv": py_t0_npv,
             "trade_type": "CapFloor",
             "discount_column": payload["discount_column"],
             "forward_column": payload["forward_column"],
-            "report_ccy": payload.get("currency"),
+            "currency": payload.get("currency"),
+            "report_ccy": payload.get("report_ccy"),
+            "base_currency": payload.get("report_ccy"),
         }
         diagnostics = {
             "engine": "python_price_only",
@@ -8091,7 +8156,12 @@ def _write_ore_compatible_reports(case_out_dir: Path, case_summary: dict[str, An
         if portfolio_trade_rows:
             for trade_row in portfolio_trade_rows:
                 trade_pricing = dict(trade_row.get("pricing") or {})
-                npv_value = float(trade_pricing.get("py_t0_npv", trade_pricing.get("ore_t0_npv", 0.0)))
+                npv_value = float(
+                    trade_pricing.get("py_local_npv", trade_pricing.get("py_t0_npv", trade_pricing.get("ore_t0_npv", 0.0)))
+                )
+                npv_base_value = float(
+                    trade_pricing.get("py_base_npv", trade_pricing.get("py_t0_npv", npv_value))
+                )
                 notional = float(trade_row.get("notional") or 0.0)
                 notional_ccy = str(trade_row.get("notional_currency") or report_ctx["notional_ccy"] or report_ctx["report_ccy"])
                 npv_rows.append(
@@ -8101,9 +8171,9 @@ def _write_ore_compatible_reports(case_out_dir: Path, case_summary: dict[str, An
                         str(trade_row.get("maturity_date", "")),
                         _fmt_float(float(trade_row.get("maturity_time") or 0.0)),
                         _fmt_float(npv_value),
-                        str(trade_pricing.get("report_ccy") or report_ctx["report_ccy"]),
-                        _fmt_float(npv_value),
-                        str(trade_pricing.get("report_ccy") or report_ctx["base_currency"]),
+                        str(trade_pricing.get("currency") or trade_pricing.get("report_ccy") or report_ctx["report_ccy"]),
+                        _fmt_float(npv_base_value),
+                        str(trade_pricing.get("base_currency") or trade_pricing.get("report_ccy") or report_ctx["base_currency"]),
                         _fmt_float(notional, digits=2),
                         notional_ccy,
                         _fmt_float(notional, digits=2),
@@ -8112,7 +8182,10 @@ def _write_ore_compatible_reports(case_out_dir: Path, case_summary: dict[str, An
                     ]
                 )
         else:
-            npv_value = float(pricing.get("py_t0_npv", pricing.get("ore_t0_npv", 0.0)))
+            npv_value = float(
+                pricing.get("py_local_npv", pricing.get("py_t0_npv", pricing.get("ore_t0_npv", 0.0)))
+            )
+            npv_base_value = float(pricing.get("py_base_npv", pricing.get("py_t0_npv", npv_value)))
             npv_rows.append(
                 [
                     entity_id,
@@ -8120,9 +8193,9 @@ def _write_ore_compatible_reports(case_out_dir: Path, case_summary: dict[str, An
                     maturity_date,
                     _fmt_float(maturity_time),
                     _fmt_float(npv_value),
-                    str(pricing.get("report_ccy") or report_ctx["report_ccy"]),
-                    _fmt_float(float(pricing.get("py_base_npv", npv_value))),
-                    str(pricing.get("base_currency") or report_ctx["base_currency"]),
+                    str(pricing.get("currency") or pricing.get("report_ccy") or report_ctx["report_ccy"]),
+                    _fmt_float(npv_base_value),
+                    str(pricing.get("base_currency") or pricing.get("report_ccy") or report_ctx["base_currency"]),
                     _fmt_float(float(pricing.get("notional", report_ctx["total_notional"])), digits=2),
                     str(pricing.get("notional_currency") or report_ctx["notional_ccy"]),
                     _fmt_float(float(pricing.get("notional_base", report_ctx["total_notional"])), digits=2),

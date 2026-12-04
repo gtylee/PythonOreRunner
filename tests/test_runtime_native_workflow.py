@@ -2017,6 +2017,12 @@ def test_input_only_capfloor_loads_named_forward_curve_from_active_market_config
     assert result.metadata["coverage"]["unsupported"] == []
     assert result.metadata["input_provenance"]["market"] == "ore_quote_fit"
     assert "CVA" in result.xva_by_metric
+    # The ORE fixture requests CVA only. Other report columns must remain zero
+    # instead of exposing internally available but unrequested calculations.
+    for values in result.metadata["xva_by_netting_set"].values():
+        assert values["DVA"] == 0.0
+        assert values["FBA"] == 0.0
+        assert values["FCA"] == 0.0
 
     inputs = adapter._extract_inputs(snapshot, mapped)
     # Today's Market maps CPTY_B onto the CPTY_A default curve. The raw
