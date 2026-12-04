@@ -27,12 +27,20 @@ ORE report sensitivities are scoped to each example's configured factors and con
 
 `pythonore.benchmarks.aad_native_compare.compare_factor_rows` matches signed values by factor, supports an explicit factor-name map, fails on missing or duplicate factors, and reports absolute and relative errors plus sign agreement. Export AAD and native risk rows independently, normalize both to the same units (for example, signed currency change per +1 bp), then compare them. Do not compare a quote bump with a curve-node AAD row unless the chain rule and bucket convention are explicitly aligned.
 
-The command-line harness `scripts/compare/compare_aad_native_rows.py` accepts an AAD CSV with `factor,value,method` columns (`method` must be `aad`) and ORE's standard `sensitivity.csv`. Use `--trade-id` to select one ORE trade and `--factor-map` when the factor labels differ. Example:
+The command-line harness has two steps. `scripts/compare/export_case_sensitivity.py` runs the Python case sensitivity API and writes `factor,value,method`, preserving `aad` versus `python-bump`; `scripts/compare/compare_aad_native_rows.py` compares AAD-only rows with ORE's standard `sensitivity.csv`. Use `--trade-id` to select one ORE trade and `--factor-map` when the factor labels differ. Example:
 
 ```bash
 PYTHONPATH=src python3 scripts/compare/compare_aad_native_rows.py \
   --aad-csv aad_rows.csv --ore-csv /path/to/fresh/Output/sensitivity.csv \
   --trade-id SWAP_EUR --factor-map factor_map.json
+```
+
+Generate `aad_rows.csv` from the corresponding Python case with:
+
+```bash
+PYTHONPATH=src python3 scripts/compare/export_case_sensitivity.py \
+  --ore-xml /path/to/fresh/Input/ore.xml --trade-id SWAP_EUR \
+  --metric NPV --method aad --output aad_rows.csv
 ```
 
 Focused tests: `PYTHONPATH=src python3 -m unittest discover -s tests -p 'test_aad_native_compare.py' -v`.
