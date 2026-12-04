@@ -6927,7 +6927,8 @@ def _compute_portfolio_xva_case(
             trade_id: {
                 key: payload[key]
                 for key in (
-                    "npv_paths", "closeout_npv_paths", "sticky_closeout_npv_paths",
+                    "npv_paths", "npv_xva_paths", "closeout_npv_paths", "closeout_npv_xva_paths",
+                    "sticky_closeout_npv_paths",
                     "dates", "closeout_dates",
                 )
                 if key in payload

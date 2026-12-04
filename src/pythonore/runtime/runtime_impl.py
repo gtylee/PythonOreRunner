@@ -1415,6 +1415,7 @@ class PythonLgmAdapter:
         pricing_npv_by_trade: Dict[str, float] = {}
         ns_valuation_paths: Dict[str, np.ndarray] = {}
         ns_closeout_paths: Dict[str, np.ndarray] = {}
+        ns_collateral_input_paths: Dict[str, np.ndarray] = {}
         xva_deflated_by_ns: Dict[str, bool] = {}
         npv_cube_payload: Dict[str, Dict[str, object]] = {}
         exposure_profiles_by_trade: Dict[str, Dict[str, object]] = {}
@@ -1603,16 +1604,31 @@ class PythonLgmAdapter:
                     )
                 vals_xva = vals / base_numeraire_paths
             vals_xva_val = vals_xva[obs_idx, :]
+            if base_numeraire_paths is None:
+                base_numeraire_paths = np.stack(
+                    [
+                        np.asarray(
+                            model.numeraire_lgm(float(t), x_paths[i, :], df_base), dtype=float
+                        )
+                        for i, t in enumerate(inputs.times)
+                    ],
+                    axis=0,
+                )
             if spec.kind == "FXForward":
-                vals_xva_obs = self._fx_forward_closeout_paths(
+                closeout_npv_raw = self._fx_forward_closeout_paths(
                     spec.trade,
-                    vals_xva,
+                    vals,
                     inputs.times,
                     inputs.observation_times,
                     inputs.observation_closeout_times,
                 )
             else:
-                vals_xva_obs = vals_xva[obs_closeout_idx, :]
+                closeout_npv_raw = vals[obs_closeout_idx, :]
+            # ORE CubeInterpretation::getCloseOutNpv divides the closeout-date
+            # cube mark by the numeraire at the valuation/default date.
+            vals_xva_obs = normalize_ore_closeout_paths(
+                closeout_npv_raw, base_numeraire_paths[obs_idx, :]
+            )
             self._fail_on_trade_nan(spec, vals_xva_obs)
             trade_default_npv_paths[spec.trade.trade_id] = vals_xva_val
             # ORE Marginal allocation uses CubeInterpretation::getDefaultNpv,
@@ -1693,11 +1709,16 @@ class PythonLgmAdapter:
                     )
                     sticky_values, _ = self._price_trade_paths(spec, sticky_ctx)
                     if sticky_values is not None:
-                        cube_payload["sticky_closeout_npv_paths"] = sticky_values[obs_idx, :].tolist()
+                        cube_payload["sticky_closeout_npv_paths"] = normalize_ore_closeout_paths(
+                            sticky_values[obs_idx, :], base_numeraire_paths[obs_idx, :]
+                        ).tolist()
             npv_cube_payload[spec.trade.trade_id] = cube_payload
             ns = spec.trade.netting_set
             ns_valuation_paths[ns] = ns_valuation_paths.get(ns, np.zeros_like(vals_xva_val)) + vals_xva_val
             ns_closeout_paths[ns] = ns_closeout_paths.get(ns, np.zeros_like(vals_xva_obs)) + vals_xva_obs
+            ns_collateral_input_paths[ns] = ns_collateral_input_paths.get(
+                ns, np.zeros_like(vals[obs_idx, :])
+            ) + vals[obs_idx, :]
             # Every path added to this netting set is now in the common base
             # numeraire, including products that do not have a product-specific
             # deflator.
@@ -1787,6 +1808,7 @@ class PythonLgmAdapter:
             exposure_profiles_by_trade_precomputed=exposure_profiles_by_trade,
             ns_valuation_paths_precomputed=ns_valuation_paths,
             ns_closeout_paths_precomputed=ns_closeout_paths,
+            ns_collateral_input_paths_precomputed=ns_collateral_input_paths,
             trade_default_npv_paths_precomputed=trade_default_npv_paths,
             trade_allocation_default_npv_paths_precomputed=trade_allocation_default_npv_paths,
             trade_closeout_npv_paths_precomputed=trade_closeout_npv_paths,
@@ -8289,6 +8311,7 @@ class PythonLgmAdapter:
         exposure_profiles_by_trade_precomputed: Dict[str, Dict[str, object]] | None = None,
         ns_valuation_paths_precomputed: Dict[str, np.ndarray] | None = None,
         ns_closeout_paths_precomputed: Dict[str, np.ndarray] | None = None,
+        ns_collateral_input_paths_precomputed: Dict[str, np.ndarray] | None = None,
         trade_default_npv_paths_precomputed: Dict[str, np.ndarray] | None = None,
         trade_allocation_default_npv_paths_precomputed: Dict[str, np.ndarray] | None = None,
         trade_closeout_npv_paths_precomputed: Dict[str, np.ndarray] | None = None,
@@ -8306,6 +8329,7 @@ class PythonLgmAdapter:
         obs_df_vec = df_vec[obs_idx]
         ns_valuation_paths: Dict[str, np.ndarray] = dict(ns_valuation_paths_precomputed or {})
         ns_closeout_paths: Dict[str, np.ndarray] = dict(ns_closeout_paths_precomputed or {})
+        ns_collateral_input_paths: Dict[str, np.ndarray] = dict(ns_collateral_input_paths_precomputed or {})
         trade_default_npv_paths: Dict[str, np.ndarray] = dict(trade_default_npv_paths_precomputed or {})
         trade_allocation_default_npv_paths: Dict[str, np.ndarray] = dict(
             trade_allocation_default_npv_paths_precomputed or {}
@@ -8358,15 +8382,18 @@ class PythonLgmAdapter:
                 ns = spec.trade.netting_set
                 v_xva_val = v_xva[obs_idx, :]
                 if spec.kind == "FXForward":
-                    v_xva_obs = self._fx_forward_closeout_paths(
+                    closeout_npv_raw = self._fx_forward_closeout_paths(
                         spec.trade,
-                        v_xva,
+                        v,
                         times,
                         obs_times,
                         obs_closeout_times,
                     )
                 else:
-                    v_xva_obs = v_xva[obs_closeout_idx, :]
+                    closeout_npv_raw = v[obs_closeout_idx, :]
+                v_xva_obs = normalize_ore_closeout_paths(
+                    closeout_npv_raw, base_numeraire_paths[obs_idx, :]
+                )
                 trade_default_npv_paths[spec.trade.trade_id] = v_xva_val
                 trade_allocation_default_npv_paths[spec.trade.trade_id] = v[obs_idx, :]
                 trade_closeout_npv_paths[spec.trade.trade_id] = v_xva_obs
@@ -8383,6 +8410,9 @@ class PythonLgmAdapter:
                 )
                 ns_valuation_paths[ns] = ns_valuation_paths.get(ns, np.zeros_like(v_xva_val)) + v_xva_val
                 ns_closeout_paths[ns] = ns_closeout_paths.get(ns, np.zeros_like(v_xva_obs)) + v_xva_obs
+                ns_collateral_input_paths[ns] = ns_collateral_input_paths.get(
+                    ns, np.zeros_like(v[obs_idx, :])
+                ) + v[obs_idx, :]
                 xva_deflated_by_ns[ns] = True
                 exposure_profiles_by_trade[spec.trade.trade_id] = trade_profile
 
@@ -8508,10 +8538,15 @@ class PythonLgmAdapter:
         collateral_paths_by_ns: Dict[str, np.ndarray] = {}
         for ns, valuation_paths in ns_valuation_paths.items():
             closeout_paths = ns_closeout_paths[ns]
+            # ORE builds collateral account paths from the raw default-date
+            # netting-set NPV cube. XVA exposure paths use a numeraire-adjusted
+            # measure, but feeding those deflated marks to margin calls changes
+            # both collateral balances and closeout exposure.
+            collateral_input_paths = ns_collateral_input_paths.get(ns, valuation_paths)
             collateral_paths = _estimate_vm_collateral_paths(
                 snapshot,
                 ns,
-                valuation_paths,
+                collateral_input_paths,
                 inputs=inputs,
                 shared_fx_sim=shared_fx_sim,
                 converter=self._convert_path_grid_to_reporting_ccy,
@@ -9720,6 +9755,22 @@ def _counterparty_for_netting(snapshot: XVASnapshot, netting_set: str) -> str:
         if t.netting_set == netting_set:
             return t.counterparty
     return netting_set
+
+
+def normalize_ore_closeout_paths(
+    raw_closeout_npv_paths: np.ndarray,
+    valuation_date_numeraire_paths: np.ndarray,
+) -> np.ndarray:
+    """Normalize closeout-date marks by ORE's valuation-date numeraire."""
+    raw = np.asarray(raw_closeout_npv_paths, dtype=float)
+    numeraire = np.asarray(valuation_date_numeraire_paths, dtype=float)
+    if raw.ndim != 2 or numeraire.shape != raw.shape:
+        raise ValueError("closeout NPVs and valuation-date numeraires must share (dates, paths) shape")
+    if not np.all(np.isfinite(raw)) or not np.all(np.isfinite(numeraire)):
+        raise ValueError("closeout NPVs and numeraires must be finite")
+    if np.any(numeraire <= 0.0):
+        raise ValueError("valuation-date numeraires must be positive")
+    return raw / numeraire
 
 
 def marginal_allocate_trade_exposure_profiles(

@@ -404,6 +404,9 @@ def _build_diagnostic(python_artifacts: Path, ore_output: Path) -> dict[str, Any
         "netting_set_exposure": _compare_exposure(py_exposure, ore_exposure),
         "trade_exposure": _compare_trade_exposures(python_artifacts, ore_output),
         "paired_path_comparison": _compare_paired_cube_paths(python_artifacts, ore_output),
+        "collateral_numeraire_comparison": _compare_collateral_numeraire_paths(
+            python_artifacts, ore_output
+        ),
     }
     for metric in ("CVA", "DVA", "FBA", "FCA"):
         py_value = result["xva"]["aggregate_fields"][metric]["python"]
@@ -522,7 +525,7 @@ def _compare_paired_cube_paths(python_artifacts: Path, ore_output: Path) -> dict
     for trade_id, payload in sorted(py_payloads.items()):
         dates = list(payload.get("closeout_dates") or [])
         methods = {
-            "closeout_date_value": payload.get("closeout_npv_paths"),
+            "closeout_date_value": payload.get("closeout_npv_xva_paths"),
             "valuation_date_with_closeout_state": payload.get("sticky_closeout_npv_paths"),
         }
         method_results = {}
@@ -556,6 +559,189 @@ def _compare_paired_cube_paths(python_artifacts: Path, ore_output: Path) -> dict
         "closeout_lag": closeout_lag or None,
         "native_closeout_mark_normalization": "rawcube / valuation_date_numeraire" if depth == 1 else "rawcube NPV",
         "trades": comparisons,
+    }
+
+
+def _compare_collateral_numeraire_paths(
+    python_artifacts: Path, ore_output: Path
+) -> dict[str, Any]:
+    """Decompose early sticky-MPOR exposure into marks, numeraire and VM.
+
+    For zero-threshold/zero-MTA EUR collateral, the ORE net cube stores
+    closeout NPV divided by the valuation-date numeraire, less the settled VM
+    balance. ORE's collateral helper builds VM from raw default-date NPVs.
+    """
+    summary = json.loads((python_artifacts / "summary.json").read_text(encoding="utf-8"))
+    payloads = dict(summary.get("diagnostics", {}).get("python_npv_cube_paths", {}))
+    rawcube_path = ore_output / "rawcube.csv"
+    netcube_path = ore_output / "netcube.csv"
+    scenario_path = ore_output / "scenariodata.csv.gz"
+    if not payloads or not all(p.is_file() for p in (rawcube_path, netcube_path, scenario_path)):
+        return {"available": False}
+
+    metadata = []
+    scenario_lines = scenario_path.read_text(encoding="utf-8").splitlines()
+    csv_lines = []
+    for line in scenario_lines:
+        if line.startswith("#date,"):
+            csv_lines.append(line[1:])
+        elif line.startswith("# "):
+            spec = line[2:]
+            if re.match(r"\d+,", spec):
+                metadata.append(spec)
+        elif line and not line.startswith("#"):
+            csv_lines.append(line)
+    numeraire_key = next(
+        (
+            ordinal
+            for ordinal, spec in enumerate(metadata)
+            if spec.split(",", 1)[0].strip() == "2"
+            and not spec.split(",", 1)[1].strip()
+        ),
+        None,
+    )
+    if numeraire_key is None:
+        return {"available": False, "reason": "native numeraire key absent"}
+    scenario_rows = list(csv.DictReader(csv_lines))
+    numeraires = {
+        (int(row["date"]), int(row["sample"])): float(row["value"])
+        for row in scenario_rows
+        if row.get("key") == str(numeraire_key)
+    }
+    raw_values = {
+        (
+            str(row.get("#Id") or row.get("Id") or ""),
+            int(row["DateIndex"]),
+            int(row["Sample"]),
+            int(row["Depth"]),
+        ): float(row["Value"])
+        for row in _read_csv(rawcube_path)[1]
+    }
+    net_values = {
+        (
+            str(row.get("#Id") or row.get("Id") or ""),
+            int(row["DateIndex"]),
+            int(row["Sample"]),
+        ): float(row["Value"])
+        for row in _read_csv(netcube_path)[1]
+    }
+    trade_ids = sorted(payloads)
+    n_paths = min(
+        (len(payloads[trade].get("npv_paths", [[]])[0]) for trade in trade_ids),
+        default=0,
+    )
+    if not n_paths:
+        return {"available": False, "reason": "Python paired cube paths absent"}
+    python_collateral_report = python_artifacts / "exposure_nettingset_CPTY_A.csv"
+    python_report_collateral = {}
+    if python_collateral_report.is_file():
+        _, exposure_rows = _read_csv(python_collateral_report)
+        python_report_collateral = {
+            str(row.get("Date") or ""): _number(row, "ExpectedCollateral")
+            for row in exposure_rows
+        }
+
+    def _stats(python: np.ndarray, native: np.ndarray) -> dict[str, float | None]:
+        diff = python - native
+        corr = (
+            float(np.corrcoef(python, native)[0, 1])
+            if python.size > 1 and np.std(python) > 0.0 and np.std(native) > 0.0
+            else None
+        )
+        return {
+            "mean_bias": float(np.mean(diff)),
+            "rmse": float(np.sqrt(np.mean(diff * diff))),
+            "max_abs_difference": float(np.max(np.abs(diff))),
+            "correlation": corr,
+        }
+
+    date_results = []
+    for date_index in range(1, min(4, len(payloads[trade_ids[0]].get("dates", [])))):
+        date = str(payloads[trade_ids[0]]["dates"][date_index])
+        native_numeraire = np.asarray(
+            [numeraires[(date_index, path)] for path in range(n_paths)], dtype=float
+        )
+        native_default = np.zeros(n_paths, dtype=float)
+        native_closeout = np.zeros(n_paths, dtype=float)
+        python_default = np.zeros(n_paths, dtype=float)
+        python_closeout = np.zeros(n_paths, dtype=float)
+        per_trade_default = {}
+        for trade_id in trade_ids:
+            trade_payload = payloads[trade_id]
+            py_default_trade = np.asarray(trade_payload["npv_paths"][date_index], dtype=float)[:n_paths]
+            native_default_trade = np.asarray(
+                [raw_values[(trade_id, date_index, path + 1, 0)] for path in range(n_paths)],
+                dtype=float,
+            )
+            py_closeout_trade = np.asarray(
+                trade_payload["closeout_npv_xva_paths"][date_index], dtype=float
+            )[:n_paths]
+            native_closeout_trade = np.asarray(
+                [
+                    raw_values[(trade_id, date_index, path + 1, 1)] / native_numeraire[path]
+                    for path in range(n_paths)
+                ],
+                dtype=float,
+            )
+            python_default += py_default_trade
+            native_default += native_default_trade
+            python_closeout += py_closeout_trade
+            native_closeout += native_closeout_trade
+            per_trade_default[trade_id] = _stats(py_default_trade, native_default_trade)
+
+        native_net_exposure = np.asarray(
+            [net_values[("CPTY_A", date_index, path + 1)] for path in range(n_paths)],
+            dtype=float,
+        )
+        native_collateral = native_closeout - native_net_exposure
+        # This fixture has zero thresholds, MTA, IA and collateral spreads. ORE's
+        # daily NoLag margin calls therefore settle the raw default-date NPV.
+        python_collateral = python_default
+        date_results.append(
+            {
+                "date_index": date_index,
+                "date": date,
+                "python_vs_ore_numeraire": _stats(
+                    np.asarray(
+                        [
+                            payloads[trade_ids[0]]["npv_paths"][date_index][path]
+                            / payloads[trade_ids[0]]["npv_xva_paths"][date_index][path]
+                            for path in range(n_paths)
+                        ],
+                        dtype=float,
+                    ),
+                    native_numeraire,
+                ),
+                "python_vs_ore_default_mark": _stats(python_default, native_default),
+                "python_vs_ore_collateral_balance": _stats(
+                    python_collateral, native_collateral
+                ),
+                "python_report_vs_raw_default_collateral_mean": {
+                    "report_expected_collateral": python_report_collateral.get(date),
+                    "raw_default_npv_mean": float(np.mean(python_default)),
+                    "absolute_difference": (
+                        None
+                        if python_report_collateral.get(date) is None
+                        else abs(
+                            float(python_report_collateral[date])
+                            - float(np.mean(python_default))
+                        )
+                    ),
+                },
+                "python_vs_ore_closeout_value": _stats(python_closeout, native_closeout),
+                "python_vs_ore_net_exposure": _stats(
+                    python_closeout - python_collateral, native_net_exposure
+                ),
+                "python_default_mark_bias_by_trade": per_trade_default,
+            }
+        )
+    return {
+        "available": bool(date_results),
+        "date_mapping": "Python observation index equals ORE cube DateIndex; ORE Sample=Python path+1",
+        "ore_closeout_measure": "rawcube depth 1 / valuation-date numeraire",
+        "ore_vm_measure": "raw default-date netting NPV; daily NoLag calls; zero-threshold fixture",
+        "sticky_mpor_cashflows": "none incorporated by ORE NettedExposureCalculator",
+        "dates": date_results,
     }
 
 

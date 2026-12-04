@@ -15,7 +15,7 @@ separately and compared after both programs finish.
 | GBP/USD FX forward, `Examples/InputOnlyFx` | `npv.csv` for 3M, 1Y, 5Y, each currency direction | Yes; `scripts/run_input_only_fx_acceptance.py --fresh-ore ...` | **Accepted for NPV only** | Schema exact; configured tolerance `$10` in each trade currency and `1e-6` maturity-time. Five cases matched printed precision; two 5Y cases differ by `$0.77` and `$0.55`. No XVA, flows or exposure acceptance. |
 | Cap, floor and collar portfolio, `Examples/Exposure/Input/ore_capfloor.xml` | Per-trade `npv.csv` rows; 128-path XVA and exposure diagnostics | Yes; a separate fresh native ORE run from raw inputs | **Pricing accepted narrowly; XVA diagnostic only** | Three unique rows (`cap_01`, `floor_01`, `collar_02`); each USD NPV residual is under `$150` (observed `$67.17`, `$68.66`, `$135.82`). For XVA, CVA/DVA/FBA/FCA signs agree, but numerical and exposure differences below remain; no overall file-level acceptance. |
 | Three swaps plus GBP/USD forward, no active CSA, `Examples/ExposureWithCollateral` with `ActiveCSAFlag=false` | NPV, trade/netting EPE/ENE/PFE, CVA/DVA/FBA/FCA | Yes; separate fresh ORE baseline, 1,024 paths, seed 42, Sobol bridge | **Diagnostic only** | Portfolio NPV differs by `€3,769.79`; trade NPV differences range from `€0.10` to `€7,463.67`. CVA differs `€348.64` (0.23%), DVA `€2,925.21` (1.45%), FBA `€275.25` (0.29%), FCA `€78.01` (0.33%). Maximum trade EPE residuals range from `€16,954` to `€61,570`; max netting EPE residual after as-of is `€55,019`. These are not accepted as report parity. |
-| Same mixed rates/FX portfolio with active CSA and 2W sticky-date MPOR | Process/report date mapping, paired closeout trade marks, exposure/XVA | Yes; fresh separate ORE run, paired 128-path diagnostic | **Diagnostic only; fail-closed** | Python process grid has 308 points (291 valuation dates plus closeout dates), consistent with ORE. On the first future date, after native numeraire normalization, paired closeout-value RMSE is `€19,833` (Swap_1), `€20,476` (Swap_2), `€75,626` (Swap_3), and `€11,516` (FX forward). Grid alignment is established; mark-level parity is not. |
+| Same mixed rates/FX portfolio with active CSA and 2W sticky-date MPOR | Process/report date mapping, paired closeout trade marks, exposure/XVA | Yes; fresh separate ORE run, paired 128-path diagnostic | **Diagnostic only; fail-closed** | Python process grid has 308 points (291 valuation dates plus closeout dates), consistent with ORE. On the first future date, after valuation-date numeraire normalization, paired closeout-value RMSE is `€19,933` (Swap_1), `€20,591` (Swap_2), `€75,729` (Swap_3), and `€12,035` (FX forward). Grid alignment is established; mark-level parity is not. |
 
 The XVA comparator checks the netting-set aggregate by key and reports row
 coverage. ORE writes an aggregate row and one row per trade; Python currently
@@ -200,12 +200,42 @@ future Swap_1/Swap_2 offsets to particular coupons without reconstructing
 ORE's scenario-dependent curve state. No output marks were used to tune the
 Python values; these closeout gaps remain open and acceptance remains closed.
 
-Active-CSA aggregate XVA remains diagnostic. In this fresh 128-path run,
-Python minus ORE is CVA `+€775.63` (`+5.59%`), DVA `+€199.16` (`+0.82%`),
-FBA `+€233.26` (`+2.01%`) and FCA `-€117.70` (`-5.37%`). Aggregate Python/ORE values
-are CVA `€14,658.44`/`€13,882.81`, DVA `€24,403.96`/`€24,204.80`, FBA
-`€11,814.06`/`€11,580.80`, and FCA `-€2,311.00`/`-€2,193.30`. The parity gate
-remains closed.
+Active-CSA aggregate XVA remains diagnostic. A source audit of ORE's
+`NettedExposureCalculator::collateralPaths()` and
+`CollateralExposureHelper::collateralBalancePaths()` showed that margin calls
+use the raw default-date netting NPV cube; for this zero-threshold, zero-MTA,
+zero-spread EUR CSA with daily `NoLag` calls, settled collateral at observation
+dates equals that raw NPV. Python had used numeraire-deflated default NPVs as
+collateral. It now passes raw default NPVs to the collateral path calculation.
+The diagnostic derives native collateral independently as normalized closeout
+value minus `netcube.csv` exposure and confirms the source identity. Python and
+ORE numeraires match on the first three future dates to RMSEs of
+`4.4e-7`, `1.5e-6`, and `6.8e-7`.
+Python's `ExpectedCollateral` report matches its raw default-NPV mean within
+`€0.005` at each of those dates (CSV rounding).
+
+ORE's `CubeInterpretation::getCloseOutNpv()` divides each raw closeout-date mark
+by the numeraire at the valuation/default date. Python now applies that same
+valuation-date numeraire to raw closeout marks. ORE's sticky-date aggregation
+also sets MPOR cashflow contribution to zero, matching this runtime path. The
+remaining residuals are in the underlying marks, not date mapping, numeraire,
+or collateral aggregation: on the first future date Python minus ORE default
+mark bias is `+€54,297` for the netting set, led by Swap_3 at `+€55,217`;
+closeout-value bias is `+€64,325`; net-exposure bias after collateral is
+`+€10,028` (RMSE `€11,554`). On the second future date closeout-value bias is
+`+€309,719`, leaving net-exposure bias `+€264,613` (RMSE `€269,932`).
+
+With these source-matched conventions, Python/ORE aggregate XVA is CVA
+`€28,297.71/€13,882.81` (`+€14,414.90`, `+103.8%`), DVA
+`€25,798.96/€24,204.80` (`+€1,594.16`, `+6.6%`), FBA
+`€12,414.65/€11,580.80` (`+€833.85`, `+7.2%`), and FCA
+`-€4,359.51/-€2,193.30` (`-€2,166.21`, `98.8%` by absolute relative
+difference). The earlier smaller residual used the wrong collateral measure and
+is superseded. Standalone NPV parity remains `€4.38` for the portfolio, while
+XVA/exposure parity fails. Do not compensate by changing correct standalone
+pricing or widening tolerance; keep the active-CSA gate closed until the
+trade-level simulation valuation mismatch, especially Swap_3 and later-date
+Swap_1 closeout, is resolved.
 
 Strict USD3M fit failures now stop rather than substituting the generic
 bootstrap, and QuantLib is listed as a runtime dependency. The two prior curve
