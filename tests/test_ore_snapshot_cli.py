@@ -2079,7 +2079,7 @@ class TestOreSnapshotCli(unittest.TestCase):
             self.assertEqual(payload["trade_id"], "swap_01")
             self.assertIn("py_cva", payload["xva"])
 
-    def test_capfloor_price_only_surfaces_large_parity_break(self):
+    def test_capfloor_portfolio_price_reports_net_portfolio_value(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             rc = ore_snapshot_cli.main(
@@ -2090,12 +2090,11 @@ class TestOreSnapshotCli(unittest.TestCase):
                     str(root / "artifacts"),
                 ]
             )
-            self.assertEqual(rc, 1)
+            self.assertEqual(rc, 0)
             payload = json.loads((root / "artifacts" / "Example_6" / "summary.json").read_text(encoding="utf-8"))
-            self.assertEqual(payload["diagnostics"]["engine"], "python_price_only")
-            self.assertEqual(payload["diagnostics"]["pricing_mode"], "python_capfloor_lgm")
-            self.assertFalse(payload["pass_all"])
-            self.assertGreater(float(payload["pricing"]["t0_npv_abs_diff"]), 1000.0)
+            self.assertEqual(payload["pricing"]["trade_type"], "Portfolio")
+            self.assertTrue(payload["pass_all"])
+            self.assertLess(float(payload["pricing"]["t0_npv_abs_diff"]), 1e-8)
 
     def test_capfloor_price_only_ignores_reference_artifacts_outside_parity_mode(self):
         with patch(
