@@ -1150,3 +1150,37 @@ PYTHONPATH=src /path/to/project-python -m pytest -q \
 
 Result: 3 passed. This pricing pass does not alter the outstanding Torch/MPS
 paired closeout investigation or establish XVA parity.
+
+### Fresh default Torch/MPS closeout component trace (4 Dec 2026)
+
+I reran the ordinary Python CLI diagnostic from a newly copied input-only
+`ExposureWithCollateral` tree (no native output directory available to the
+Python process), with 128 Sobol bridge paths and seed 42. The runner selected
+Torch/MPS. An offline comparator then matched its captured path-0 arrays to a
+separate native ORE diagnostic by trade, evaluation/closeout date, fixing date
+and payment date. This is sample-0 component evidence, not Monte Carlo XVA
+acceptance.
+
+At the first Swap_1 closeout (valuation 19 Feb 2016, sticky closeout 4 Mar
+2016), the sampled scenario-curve nodes are already very close. For 3M, 6M,
+1Y and 2Y, Python minus ORE node DF differences are at most `1.95e-6` on the
+discount curve and `2.32e-7` on the forwarding curve. Yet matched future coupon
+payment DFs across the sample retain a positive bias: for Swap_1 the DF bias
+is `+0.000506`, RMSE `0.000565`, maximum `0.001018`; Swap_2 `+0.000283`,
+`0.000392`, `0.000912`; Swap_3 `+0.000846`, `0.000859`, `0.001302`.
+Matched projected forward differences are smaller but nonzero: bias/RMSE/max
+are `-0.56/0.94/2.81` bp for Swap_1, `-0.79/2.01/9.47` bp for Swap_2, and
+`-0.77/1.71/5.68` bp for Swap_3. These component differences explain why
+close node agreement alone does not establish coupon-mark parity.
+
+The fresh Python run still shows the previously measured Swap_1 path-0
+normalized-mark residual (bias `-€19,996`, RMSE `€30,842`, maximum `€83,193`
+on 26 future closeout dates). This trace rules out a large sampled-node
+mismatch as the immediate cause for Swap_1. It points to date/tenor handling
+between sampled curve nodes and coupon payment/fixing dates, with smaller
+forward differences also present. The paired state and numeraire path have not
+been shown to diverge in this pass. I found no source-backed basis to change
+interpolation or shift dates, so made no valuation change; active-CSA exposure
+and XVA remain diagnostic and gated. A safe next step is a native-vs-Torch
+comparison at each exact coupon start, end and payment tenor using the same
+scenario date, before altering the interpolation convention.
