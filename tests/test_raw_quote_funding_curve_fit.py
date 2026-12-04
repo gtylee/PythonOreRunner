@@ -6,6 +6,7 @@ from dataclasses import replace
 import math
 from datetime import date, timedelta
 from pathlib import Path
+import shutil
 import xml.etree.ElementTree as ET
 
 import numpy as np
@@ -501,3 +502,40 @@ def test_shared_fx_paths_reuse_the_primary_base_currency_lgm_state():
         assert sobol_shared.hybrid.factor_ordering()[0] == "IR:EUR"
         np.testing.assert_array_equal(sobol_shared.sim["x"]["EUR"], sobol_paths)
         assert float(np.std(sobol_shared.sim["s"]["GBP/USD"][-1, :])) > 0.0
+
+
+def test_strict_input_only_ore_case_defaults_to_configured_quote_curve_fit(tmp_path):
+    source = REPO_ROOT / "Examples"
+    case_root = tmp_path / "Examples"
+    shutil.copytree(source / "Input", case_root / "Input")
+    shutil.copytree(source / "ExposureWithCollateral" / "Input", case_root / "ExposureWithCollateral" / "Input")
+    case_input = case_root / "ExposureWithCollateral" / "Input"
+    ore_xml = case_input / "ore.xml"
+    ore_text = ore_xml.read_text(encoding="utf-8")
+    ore_xml.write_text(
+        ore_text.replace(
+            "</Setup>",
+            '<Parameter name="python.strict_ore_inputs">Y</Parameter>'
+            '<Parameter name="python.use_ore_output_curves">N</Parameter></Setup>',
+        ),
+        encoding="utf-8",
+    )
+    snapshot = XVALoader.from_files(str(case_input), ore_file="ore.xml")
+
+    # This clean copy has no ORE output tree, and the XML disables output-curve
+    # loading. Strict raw-input mode must therefore fit configured curves from
+    # the copied quote and convention inputs without an extra Python flag.
+    assert not (case_input.parent / "Output").exists()
+    assert "python.curve_fit_mode" not in snapshot.config.params
+    adapter = PythonLgmAdapter(fallback_to_swig=False)
+    adapter._ensure_py_lgm_imports()
+    inputs = adapter._extract_inputs(snapshot, map_snapshot(snapshot))
+
+    assert inputs.input_provenance["market"] == "ore_quote_fit"
+    # Fresh native ORE's USD-LIBOR-3M term structure at Feb 19, 2016.
+    assert math.isclose(
+        inputs.forward_curves_by_tenor["USD"]["3M"](14.0 / 366.0),
+        0.999756559798094,
+        rel_tol=0.0,
+        abs_tol=2.0e-10,
+    )

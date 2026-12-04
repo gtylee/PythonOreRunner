@@ -2916,6 +2916,12 @@ class PythonLgmAdapter:
             funding_borrow_curve = None
             funding_lend_curve = None
             fitted_curve_mode = str(snapshot.config.params.get("python.curve_fit_mode", "")).strip().lower()
+            if not fitted_curve_mode and strict_family_inputs:
+                # Strict raw-input ORE runs must build the active configured
+                # curves from quotes. The generic market overlay can produce
+                # plausible curves while missing configured helper dates,
+                # settlement and projection conventions.
+                fitted_curve_mode = "ore_fit"
             fitted_curves = None
             if fitted_curve_mode == "ore_fit":
                 fitted_curves = self._fit_curves_from_market_quotes(snapshot, trade_specs)
@@ -4448,11 +4454,15 @@ class PythonLgmAdapter:
             raise EngineRunError("ore_sobol_direct requires QuantLib Python bindings") from exc
 
         def parse_period(raw: str):
-            match = re.fullmatch(r"\s*(\d+)\s*([DWMY])\s*", raw.upper())
-            if match is None:
+            text = re.sub(r"\s+", "", raw.upper())
+            components = list(re.finditer(r"(\d+)([DWMY])", text))
+            if not components or "".join(match.group(0) for match in components) != text:
                 raise ValueError(f"unsupported ORE grid period '{raw}'")
-            unit = {"D": ql.Days, "W": ql.Weeks, "M": ql.Months, "Y": ql.Years}[match.group(2)]
-            return ql.Period(int(match.group(1)), unit)
+            units = {"D": ql.Days, "W": ql.Weeks, "M": ql.Months, "Y": ql.Years}
+            period = ql.Period(0, ql.Days)
+            for component in components:
+                period += ql.Period(int(component.group(1)), units[component.group(2)])
+            return period
 
         def parse_calendar(name: str):
             aliases = {

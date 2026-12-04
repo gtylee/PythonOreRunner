@@ -4321,6 +4321,19 @@ def test_ore_sobol_process_grid_includes_calendar_mpor_dates():
     np.testing.assert_allclose(process, expected, rtol=0.0, atol=1.0e-12)
 
 
+def test_ore_sobol_grid_accepts_composite_year_month_periods():
+    from pythonore.io.loader import XVALoader
+
+    example_input = Path(__file__).resolve().parents[1] / "Examples" / "ExposureWithCollateral" / "Input"
+    snapshot = XVALoader.from_files(str(example_input), ore_file="ore_mpor.xml")
+    snapshot.config.xml_buffers["simulation.xml"] = """<Simulation><Parameters>
+      <Grid>1Y,1Y3M,1Y6M,2Y</Grid><Calendar>TGT</Calendar><DayCounter>ActualActual(ISDA)</DayCounter>
+    </Parameters></Simulation>"""
+    mandatory = PythonLgmAdapter(fallback_to_swig=False)._ore_sobol_mandatory_times(snapshot)
+    assert mandatory.size == 9  # four valuation dates plus their four MPOR closeout dates and t0
+    assert np.all(np.diff(mandatory) > 0.0)
+
+
 def test_native_observation_grid_matches_ore_joint_currency_calendar():
     from pythonore.compute import irs_xva_utils
 

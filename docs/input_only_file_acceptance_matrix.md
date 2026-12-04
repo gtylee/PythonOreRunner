@@ -559,3 +559,35 @@ was `0.007496594750` (about `6.77 bp` residual). Thus node interpolation
 removes most of that specific coupon-forward error. The remaining node DF
 level gap and large trade/netting exposure residuals show that node
 interpolation is a necessary correction, not the complete exposure fix.
+
+## Raw quote curve fit and no-CSA follow-up
+
+The previous node-level comparison used the generic market-overlay curve. A
+fresh isolated native diagnostic showed that the Python state itself matched,
+but the Python underlying USD-LIBOR-3M curve did not: strict input-only mode
+was not selecting the configured ORE helper bootstrap unless the optional
+`python.curve_fit_mode=ore_fit` flag was explicitly supplied. Strict mode now
+defaults to the configured quote fit and fails if that fit cannot be built.
+On a clean copy containing only XML, market quotes and conventions (with no
+ORE output directory), the regression confirms `ore_quote_fit` provenance and
+the native USD curve DF at Feb 19, 2016 of `0.999756559798094` within
+`2e-10`. At Feb 19, sample 0, Python and native USD3M node DFs now agree to
+the printed precision (3M `0.997724126365661`, 6M `0.995642614421387`), and
+the node-interpolated coupon forward is `0.00817327698` in Python versus
+`0.00817330122` in native ORE (about `0.0000024 bp`).
+
+This correction does not establish XVA parity. The fresh active-CSA CLI still
+has material residuals: CVA Python/ORE `€10,500.09/€5,913.41`, DVA
+`€12,170.21/€15,321.64`, FBA `€5,924.60/€7,347.47`, FCA
+`-€1,651.28/-€946.17`; exposure profiles also retain large date-wise and
+trade-level differences. Production acceptance remains gated.
+
+A separate raw-input ORE run with ActiveCSAFlag=false and StickyDate 2W MPOR
+completed at 128 paths. Python correctly rejected the initial composite grid
+periods (`1Y3M`, `1Y6M`); its parser now supports concatenated year/month
+periods and a focused test covers their date construction. The subsequent
+Python attempt failed closed because the configured ORE multi-factor process
+grid does not equal the Python valuation grid. Therefore no no-CSA exposure
+comparison is claimed; the next diagnostic must reconcile those grid
+dimensions before it can distinguish closeout valuation from collateral
+aggregation. This case remains diagnostic-only.
