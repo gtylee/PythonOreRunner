@@ -1201,7 +1201,8 @@ RMSE fell from `€14,989` to `€1,802`; maximum absolute gap fell from `€56,
 to `€5,394`. At the 6 Feb 2023 / 21 Feb 2023 Swap_1 mark, Python moved from
 `€1,260,730` to `€1,315,490` against ORE's `€1,317,431`.
 
-The fresh 128-path native baseline reports CVA/DVA/FBA/FCA of
+Before the later FX-forward settlement-date correction, the fresh 128-path
+native baseline reported CVA/DVA/FBA/FCA of
 `€12,773.93/€22,623.83/€10,957.74/-€2,041.04`. Python with the fixing update
 reports `€12,767.71/€23,271.23/€11,428.88/-€2,043.31`: CVA is now within
 `€6.22`, while DVA and FBA remain high by about `€647` and `€471`. EPE profile
@@ -1250,13 +1251,31 @@ PYTHONPATH=src /path/to/project-python scripts/diagnostics/trace_python_closeout
   --paths 128 --seed 42 --path-index 0
 ```
 
-The same case was then rerun at 1,024 paths / seed 42 using independent fresh
-input-only Python and ORE trees. Python CVA/DVA/FBA/FCA were
-`€13,494.75/€23,110.71/€11,340.26/-€2,160.02`; native ORE reported
-`€13,374.74/€23,480.09/€11,369.58/-€2,136.03`. Differences are
-`+€120.01/-€369.38/-€29.32/-€23.99`. Python-vs-ORE netting-profile
-EPE/ENE RMSE is `€21,107/€22,524` (max `€34,558/€68,114`); expected-collateral
-RMSE is `€133,369`. DVA therefore remains about 1.6% low at this path count,
-while FBA is within 0.3%. The residual is now dominated by exposure and
-collateral construction; no DVA/FBA formula adjustment is justified by these
-results.
+The first 1,024-path rerun used `ore_parity` MT draws, but the ORE fixture is
+configured for `SobolBrownianBridge`; those numbers were not a paired comparison
+and are superseded below. Both fresh runs were repeated with the configured
+sequence and seed 42. For active CSA, Python CVA/DVA/FBA/FCA were
+`€13,324.98/€23,162.06/€11,367.48/-€2,131.28`; ORE reported
+`€13,374.74/€23,480.09/€11,369.58/-€2,136.03`, differences of
+`-€49.76/-€318.03/-€2.10/+€4.75`. EPE/ENE/ExpectedCollateral profile RMSE is
+`€4,001/€2,545/€7,731` (maximum absolute gaps `€17,746/€10,789/€20,564`).
+
+The matching RNG produces strongly paired default-date netting marks: at the
+five sampled dates, path correlations range from `0.99897` to `0.9999998`. For
+example, on 7 Mar 2016 sample 0, Python default/closeout marks are
+`€2,445,227/€2,424,728`, versus ORE's `€2,457,650/€2,444,171`; on 5 Feb 2021
+they are `€75,072/€62,778` versus `€80,392/€67,912`. A separate native-only
+diagnostic recorded ORE's sample-0 collateral account balance equal to the
+default-date mark at both dates (and at all 25 path-0 report dates logged).
+For this zero-threshold, zero-MTA, zero-spread, EUR-collateral `NoLag` case,
+the remaining collateral-profile gap therefore follows the residual default
+mark paths; the daily account ledger is not the material source. No collateral
+logic change is justified from this comparison.
+
+The same fresh 1,024-path no-CSA case gives Python CVA/DVA/FBA/FCA
+`€145,079.51/€196,468.51/€95,629.74/-€22,908.47` versus ORE
+`€145,371.87/€198,907.00/€95,626.61/-€22,918.24`; differences are
+`-€292.36/-€2,438.49/+€3.13/+€9.77`. EPE/ENE profile RMSE is
+`€8,016/€3,546` (maximum `€18,074/€7,840`). These fresh active/no-CSA results
+keep XVA diagnostic-only: the remaining DVA and default-mark residuals are
+material, so the overall parity gate stays closed.
