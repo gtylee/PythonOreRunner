@@ -6623,12 +6623,30 @@ class PythonLgmAdapter:
         legs: Dict[str, np.ndarray],
         sim_times: np.ndarray,
         x_paths_on_sim_grid: np.ndarray,
+        ctx: _PricingContext | None = None,
+        ccy: str | None = None,
     ) -> np.ndarray | None:
         s = np.asarray(legs.get("float_start_time", []), dtype=float)
         if s.size == 0:
             return None
         quoted_coupon = np.asarray(legs.get("float_coupon", np.zeros_like(s)), dtype=float)
         fixed_mask = np.asarray(legs.get("float_is_historically_fixed", np.zeros(s.shape, dtype=bool)), dtype=bool)
+        fixing_kwargs = {}
+        if ctx is not None:
+            fixing_kwargs = {
+                "fixing_update_times": np.asarray(ctx.inputs.valuation_times, dtype=float),
+                "fixing_update_dates": ctx.inputs.observation_dates,
+                "asof_date": ctx.inputs.asof,
+                "model_day_counter": self._day_counter_from_sim_xml(
+                    (ctx.snapshot.config.xml_buffers or {}).get("simulation.xml", "")
+                ),
+                "target_forward_curve": self._resolve_index_curve(
+                    ctx.inputs,
+                    str(ccy or ctx.inputs.model_ccy),
+                    str(legs.get("float_index", "")),
+                    simulation=False,
+                ),
+            }
         out = self._irs_utils.compute_realized_float_coupons(
             model=model,
             p0_disc=p0_disc,
@@ -6636,6 +6654,7 @@ class PythonLgmAdapter:
             legs=legs,
             sim_times=sim_times,
             x_paths_on_sim_grid=x_paths_on_sim_grid,
+            **fixing_kwargs,
         )
         if np.any(fixed_mask):
             out[fixed_mask, :] = quoted_coupon[fixed_mask, None]
@@ -6861,14 +6880,23 @@ class PythonLgmAdapter:
         legs = spec.legs or {}
         index_name = str(legs.get("float_index", spec.trade.additional_fields.get("index", _default_index_for_ccy(spec.ccy))))
         p_fwd = self._resolve_index_curve(inputs, spec.ccy, index_name)
-        realized_coupon = self._compute_realized_float_coupons(
-            model=model,
-            p0_disc=p_disc,
-            p0_fwd=p_fwd,
-            legs=legs,
-            sim_times=inputs.times,
-            x_paths_on_sim_grid=x_paths,
-        )
+        realized_coupon = ctx.realized_float_coupon_cache.get(spec.trade.trade_id)
+        if realized_coupon is None:
+            realized_coupon = self._compute_realized_float_coupons(
+                ctx=ctx,
+                model=model,
+                p0_disc=p_disc,
+                p0_fwd=p_fwd,
+                legs=legs,
+                sim_times=inputs.times,
+                x_paths_on_sim_grid=x_paths,
+                ccy=spec.ccy,
+            )
+            if realized_coupon is not None:
+                # Sticky closeout contexts share this cache. ORE deliberately
+                # skips FixingManager updates on sticky marks, so their locked
+                # coupons must remain the values from the valuation context.
+                ctx.realized_float_coupon_cache[spec.trade.trade_id] = realized_coupon
         use_exact_overnight = bool(legs.get("float_overnight_indexed", False)) and bool(legs.get("float_is_averaged", False))
         if use_exact_overnight:
             overnight_leg = {

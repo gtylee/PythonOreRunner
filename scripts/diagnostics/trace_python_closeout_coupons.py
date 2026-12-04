@@ -220,6 +220,7 @@ def _capture_coupon_rows(path_index: int, allowed_trades: set[str], leg_indices:
                 ref_times = getattr(inputs, "curve_reference_times", None)
                 if ref_times is None:
                     ref_times = inputs.times
+                model = caller_local.get("model")
                 legs = local.get("legs", {})
                 torch_captures.append({
                     "trade_id": trade_id,
@@ -233,6 +234,11 @@ def _capture_coupon_rows(path_index: int, allowed_trades: set[str], leg_indices:
                     "curve_reference_dates": [_as_date(pricer, snapshot, float(t)) for t in _numpy(ref_times)],
                     "evaluation_dates": [_as_date(pricer, snapshot, float(t)) for t in eval_times],
                     "model_state_x": path_slice("x"),
+                    "model_H": [float(model.H(float(t))) for t in eval_times],
+                    "model_zeta": [float(model.zeta(float(t))) for t in eval_times],
+                    "realized_float_coupon_all_paths": _numpy(
+                        caller_local.get("realized_coupon", [])
+                    ).tolist(),
                     "fixed_cashflow_amount": _numpy(legs.get("fixed_amount", [])).tolist(),
                     "fixed_pay_times": _numpy(legs.get("fixed_pay_time", [])).tolist(),
                     "fixed_pay_dates": [

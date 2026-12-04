@@ -2921,6 +2921,57 @@ def test_compute_realized_float_coupons_clamps_start_to_fixing_time():
     assert math.isclose(model.calls[0][1], 0.25, rel_tol=0.0, abs_tol=1.0e-12)
 
 
+def test_compute_realized_float_coupons_uses_ore_update_and_target_curve():
+    import QuantLib as ql
+
+    class _DummyModel:
+        def discount_bond(self, t, maturity, x, p_t, p0_maturity):
+            return np.full_like(np.asarray(x, dtype=float), float(p0_maturity), dtype=float)
+
+    model = _DummyModel()
+    pricing_curve = lambda t: math.exp(-0.02 * float(t))
+    target_curve = lambda t: math.exp(-0.04 * float(t))
+    legs = {
+        "float_start_time": np.array([4.0 / 365.0], dtype=float),
+        "float_end_time": np.array([0.50], dtype=float),
+        "float_accrual": np.array([0.50 - 4.0 / 365.0], dtype=float),
+        "float_index_accrual": np.array([0.25], dtype=float),
+        "float_spread": np.array([0.0], dtype=float),
+        "float_fixing_time": np.array([4.0 / 365.0], dtype=float),
+        "float_fixing_date": np.array(["2016-02-09"], dtype=object),
+        "float_index": "GBP-LIBOR-3M",
+        "float_index_tenor": "3M",
+    }
+    sim_times = np.array([0.0, 14.0 / 365.0, 1.0], dtype=float)
+    x_paths = np.zeros((sim_times.size, 1), dtype=float)
+
+    realized = compute_realized_float_coupons(
+        model,
+        pricing_curve,
+        pricing_curve,
+        legs,
+        sim_times,
+        x_paths,
+        fixing_update_times=np.array([0.0, 14.0 / 365.0, 1.0]),
+        fixing_update_dates=("2016-02-05", "2016-02-19", "2017-02-05"),
+        asof_date="2016-02-05",
+        model_day_counter="A365F",
+        target_forward_curve=target_curve,
+    )
+
+    index = ql.GBPLibor(ql.Period("3M"))
+    value_date = index.valueDate(ql.Date(19, ql.February, 2016))
+    maturity_date = index.maturityDate(value_date)
+    accrual = index.dayCounter().yearFraction(value_date, maturity_date)
+    asof = ql.Date(5, ql.February, 2016)
+    start_time = ql.Actual365Fixed().yearFraction(asof, value_date)
+    end_time = ql.Actual365Fixed().yearFraction(asof, maturity_date)
+    expected = (target_curve(start_time) / target_curve(end_time) - 1.0) / accrual
+    assert math.isclose(float(realized[0, 0]), expected, rel_tol=0.0, abs_tol=1.0e-12)
+    pricing_rate = (pricing_curve(0.0) / pricing_curve(0.25) - 1.0) / 0.25
+    assert realized[0, 0] > 1.9 * pricing_rate
+
+
 def test_swap_npv_uses_explicit_live_coupons_for_averaged_overnight_legs():
     class _DummyModel:
         def discount_bond(self, t, maturity, x, p_t, p0_maturity):

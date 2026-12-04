@@ -1176,18 +1176,41 @@ fixings were not queried by the current diagnostic, so these amounts locate the
 discrepancy but do not yet identify its exact assigned-rate value.
 
 ORE source explains the mechanism: `FixingManager::update()` is called from
-`ScenarioSimMarket::postUpdate()` for each simulation scenario date. Its
+`ScenarioSimMarket::postUpdate()` on valuation updates. Its
 `applyFixings(start,end)` obtains one fixing at the adjusted interval end and
 assigns it to required fixing dates in that interval. Sticky closeout calls do
-not advance the fixing manager. Python's process state grid has 53 points in this
-case, while the ORE process grid includes the denser union of scenario and
-instrument dates (291 points). A trial that assigned fixings using only Python's
-27 reporting valuation dates changed 128-path CVA from `€13,295.76` to
-`€12,767.92`, but that does not reproduce ORE's 291-date update sequence and is
-not accepted as a fix. The trial code was discarded; no valuation change remains.
+not advance the fixing manager. For this case, the fresh native run reports 26
+scenario-grid points; the configured 2W closeout dates are added to that grid,
+giving the same 53 effective times (including as-of) as Python's runtime grid.
+The earlier 291-point count came from another diagnostic setup and does not
+describe this acceptance case.
 
-**Next step:** capture the actual ORE fixing-manager updates (fixing date, update
-interval, assigned rate) for the selected path, then construct a Python state and
-fixing grid with the same dated process nodes and Sobol coordinate mapping. Only
-then can realized coupon marks be compared pathwise and a correction validated.
-Exposure/XVA acceptance remains gated; no native artifacts are runtime inputs.
+I added a narrowly scoped source-matched fixing update: compute the assigned
+fixing at the next valuation update from the configured target forwarding curve,
+and share that locked coupon into sticky closeout pricing. This reproduces the
+native fixing-manager date convention while preserving the separate configured
+target curve. A temporary native-only diagnostic measured the GBP 6M rate at
+the 6 Feb 2023 update as `2.39030995%`; Python's new update-curve calculation is
+`2.40119048%` for sample 0. Across 128 paths its rate bias/RMSE/max absolute gap
+are `+1.15/1.61/3.88` bp. The model state is already closely aligned at that
+date (`x=-0.00250509` Python vs `-0.00251465` ORE; `H=6.316291506` in both),
+so the remaining small rate gap is in conditional curve/variance construction.
+
+On 51 matched sticky-closeout trade/date marks (Swap_1/2/3, path 0), local mark
+RMSE fell from `€14,989` to `€1,802`; maximum absolute gap fell from `€56,701`
+to `€5,394`. At the 6 Feb 2023 / 21 Feb 2023 Swap_1 mark, Python moved from
+`€1,260,730` to `€1,315,490` against ORE's `€1,317,431`.
+
+The fresh 128-path native baseline reports CVA/DVA/FBA/FCA of
+`€12,773.93/€22,623.83/€10,957.74/-€2,041.04`. Python with the fixing update
+reports `€12,767.71/€23,271.23/€11,428.88/-€2,043.31`: CVA is now within
+`€6.22`, while DVA and FBA remain high by about `€647` and `€471`. EPE profile
+RMSE improved slightly (`€16,377` to `€15,615`), ENE RMSE remains about
+`€211,679`, and expected-collateral RMSE is about `€196,781`. This is a
+demonstrated coupon/closeout correction, not XVA acceptance; the broader gate
+remains closed and native files remain offline-only.
+
+**Next step:** isolate the remaining DVA/FBA and ENE profile residuals by their
+own default/funding integrands, keeping this fixing convention and sticky cache
+in place unless a paired path falsifies them. No reference artifacts are runtime
+inputs.

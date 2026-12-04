@@ -2151,6 +2151,12 @@ def compute_realized_float_coupons(
     legs: Dict[str, np.ndarray],
     sim_times: np.ndarray,
     x_paths_on_sim_grid: np.ndarray,
+    *,
+    fixing_update_times: np.ndarray | None = None,
+    fixing_update_dates: Sequence[str] | None = None,
+    asof_date: str | None = None,
+    model_day_counter: str = "A365F",
+    target_forward_curve: Callable[[float], float] | None = None,
 ) -> np.ndarray:
     """Pathwise full floating coupon (forward+spread) locked at each fixing time.
 
@@ -2169,6 +2175,25 @@ def compute_realized_float_coupons(
     sign = np.asarray(legs.get("float_sign", np.ones_like(s)), dtype=float)
     quoted_coupon = np.asarray(legs.get("float_coupon", np.zeros_like(s)), dtype=float)
     is_averaged = bool(np.asarray(legs.get("float_is_averaged", False), dtype=bool).any())
+
+    update_times = None if fixing_update_times is None else np.asarray(fixing_update_times, dtype=float)
+    update_dates = None if fixing_update_dates is None else tuple(str(x) for x in fixing_update_dates)
+    index = None
+    if update_times is not None or update_dates is not None:
+        if update_times is None or update_dates is None or update_times.shape != (len(update_dates),):
+            raise ValueError("fixing update dates and times must be provided with matching lengths")
+        if asof_date is None:
+            raise ValueError("asof_date is required when applying ORE fixing updates")
+        index_name = str(legs.get("float_index", "")).strip().upper()
+        tenor = str(legs.get("float_index_tenor", "")).strip().upper()
+        period = ql.Period(tenor) if ql is not None and tenor else None
+        if period is not None and index_name.startswith("GBP-LIBOR-"):
+            index = ql.GBPLibor(period)
+        elif period is not None and index_name.startswith("USD-LIBOR-"):
+            index = ql.USDLibor(period)
+        elif period is not None and index_name.startswith("EUR-EURIBOR-"):
+            index = ql.Euribor(period)
+    fixing_dates = np.asarray(legs.get("float_fixing_date", []), dtype=object)
 
     n_cf = s.size
     n_paths = x_paths_on_sim_grid.shape[1]
@@ -2189,15 +2214,48 @@ def compute_realized_float_coupons(
                 fwd = (ps / pe - 1.0) / float(index_tau[i])
             out[i, :] = g * fwd + float(spr[i])
             continue
-        x_fix = interpolate_path_grid(sim_times, x_paths_on_sim_grid, ft)[0, :]
-        p_ft_f = float(p0_fwd(ft))
-        s_eff = max(float(s[i]), ft)
-        p_t_s_f = model.discount_bond(ft, s_eff, x_fix, p_ft_f, float(p0_fwd(s_eff)))
-        p_t_e_f = model.discount_bond(ft, float(e[i]), x_fix, p_ft_f, float(p0_fwd(float(e[i]))))
+        fixing_time = ft
+        start_time = max(float(s[i]), ft)
+        end_time = float(e[i])
+        accrual_time = float(index_tau[i])
+        fixing_date = str(fixing_dates[i]) if fixing_dates.size == n_cf else ""
+        fixing_curve = p0_fwd
+        if index is not None and fixing_date and ft > 1.0e-12:
+            fixing_ql_date = _ql_date_from_py(_parse_yyyymmdd(fixing_date))
+            update_index = None
+            for j, update_date in enumerate(update_dates or ()):
+                current_fixing_date = index.fixingCalendar().adjust(
+                    _ql_date_from_py(_parse_yyyymmdd(update_date)), ql.Following
+                )
+                if current_fixing_date > fixing_ql_date:
+                    update_index = j
+                    break
+            if update_index is not None:
+                update_ql_date = _ql_date_from_py(_parse_yyyymmdd(update_dates[update_index]))
+                current_fixing_date = index.fixingCalendar().adjust(update_ql_date, ql.Following)
+                value_date = index.valueDate(current_fixing_date)
+                maturity_date = index.maturityDate(value_date)
+                asof = _parse_yyyymmdd(asof_date)
+                fixing_time = float(update_times[update_index])
+                start_time = _time_from_dates(
+                    asof, date(value_date.year(), value_date.month(), value_date.dayOfMonth()), model_day_counter
+                )
+                end_time = _time_from_dates(
+                    asof, date(maturity_date.year(), maturity_date.month(), maturity_date.dayOfMonth()), model_day_counter
+                )
+                accrual_time = float(index.dayCounter().yearFraction(value_date, maturity_date))
+                if target_forward_curve is not None:
+                    fixing_curve = target_forward_curve
+
+        x_fix = interpolate_path_grid(sim_times, x_paths_on_sim_grid, fixing_time)[0, :]
+        p_ft_f = float(fixing_curve(fixing_time))
+        s_eff = max(start_time, fixing_time)
+        p_t_s_f = model.discount_bond(fixing_time, s_eff, x_fix, p_ft_f, float(fixing_curve(s_eff)))
+        p_t_e_f = model.discount_bond(fixing_time, end_time, x_fix, p_ft_f, float(fixing_curve(end_time)))
         if is_averaged:
-            fwd_path = np.log(np.clip(p_t_s_f / p_t_e_f, 1.0e-18, None)) / float(index_tau[i])
+            fwd_path = np.log(np.clip(p_t_s_f / p_t_e_f, 1.0e-18, None)) / accrual_time
         else:
-            fwd_path = (p_t_s_f / p_t_e_f - 1.0) / float(index_tau[i])
+            fwd_path = (p_t_s_f / p_t_e_f - 1.0) / accrual_time
         out[i, :] = g * fwd_path + float(spr[i])
     return out
 
