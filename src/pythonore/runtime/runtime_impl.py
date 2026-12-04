@@ -3469,10 +3469,16 @@ class PythonLgmAdapter:
         """Bootstrap discount/forward curves from raw market quotes via the ORE SWIG curve-fitting path.
 
         Used as an alternative to reading pre-computed ORE output artefacts
-        when ``python.curve_fit_mode`` is set to ``"ore_fit"``.  Returns
-        ``None`` on any failure so the caller can fall back to the market
-        overlay path.
+        when ``python.curve_fit_mode`` is set to ``"ore_fit"``. In strict raw-
+        input mode, configured-curve failures are surfaced instead of silently
+        falling back to the generic market overlay.
         """
+        strict_family_inputs = str(snapshot.config.params.get("python.strict_ore_inputs", "N")).strip().upper() in {
+            "Y",
+            "YES",
+            "TRUE",
+            "1",
+        }
         try:
             ccy_set = {snapshot.config.base_currency.upper()}
             for spec in trade_specs:
@@ -3773,6 +3779,16 @@ class PythonLgmAdapter:
                                     payload = None
 
                     if payload is None:
+                        if (
+                            strict_family_inputs
+                            and normalized_ccy == "USD"
+                            and normalized_id == "USD3M"
+                        ):
+                            raise EngineRunError(
+                                "Strict raw-input valuation requires the configured USD3M "
+                                "QuantLib multi-curve bootstrap; the fit failed and the "
+                                "generic fallback would change USD-LIBOR-3M forwards"
+                            )
                         try:
                             payload = self._ore_snapshot_mod.fit_discount_curves_from_programmatic_quotes(
                                 snapshot.config.asof,
@@ -3879,6 +3895,16 @@ class PythonLgmAdapter:
                         curve_id = selected_index_curve_id(sim_config_id, index_name)
                         configured_fit = fit_configured_curve(curve_id, ccy, sim_config_id)
                         if configured_fit is None:
+                            if (
+                                strict_family_inputs
+                                and str(ccy).upper() == "USD"
+                                and normalized_tenor == "3M"
+                                and index_name == "USD-LIBOR-3M"
+                            ):
+                                raise EngineRunError(
+                                    "Strict raw-input valuation could not build configured USD-LIBOR-3M "
+                                    "from the QuantLib multi-curve bootstrap"
+                                )
                             continue
                         configured_forward = configured_fit["curve"]
                         configured_index_names.append(index_name)
@@ -4099,7 +4125,13 @@ class PythonLgmAdapter:
             if len(self._curve_fit_cache) > 16:
                 self._curve_fit_cache.pop(next(iter(self._curve_fit_cache)))
             return result
-        except Exception:
+        except EngineRunError:
+            raise
+        except Exception as exc:
+            if strict_family_inputs:
+                raise EngineRunError(
+                    "Strict raw-input curve fitting failed; refusing the generic market-overlay fallback"
+                ) from exc
             return None
 
     def _python_lgm_rng_mode(self, snapshot: XVASnapshot) -> str:

@@ -8,6 +8,7 @@ from pathlib import Path
 import xml.etree.ElementTree as ET
 
 import numpy as np
+import pytest
 
 from pythonore.io.loader import XVALoader
 from pythonore.io.ore_snapshot import (
@@ -16,6 +17,7 @@ from pythonore.io.ore_snapshot import (
 )
 from pythonore.mapping.mapper import map_snapshot
 from pythonore.runtime.runtime import PythonLgmAdapter
+from pythonore.runtime.exceptions import EngineRunError
 from pythonore.runtime.runtime_impl import (
     _calibrate_cclgm_fx_sigma_from_atm_quotes,
     _piecewise_fx_sigma_from_atm_quotes,
@@ -255,6 +257,84 @@ def test_input_only_runtime_uses_configured_gbp6m_curve():
             rel_tol=0.0,
             abs_tol=1.0e-12,
         )
+
+
+def test_input_only_usd3m_projection_uses_configured_multi_curve_helper():
+    import shutil
+    import tempfile
+
+    examples_dir = REPO_ROOT / "Examples"
+    with tempfile.TemporaryDirectory() as tmp:
+        examples_copy = Path(tmp) / "Examples"
+        case_input = examples_copy / "ExposureWithCollateral" / "Input"
+        case_input.parent.mkdir(parents=True)
+        shutil.copytree(examples_dir / "ExposureWithCollateral" / "Input", case_input)
+        shutil.copytree(examples_dir / "Input", examples_copy / "Input")
+
+        snapshot = XVALoader.from_files(str(case_input), ore_file="ore.xml")
+        snapshot = replace(
+            snapshot,
+            config=replace(
+                snapshot.config,
+                params={
+                    **snapshot.config.params,
+                    "python.curve_fit_mode": "ore_fit",
+                    "python.use_ore_output_curves": "N",
+                    "python.strict_ore_inputs": "Y",
+                },
+            ),
+        )
+        adapter = PythonLgmAdapter(fallback_to_swig=False)
+        adapter._ensure_py_lgm_imports()
+        inputs = adapter._extract_inputs(snapshot, map_snapshot(snapshot))
+
+        # The raw-input USD3M curve reproduces the configured helper's first
+        # future Swap_3 coupon. The same tenor built by the generic bootstrap
+        # is 0.8122%, which is materially wrong for this dual-curve setup.
+        curve = inputs.forward_curves_by_name["USD-LIBOR-3M"]
+        start, end, accrual = 0.2103825136612022, 0.45901639344262296, 91.0 / 360.0
+        first_projected_coupon = (curve(start) / curve(end) - 1.0) / accrual
+        assert math.isclose(first_projected_coupon, 0.007464209784394257, rel_tol=0.0, abs_tol=1.0e-10)
+
+
+def test_strict_usd3m_fit_does_not_silently_fall_back_to_generic_bootstrap(monkeypatch):
+    import shutil
+    import tempfile
+
+    examples_dir = REPO_ROOT / "Examples"
+    with tempfile.TemporaryDirectory() as tmp:
+        examples_copy = Path(tmp) / "Examples"
+        case_input = examples_copy / "ExposureWithCollateral" / "Input"
+        case_input.parent.mkdir(parents=True)
+        shutil.copytree(examples_dir / "ExposureWithCollateral" / "Input", case_input)
+        shutil.copytree(examples_dir / "Input", examples_copy / "Input")
+
+        snapshot = XVALoader.from_files(str(case_input), ore_file="ore.xml")
+        snapshot = replace(
+            snapshot,
+            config=replace(
+                snapshot.config,
+                params={
+                    **snapshot.config.params,
+                    "python.curve_fit_mode": "ore_fit",
+                    "python.use_ore_output_curves": "N",
+                    "python.strict_ore_inputs": "Y",
+                },
+            ),
+        )
+        adapter = PythonLgmAdapter(fallback_to_swig=False)
+        adapter._ensure_py_lgm_imports()
+
+        def unavailable_quantlib_fit(*args, **kwargs):
+            raise RuntimeError("QuantLib fit unavailable")
+
+        monkeypatch.setattr(
+            adapter._ore_snapshot_mod,
+            "fit_projection_curve_with_quantlib_discount_curve",
+            unavailable_quantlib_fit,
+        )
+        with pytest.raises(EngineRunError, match="requires the configured USD3M QuantLib multi-curve bootstrap"):
+            adapter._extract_inputs(snapshot, map_snapshot(snapshot))
 
 
 def test_shared_fx_paths_reuse_the_primary_base_currency_lgm_state():

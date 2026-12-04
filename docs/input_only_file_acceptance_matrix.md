@@ -95,6 +95,54 @@ The corrected closeout-value RMSE still peaks at `€2.29m` for FX over the full
 grid and `€1.11m`, `€1.08m`, `€0.63m` for Swap_1, Swap_2 and Swap_3. These
 differences remain diagnostic-only; no tolerance was widened.
 
+## Swap_3 raw-input valuation trace
+
+The active-CSA 128-path case was rerun through the ordinary Python CLI from a
+new directory containing only copied `Input` trees; it had no ORE `Output` or
+`ExpectedOutput` directory. A separate fresh native ORE run supplied the
+comparison reports. The Python summary records
+`ore_output_artifacts_used_by_runtime: false`.
+
+Tracing the USD `USD-LIBOR-3M` coupons found that the configured multi-curve fit
+already has a QuantLib helper implementation, but strict raw-input mode could
+fall through to a generic bootstrap when that fit failed. With the generic
+bootstrap, the first projected coupon is `0.81223%`; with the configured
+QuantLib USD3M fit it is `0.74642098%`, close to ORE's `0.74943368%`. The
+remaining first-coupon gap is `-0.30127 bp`; later early coupons differ by
+`-0.25657 bp`, `-0.23372 bp`, and `-0.04506 bp`. The precise remaining curve
+construction difference is not yet isolated.
+
+The coupon-level present-value reconstruction (using the Python raw-input
+curves and the independent ORE `flows.csv`) gives:
+
+| Swap_3 leg | ORE PV in EUR | Python PV in EUR | Python minus ORE |
+| --- | ---: | ---: | ---: |
+| Fixed | 7,264,631.38 | 7,265,281.82 | +650.43 |
+| Floating | -5,581,698.54 | -5,575,380.25 | +6,318.30 |
+| Net | 1,682,932.84 | 1,689,901.57 | +6,968.73 |
+
+The net matches the ordinary report comparison: ORE trade NPV is
+`€1,682,932.84`, Python is `€1,689,901.57`. Strict USD3M fit errors now fail
+instead of silently using the generic fallback, and QuantLib is listed as a
+runtime dependency. The fail-closed gate remains active because the coupon and
+trade residuals are measurable and nonzero.
+
+Reproduction used Python 3.14 with QuantLib 1.44 and 128 paths, seed 42,
+`ore_sobol_bridge`:
+
+```bash
+PYTHONPATH=src python -m pythonore.workflows.ore_snapshot_cli \
+  /path/to/clean/Examples/ExposureWithCollateral/Input/ore.xml \
+  --xva --engine python --paths 128 --seed 42 \
+  --rng ore_sobol_bridge --lgm-param-source python \
+  --output-root /tmp/pythonore-clean-output
+```
+
+Without QuantLib, the ordinary exposure CLI fails at ORE calendar-grid
+construction. The focused strict-fit regression separately verifies that the
+USD3M curve cannot fall back to the generic bootstrap when QuantLib fitting is
+unavailable.
+
 The comparator reports Python's one netting-set XVA row versus ORE's five rows
 (aggregate plus four allocated trade rows). It compares the blank-TradeId ORE
 aggregate row and lists the four missing Python trade keys explicitly.
