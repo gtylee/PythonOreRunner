@@ -1043,3 +1043,34 @@ The paired Python coupon arrays are identical with active CSA and no CSA
 normalized PV). The residual therefore originates in valuation-state
 construction, before collateral aggregation; active-CSA parity remains
 diagnostic-only and the acceptance gate stays closed.
+
+### Default-backend control for the coupon trace (4 Dec 2026)
+
+The coupon-level trace above was run from an isolated copy whose `ore.xml`
+explicitly set `python.torch_device=numpy`. It therefore measures the NumPy
+fallback and must not be treated as a coupon trace of the ordinary CLI backend.
+The unmodified raw-input case selects `torch (mps)` on this host. The NumPy
+trace's direct conditional-bond coupons (including the large GBP-LIBOR-6M
+forward differences) are not evidence that the default Torch path has the same
+coupon inputs. Active/no-CSA equality in that trace only establishes that the
+NumPy diagnostic inputs were unchanged by CSA aggregation.
+
+To check the actual default path, I copied only the case's `Input` trees into
+a new directory with no ORE output files, then ran the normal Python CLI to a
+separate output root (128 paths, seed 42, Sobol bridge). The runtime selected
+Torch/MPS and completed without reading ORE artifacts. Against the separately
+instrumented fresh ORE sample-0 trade marks, all 26 future sticky-MPOR dates
+for Swap_1 aligned. Default-Torch Python minus ORE normalized-mark bias is
+`-€19,996`, RMSE is `€30,842`, and maximum absolute residual is `€83,193`
+(2022-02-07). The first-date residual is `-€1,788`. This confirms a material
+later-date mark difference on the default backend, but the NumPy coupon trace
+does not locate its source.
+
+**Next diagnostic:** extend the offline trace to capture the vectorized Torch
+floating-forward and discount arrays for the same trade/date/path keys, then
+compare those components with the native applied simulated-curve nodes and
+fixing inputs. Keep the existing ORE acceptance gate closed until that
+backend-matched trace explains the residual and fresh active/no-CSA XVA runs
+confirm a source-grounded correction. The previously measured 20 broad-suite
+failures reproduce on base `abd3e3e5a`; they are baseline failures, not evidence
+from this coupon discrepancy.
