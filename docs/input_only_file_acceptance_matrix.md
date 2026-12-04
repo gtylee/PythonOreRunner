@@ -18,10 +18,43 @@ separately and compared after both programs finish.
 | Same mixed rates/FX portfolio with active CSA and 2W sticky-date MPOR | Process/report date mapping, paired closeout trade marks, exposure/XVA | Yes; fresh separate ORE run, paired 128-path diagnostic | **Diagnostic only; fail-closed** | Python process grid has 308 points (291 valuation dates plus closeout dates), consistent with ORE. On the first future date, after native numeraire normalization, paired closeout-value RMSE is `€19,833` (Swap_1), `€20,476` (Swap_2), `€75,626` (Swap_3), and `€11,516` (FX forward). Grid alignment is established; mark-level parity is not. |
 
 The XVA comparator checks the netting-set aggregate by key and reports row
-coverage. ORE writes an aggregate row and allocated trade rows; Python currently
-writes only the netting-set row. The schemas match, but the missing trade rows
-are an explicit report-level gap. Python now populates ORE's four funding
-decomposition fields from configured funding curves and survival weights.
+coverage. ORE writes an aggregate row and one row per trade; Python currently
+writes only the netting-set row. The report schemas match, but trade-row
+coverage is incomplete. For the fresh mixed rates/FX run, Python writes 1 row
+and native ORE writes 5 (aggregate plus `GBPUSD_FWD_1Y`, `Swap_1`, `Swap_2`,
+and `Swap_3`). The diagnostic now reads `allocationMethod` from the independent
+baseline input and labels the native row semantics.
+
+Source review of ORE's `ReportWriter::writeXVA` and `ValueAdjustmentCalculator`
+distinguishes two kinds of trade values: `CVA/DVA/FBA/FCA` are standalone trade
+XVA calculated from each trade's exposure profile; `AllocatedCVA/AllocatedDVA`
+are calculated separately from allocated exposure profiles. For this fixture,
+`allocationMethod=Marginal`. `NettedExposureCalculator` allocates each path's
+collateral-adjusted netting exposure using the trade default NPV divided by
+the netting-set default NPV. When the collateral balance is zero, it uses the
+trade default NPV directly; when the netting NPV is within the configured
+`marginalAllocationLimit`, it splits adjusted exposure evenly by trade count.
+Thus allocated values depend on paired path values and collateral, and cannot
+be reconstructed proportionally from aggregate XVA or today's NPV.
+
+The native ORE rows for this 128-path comparison contain the following
+standalone and marginally allocated values (EUR):
+
+| Trade | Standalone CVA | Standalone DVA | Standalone FBA | Standalone FCA | Allocated CVA | Allocated DVA |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| GBPUSD_FWD_1Y | 7,316.35 | 2,180.20 | 1,067.27 | -1,208.99 | 769.49 | 5,046.41 |
+| Swap_1 | 111,812.99 | 184,364.65 | 87,548.24 | -17,176.84 | 16,981.82 | -3,110.13 |
+| Swap_2 | 67,819.61 | 97,274.44 | 45,857.20 | -10,607.96 | -19,081.75 | 18,362.95 |
+| Swap_3 | 70,422.65 | 90,257.11 | 42,893.21 | -11,131.64 | 21,776.84 | 2,251.07 |
+
+The Python report does not yet produce these standalone per-trade XVA fields or
+the marginal allocations, and its exposure output does not expose the pathwise
+collateral-adjusted allocation inputs needed to reproduce ORE's Marginal
+method. No synthetic trade rows are emitted. The row-coverage assertion stays
+red and XVA file-level acceptance remains closed. Adding pathwise curve states
+to ORE's current aggregation scenario report would still not produce coupon
+PV decomposition; that would require separate instrument-level valuation
+instrumentation, so it was not attempted in this pass.
 
 ## Cap/floor fresh-baseline values
 

@@ -26,7 +26,11 @@ if str(TOOLS_DIR) not in sys.path:
     sys.path.insert(0, str(TOOLS_DIR))
 
 from py_ore_tools import ore_snapshot_cli
-from scripts.run_mixed_rates_fx_xva_diagnostic import _compare_paired_cube_paths, _xva_report_row_keys
+from scripts.run_mixed_rates_fx_xva_diagnostic import (
+    _compare_paired_cube_paths,
+    _ore_xva_allocation_method,
+    _xva_report_row_keys,
+)
 
 REAL_CASE_XML = (
     TOOLS_DIR
@@ -261,7 +265,7 @@ def _patch_swap_floating_tenor(xml_text: str, tenor: str) -> str:
 
 
 class TestOreSnapshotCli(unittest.TestCase):
-    def test_mixed_xva_comparator_keys_aggregate_and_allocated_trade_rows(self):
+    def test_mixed_xva_comparator_detects_missing_trade_allocation_rows(self):
         python_rows = [
             {"#TradeId": "", "NettingSetId": "CPTY_A"},
         ]
@@ -279,6 +283,22 @@ class TestOreSnapshotCli(unittest.TestCase):
             ("CPTY_A", "Swap_3"),
             ("CPTY_A", "GBPUSD_FWD_1Y"),
         })
+
+    def test_xva_diagnostic_reads_allocation_method_from_fresh_baseline_input(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            case_root = Path(tmp) / "Examples" / "Case"
+            input_dir = case_root / "Input"
+            native_output = case_root / "Output" / "fresh-ore"
+            input_dir.mkdir(parents=True)
+            native_output.mkdir(parents=True)
+            (input_dir / "ore.xml").write_text(
+                "<ORE><Analytics><Analytic type='xva'>"
+                "<Parameter name='allocationMethod'>Marginal</Parameter>"
+                "</Analytic></Analytics></ORE>",
+                encoding="utf-8",
+            )
+
+            self.assertEqual(_ore_xva_allocation_method(native_output), "Marginal")
 
     def test_paired_active_csa_comparison_uses_native_numeraire_and_both_sticky_mark_candidates(self):
         with tempfile.TemporaryDirectory() as tmp:

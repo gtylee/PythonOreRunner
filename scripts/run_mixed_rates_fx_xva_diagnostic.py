@@ -215,6 +215,18 @@ def _xva_report_row_keys(rows: list[dict[str, str]]) -> set[tuple[str, str]]:
     }
 
 
+def _ore_xva_allocation_method(ore_output: Path) -> str | None:
+    """Read the allocation method from the native baseline's input XML."""
+    ore_xml = ore_output.parent.parent / "Input" / "ore.xml"
+    if not ore_xml.is_file():
+        return None
+    root = ET.parse(ore_xml).getroot()
+    value = root.findtext(
+        "./Analytics/Analytic[@type='xva']/Parameter[@name='allocationMethod']"
+    )
+    return value.strip() if value and value.strip() else "None"
+
+
 def _build_diagnostic(python_artifacts: Path, ore_output: Path) -> dict[str, Any]:
     py_npv_path = python_artifacts / "npv.csv"
     ore_npv_path = ore_output / "npv.csv"
@@ -249,7 +261,8 @@ def _build_diagnostic(python_artifacts: Path, ore_output: Path) -> dict[str, Any
         }
     py_xva_total = py_xva_rows[0]
     # ORE's first row is the netting-set aggregate (blank TradeId), followed by
-    # allocated trade rows. Python currently emits the netting-set row only.
+    # trade rows with standalone XVA plus separately allocated CVA/DVA fields.
+    # Python currently emits the netting-set row only.
     ore_xva_total = next(
         (row for row in ore_xva_rows if not str(row.get("#TradeId") or row.get("TradeId") or "").strip()),
         ore_xva_rows[0],
@@ -304,6 +317,12 @@ def _build_diagnostic(python_artifacts: Path, ore_output: Path) -> dict[str, Any
             "python_row_keys": sorted(py_xva_keys),
             "ore_only_row_keys": sorted(ore_xva_keys - py_xva_keys),
             "python_only_row_keys": sorted(py_xva_keys - ore_xva_keys),
+            "ore_allocation_method": _ore_xva_allocation_method(ore_output),
+            "native_trade_rows_include": [
+                "standalone CVA/DVA/FBA/FCA and survival variants",
+                "AllocatedCVA/AllocatedDVA from allocated exposure profiles",
+            ],
+            "python_trade_rows_present": any(trade_id for _, trade_id in py_xva_keys),
             "aggregate_fields": {
                 field: {
                     "python": _number(py_xva_total, field),
