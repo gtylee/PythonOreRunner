@@ -670,6 +670,40 @@ def _is_target_holiday(d: date) -> bool:
     return False
 
 
+def _is_uk_holiday(d: date) -> bool:
+    """UK settlement/exchange holidays used by QuantLib's UnitedKingdom calendar."""
+    weekday = d.weekday()
+    if weekday >= 5:
+        return True
+    # New Year's Day, moved to Monday when it falls on a weekend.
+    if (d.month, d.day) == (1, 1) or (d.month, d.day) in ((1, 2), (1, 3)) and weekday == 0:
+        return True
+    easter = _easter_sunday(d.year)
+    if d in (easter - timedelta(days=2), easter + timedelta(days=1)):
+        return True
+    # Early May bank holiday, including the VE Day substitutions.
+    if d.month == 5 and ((d.day <= 7 and weekday == 0 and d.year != 1995 and d.year != 2020)
+                         or (d.day == 8 and d.year in (1995, 2020, 2023))):
+        return True
+    # Spring bank holiday and Jubilee substitutions.
+    if d.year not in (2002, 2012, 2022) and d.month == 5 and d.day >= 25 and weekday == 0:
+        return True
+    if (d.year, d.month, d.day) in {
+        (2002, 6, 3), (2002, 6, 4), (2012, 6, 4), (2012, 6, 5),
+        (2022, 6, 2), (2022, 6, 3),
+        (2011, 4, 29), (2022, 9, 19),
+    }:
+        return True
+    if d.month == 8 and d.day >= 25 and weekday == 0:
+        return True
+    # Christmas and Boxing Day, including their Monday/Tuesday substitutes.
+    if (d.month, d.day) in ((12, 25), (12, 26)):
+        return True
+    if d.month == 12 and d.day in (27, 28) and weekday in (0, 1):
+        return True
+    return (d.year, d.month, d.day) == (1999, 12, 31)
+
+
 def _observed_fixed_holiday(d: date, month: int, day: int) -> bool:
     actual = date(d.year, month, day)
     observed = actual
@@ -735,6 +769,8 @@ def _is_business_day(d: date, calendar: str) -> bool:
         if c == "TARGET" and _is_target_holiday(d):
             return False
         if c in {"US", "USD", "USNY", "NYSE", "US-GOVERNMENTBOND"} and _is_us_holiday(d):
+            return False
+        if c in {"UK", "UNITEDKINGDOM", "LONDON", "LSE", "LONDON STOCK EXCHANGE", "GBP"} and _is_uk_holiday(d):
             return False
     return True
 

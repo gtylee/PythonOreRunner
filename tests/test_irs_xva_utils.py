@@ -6,6 +6,8 @@ import xml.etree.ElementTree as ET
 import numpy as np
 
 from pythonore.compute.irs_xva_utils import _discount_bond_block
+from pythonore.compute.irs_xva_utils import _advance_business_days
+from pythonore.compute.irs_xva_utils import _is_business_day
 from pythonore.compute.irs_xva_utils import expand_leg_notionals
 from pythonore.compute.irs_xva_utils import interpolate_linear_flat
 from ore_curve_fit_parity.interpolation import build_cubic_discount_interpolator, build_log_linear_discount_interpolator
@@ -21,6 +23,14 @@ from py_ore_tools.irs_xva_utils import (
     swap_npv_from_ore_legs_dual_curve,
 )
 from py_ore_tools.lgm import LGM1F, LGMParams
+
+
+def test_uk_calendar_skips_good_friday_for_libor_fixing_lag():
+    # The USD-LIBOR-3M coupon accrual starts on Tuesday 23 Apr 2019. QuantLib's
+    # UK calendar treats Good Friday (19 Apr) and Easter Monday as holidays.
+    assert not _is_business_day(date(2019, 4, 19), "UK")
+    assert _is_business_day(date(2019, 4, 18), "UK")
+    assert _advance_business_days(date(2019, 4, 23), -2, "UK") == date(2019, 4, 17)
 
 
 def _payer_swap_npv_reference(model, p0, fixed_dates, float_dates, t, x_t, fixed_rate, trade_def):

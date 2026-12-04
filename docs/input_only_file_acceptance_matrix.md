@@ -1009,13 +1009,37 @@ the largest absolute sample-0 difference across the dates:
 | Swap_2 | 2016-02-19: `€1,282,963` / `€1,284,437` / `-€1,474` | 2025-02-05: `-€627,012` / `-€553,691` / `-€73,320` |
 | Swap_3 | 2016-02-19: `€1,588,066` / `€1,586,813` / `+€1,252` | 2017-02-06: `€880,279` / `€832,009` / `+€48,270` |
 
-The trace exposes ORE's per-coupon fixing, amount, accrual, and discount
-factor for the paired path. For example, the first live GBP floating coupon
-for Swap_1 uses a previously fixed 2015-09-07 reset; the next coupon's reset
-is 2016-03-07 and its ORE path rate is `0.00853439`. This confirms the flow
-dates and fixing state needed for a deeper coupon-by-coupon cross-engine
-comparison, but does not identify a source-grounded correction: Python's
-paired marks remain aggregate at the runner boundary, so there is no aligned
-Python coupon contribution to isolate the first cause. No production valuation
-change is justified from this trace alone. Active-CSA parity remains
+The offline Python coupon trace now records the same sample-0 coupon arrays.
+It aligns schedules by trade, observation, closeout, leg, payment date and
+accrual period rather than using Python's filtered flow index. It uses exact
+simulation observation dates and resolves native closeout dates from the
+separate ORE trace. The trace wrapper changes no pricing code and does not
+make native artifacts available to the Python process.
+
+For both active CSA and inactive CSA, the fresh native baseline matched the
+Python coupon trace on 2,018 coupon/date rows; 1,352 Python coupon rows remain
+unmatched by the offline date keys and are excluded from residual statistics.
+On matched rows, fixed coupon amounts agree within `5.1e-9` currency units.
+Floating coupon amount RMSEs are `€14,906` for Swap_1, `€9,915` for Swap_2,
+and `$12,111` for Swap_3. The maximum absolute discount-factor gaps by trade
+are `0.003253`, `0.002493`, and `0.001562`; the largest normalized coupon PV
+gap is `€58,343` on Swap_1. This separates the issue: static fixed coupon
+amounts and date/leg mapping now check out, while simulated discount factors
+and floating amounts remain materially different. No source-supported cause
+for those remaining pathwise market-state differences was established, so no
+pricing adjustment was made.
+
+The date-level trace did reveal one concrete fixing-calendar defect. For the
+USD-LIBOR-3M coupon accrued from 23 Apr 2019, the Python UK-calendar helper
+previously returned 19 Apr, while native ORE returned 17 Apr because Good
+Friday and Easter Monday are UK holidays. Python's business-day logic now
+follows QuantLib's UK calendar holiday rules for this date, and all 2,018
+matched rows have equal fixing dates. The monthly exposure grid has no date
+between the old and corrected fixing dates, so this fix does not change the
+measured coupon amounts or XVA for this fixture.
+
+The paired Python coupon arrays are identical with active CSA and no CSA
+(maximum difference zero for amount, discount factor, FX, numeraire and
+normalized PV). The residual therefore originates in valuation-state
+construction, before collateral aggregation; active-CSA parity remains
 diagnostic-only and the acceptance gate stays closed.
