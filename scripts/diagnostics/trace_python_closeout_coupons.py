@@ -224,6 +224,7 @@ def _capture_coupon_rows(path_index: int, allowed_trades: set[str], leg_indices:
                 torch_captures.append({
                     "trade_id": trade_id,
                     "path_index": p,
+                    "floating_leg_index": leg_indices.get((trade_id, "FLOATING")),
                     "eval_times": eval_times.tolist(),
                     "observation_times": _numpy(inputs.observation_times).tolist(),
                     "observation_closeout_times": _numpy(inputs.observation_closeout_times).tolist(),
@@ -232,6 +233,14 @@ def _capture_coupon_rows(path_index: int, allowed_trades: set[str], leg_indices:
                     "curve_reference_dates": [_as_date(pricer, snapshot, float(t)) for t in _numpy(ref_times)],
                     "evaluation_dates": [_as_date(pricer, snapshot, float(t)) for t in eval_times],
                     "model_state_x": path_slice("x"),
+                    "fixed_cashflow_amount": _numpy(legs.get("fixed_amount", [])).tolist(),
+                    "fixed_pay_times": _numpy(legs.get("fixed_pay_time", [])).tolist(),
+                    "fixed_pay_dates": [
+                        _as_date(pricer, snapshot, float(t))
+                        for t in _numpy(legs.get("fixed_pay_time", []))
+                    ],
+                    "fixed_discount_df_payment": path_slice("fixed_disc"),
+                    "fixed_live_mask": _numpy(local.get("fixed_live", [])).tolist(),
                     "floating_forward": path_slice("fwd"),
                     "forward_df_start": path_slice("p_ts_f"),
                     "forward_df_end": path_slice("p_te_f"),
@@ -563,32 +572,53 @@ def _compare_traces(
 
 
 def _compare_torch_forward_traces(torch_captures, ore_flows):
-    """Compare matched Torch projected fixings with separate native trace rows."""
+    """Compare sticky Torch closeout coupons to native observation/closeout rows."""
     comparisons = []
     seen = set()
     for capture in torch_captures:
-        eval_indices = {str(d): i for i, d in enumerate(capture["evaluation_dates"])}
+        closeout_indices = {
+            (str(reference_date), str(evaluation_date)): i
+            for i, (reference_date, evaluation_date) in enumerate(
+                zip(capture["curve_reference_dates"], capture["evaluation_dates"])
+            )
+        }
         fixing_indices: dict[str, int] = {}
         for i, value in enumerate(capture.get("fixing_dates", [])):
             if value:
                 fixing_indices.setdefault(str(value), i)
+        pay_indices: dict[str, int] = {}
+        for i, value in enumerate(capture.get("pay_dates", [])):
+            if value:
+                pay_indices.setdefault(str(value), i)
         for flow in ore_flows:
-            if flow.get("trade_id") != capture.get("trade_id") or int(flow.get("leg_index", -1)) != 1:
+            if (
+                flow.get("trade_id") != capture.get("trade_id")
+                or int(flow.get("leg_index", -1)) != int(capture.get("floating_leg_index", -99))
+            ):
                 continue
             fixing_date = flow.get("fixing_date")
             closeout_date = flow.get("closeout_date")
+            observation_date = flow.get("observation_date")
             native_rate = flow.get("rate")
-            if fixing_date not in fixing_indices or closeout_date not in eval_indices or native_rate is None:
+            if (
+                fixing_date not in fixing_indices
+                or (str(observation_date), str(closeout_date)) not in closeout_indices
+                or native_rate is None
+            ):
                 continue
+            row = closeout_indices[(str(observation_date), str(closeout_date))]
             key = (
                 capture.get("trade_id"), capture.get("path_index"),
-                flow.get("observation_date"), closeout_date, fixing_date,
+                observation_date, closeout_date, fixing_date, flow.get("pay_date"),
             )
             if key in seen:
                 continue
             seen.add(key)
-            python_rate = float(
-                capture["floating_forward"][eval_indices[closeout_date]][fixing_indices[fixing_date]]
+            python_rate = float(capture["floating_forward"][row][fixing_indices[fixing_date]])
+            pay_index = pay_indices.get(str(flow.get("pay_date")))
+            python_df = (
+                float(capture["discount_df_payment"][row][pay_index])
+                if pay_index is not None else None
             )
             comparisons.append({
                 "trade_id": capture["trade_id"],
@@ -599,6 +629,12 @@ def _compare_torch_forward_traces(torch_captures, ore_flows):
                 "python_forward": python_rate,
                 "ore_forward": float(native_rate),
                 "gap_bp": (python_rate - float(native_rate)) * 1.0e4,
+                "python_discount_factor": python_df,
+                "ore_discount_factor": _float_or_none(flow.get("df")),
+                "discount_factor_gap": (
+                    python_df - float(flow["df"])
+                    if python_df is not None and _float_or_none(flow.get("df")) is not None else None
+                ),
             })
     gaps = np.asarray([row["gap_bp"] for row in comparisons], dtype=float)
     return {
@@ -606,6 +642,21 @@ def _compare_torch_forward_traces(torch_captures, ore_flows):
         "forward_bias_bp": float(np.mean(gaps)) if gaps.size else None,
         "forward_rmse_bp": float(np.sqrt(np.mean(gaps * gaps))) if gaps.size else None,
         "forward_max_abs_gap_bp": float(np.max(np.abs(gaps))) if gaps.size else None,
+        "discount_factor_comparisons": [
+            row for row in comparisons if row["discount_factor_gap"] is not None
+        ],
+        "discount_factor_bias": (
+            float(np.mean([row["discount_factor_gap"] for row in comparisons if row["discount_factor_gap"] is not None]))
+            if any(row["discount_factor_gap"] is not None for row in comparisons) else None
+        ),
+        "discount_factor_rmse": (
+            float(np.sqrt(np.mean(np.square([row["discount_factor_gap"] for row in comparisons if row["discount_factor_gap"] is not None]))))
+            if any(row["discount_factor_gap"] is not None for row in comparisons) else None
+        ),
+        "discount_factor_max_abs_gap": (
+            float(np.max(np.abs([row["discount_factor_gap"] for row in comparisons if row["discount_factor_gap"] is not None])))
+            if any(row["discount_factor_gap"] is not None for row in comparisons) else None
+        ),
         "forward_comparisons": comparisons,
     }
 

@@ -1153,34 +1153,41 @@ paired closeout investigation or establish XVA parity.
 
 ### Fresh default Torch/MPS closeout component trace (4 Dec 2026)
 
-I reran the ordinary Python CLI diagnostic from a newly copied input-only
-`ExposureWithCollateral` tree (no native output directory available to the
-Python process), with 128 Sobol bridge paths and seed 42. The runner selected
-Torch/MPS. An offline comparator then matched its captured path-0 arrays to a
-separate native ORE diagnostic by trade, evaluation/closeout date, fixing date
-and payment date. This is sample-0 component evidence, not Monte Carlo XVA
-acceptance.
+The ordinary CLI was run from a newly copied input-only `ExposureWithCollateral`
+tree with 128 paths and seed 42; it selected Torch/MPS. Native ORE ran separately,
+and its diagnostic output was read only by the offline comparator. The comparator
+now matches sticky rows on both observation (curve-reference) date and closeout
+evaluation date, and uses each trade's actual floating-leg index and payment date.
+This corrects the prior pass, which accidentally paired a normal valuation row
+with a sticky closeout row.
 
-At the first Swap_1 closeout (valuation 19 Feb 2016, sticky closeout 4 Mar
-2016), the sampled scenario-curve nodes are already very close. For 3M, 6M,
-1Y and 2Y, Python minus ORE node DF differences are at most `1.95e-6` on the
-discount curve and `2.32e-7` on the forwarding curve. Yet matched future coupon
-payment DFs across the sample retain a positive bias: for Swap_1 the DF bias
-is `+0.000506`, RMSE `0.000565`, maximum `0.001018`; Swap_2 `+0.000283`,
-`0.000392`, `0.000912`; Swap_3 `+0.000846`, `0.000859`, `0.001302`.
-Matched projected forward differences are smaller but nonzero: bias/RMSE/max
-are `-0.56/0.94/2.81` bp for Swap_1, `-0.79/2.01/9.47` bp for Swap_2, and
-`-0.77/1.71/5.68` bp for Swap_3. These component differences explain why
-close node agreement alone does not establish coupon-mark parity.
+Across 839 matched future floating coupons for path 0, Python-minus-ORE projected
+forward bias/RMSE/maximum absolute gap are `-0.0474/0.0813/0.3770` bp. Payment-DF
+bias/RMSE/maximum are `-3.53e-6/1.52e-5/0.0002059`. These small projected-rate
+residuals do not explain the much larger later coupon amount differences. On the
+6 Feb 2023 observation / 21 Feb 2023 sticky mark, Swap_1's 2023-03-06 coupon
+amount is `€424,074.84` in unmodified Python versus `€476,752.23` in the matched
+native row. Coupon payment and fixing dates are aligned, so this points to
+realized-fixing history, not projected forward interpolation. A discarded trial
+that used the next
+Python reporting valuation date as ORE's fixing update changed Python to
+`€494,696.25`, overshooting native; it was not a valid fix. Native historical
+fixings were not queried by the current diagnostic, so these amounts locate the
+discrepancy but do not yet identify its exact assigned-rate value.
 
-The fresh Python run still shows the previously measured Swap_1 path-0
-normalized-mark residual (bias `-€19,996`, RMSE `€30,842`, maximum `€83,193`
-on 26 future closeout dates). This trace rules out a large sampled-node
-mismatch as the immediate cause for Swap_1. It points to date/tenor handling
-between sampled curve nodes and coupon payment/fixing dates, with smaller
-forward differences also present. The paired state and numeraire path have not
-been shown to diverge in this pass. I found no source-backed basis to change
-interpolation or shift dates, so made no valuation change; active-CSA exposure
-and XVA remain diagnostic and gated. A safe next step is a native-vs-Torch
-comparison at each exact coupon start, end and payment tenor using the same
-scenario date, before altering the interpolation convention.
+ORE source explains the mechanism: `FixingManager::update()` is called from
+`ScenarioSimMarket::postUpdate()` for each simulation scenario date. Its
+`applyFixings(start,end)` obtains one fixing at the adjusted interval end and
+assigns it to required fixing dates in that interval. Sticky closeout calls do
+not advance the fixing manager. Python's process state grid has 53 points in this
+case, while the ORE process grid includes the denser union of scenario and
+instrument dates (291 points). A trial that assigned fixings using only Python's
+27 reporting valuation dates changed 128-path CVA from `€13,295.76` to
+`€12,767.92`, but that does not reproduce ORE's 291-date update sequence and is
+not accepted as a fix. The trial code was discarded; no valuation change remains.
+
+**Next step:** capture the actual ORE fixing-manager updates (fixing date, update
+interval, assigned rate) for the selected path, then construct a Python state and
+fixing grid with the same dated process nodes and Sobol coordinate mapping. Only
+then can realized coupon marks be compared pathwise and a correction validated.
+Exposure/XVA acceptance remains gated; no native artifacts are runtime inputs.
