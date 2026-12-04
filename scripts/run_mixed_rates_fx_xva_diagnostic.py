@@ -10,6 +10,7 @@ import argparse
 import csv
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -350,8 +351,13 @@ def _compare_paired_cube_paths(python_artifacts: Path, ore_output: Path) -> dict
             (node.findtext("./ActiveCSAFlag") or "false").strip().lower() == "true"
             for node in netting_root.findall("./NettingSet")
         )
-    depth = 1 if active_csa else 0
-    grouped: dict[tuple[str, str, str], list[tuple[int, float]]] = {}
+    simulation_xml = input_dir / "simulation.xml"
+    closeout_lag = ""
+    if simulation_xml.is_file():
+        sim_root = ET.parse(simulation_xml).getroot()
+        closeout_lag = (sim_root.findtext("./Parameters/CloseOutLag") or "").strip()
+    depth = 1 if active_csa and closeout_lag else 0
+    grouped: dict[tuple[str, str, str], list[tuple[int, str, float]]] = {}
     with rawcube_path.open(newline="", encoding="utf-8") as handle:
         for row in csv.DictReader(handle):
             key = (
@@ -360,48 +366,111 @@ def _compare_paired_cube_paths(python_artifacts: Path, ore_output: Path) -> dict
                 str(row.get("Depth") or "0"),
             )
             try:
-                grouped.setdefault(key, []).append((int(row.get("Sample", "0")), float(row["Value"])))
+                grouped.setdefault(key, []).append((
+                    int(row.get("Sample", "0")),
+                    str(row.get("DateIndex", "")),
+                    float(row["Value"]),
+                ))
             except (KeyError, ValueError):
                 continue
-    ore_paths = {
-        key: np.asarray([value for _, value in sorted(values)], dtype=float)
-        for key, values in grouped.items()
-    }
+    # With close-out lag, ORE stores the close-out NPV multiplied by the
+    # valuation-date numeraire. Match NettedExposureCalculator's report value
+    # by dividing rawcube depth 1 by that same-date numeraire.
+    numeraire_by_date_sample: dict[tuple[str, str], float] = {}
+    scenario_data = ore_output / "scenariodata.csv.gz"
+    if depth == 1 and scenario_data.is_file():
+        lines = scenario_data.read_text(encoding="utf-8").splitlines()
+        numeraire_key = None
+        key_index = 0
+        data_lines = []
+        for line in lines:
+            if line.startswith("#date,"):
+                data_lines.append(line[1:])
+            elif line.startswith("# "):
+                match = re.match(r"#\s*(\d+),", line)
+                if match and int(match.group(1)) == 2:
+                    numeraire_key = key_index
+                if match:
+                    key_index += 1
+            elif line and not line.startswith("#"):
+                data_lines.append(line)
+        if numeraire_key is not None:
+            for row in csv.DictReader(data_lines):
+                if row.get("key") == str(numeraire_key):
+                    try:
+                        numeraire_by_date_sample[(str(row["date"]), str(row["sample"]))] = float(row["value"])
+                    except (KeyError, ValueError):
+                        continue
+
+    ore_paths: dict[tuple[str, str, str], np.ndarray] = {}
+    for key, values in grouped.items():
+        ordered = sorted(values)
+        normalized = []
+        for sample, date_index, value in ordered:
+            if depth == 1 and numeraire_by_date_sample:
+                numeraire = numeraire_by_date_sample.get((date_index, str(sample - 1)))
+                if numeraire is None or abs(numeraire) <= 1.0e-14:
+                    normalized = []
+                    break
+                value /= numeraire
+            normalized.append(value)
+        if normalized:
+            ore_paths[key] = np.asarray(normalized, dtype=float)
+
+    def _summarize_path_pair(day: str, python: np.ndarray, native: np.ndarray) -> dict[str, Any]:
+        diff = python - native
+        correlation = (
+            float(np.corrcoef(python, native)[0, 1])
+            if python.size > 1 and np.std(python) > 0.0 and np.std(native) > 0.0
+            else None
+        )
+        return {
+            "date": str(day),
+            "paths": int(python.size),
+            "mean_bias": float(np.mean(diff)),
+            "rmse": float(np.sqrt(np.mean(diff * diff))),
+            "max_abs_difference": float(np.max(np.abs(diff))),
+            "correlation": correlation,
+        }
     comparisons: dict[str, Any] = {}
     for trade_id, payload in sorted(py_payloads.items()):
         dates = list(payload.get("closeout_dates") or [])
-        matrix = np.asarray(payload.get("closeout_npv_paths", []), dtype=float)
-        points = []
-        if matrix.ndim == 2:
-            for index, day in enumerate(dates):
-                if index >= matrix.shape[0]:
-                    break
-                native = ore_paths.get((trade_id, str(day), str(depth)))
-                python = matrix[index, :]
-                if native is None or native.size != python.size or not python.size:
-                    continue
-                diff = python - native
-                correlation = (
-                    float(np.corrcoef(python, native)[0, 1])
-                    if python.size > 1 and np.std(python) > 0.0 and np.std(native) > 0.0
-                    else None
-                )
-                points.append({
-                    "date": str(day),
-                    "paths": int(python.size),
-                    "mean_bias": float(np.mean(diff)),
-                    "rmse": float(np.sqrt(np.mean(diff * diff))),
-                    "max_abs_difference": float(np.max(np.abs(diff))),
-                    "correlation": correlation,
-                })
-        comparisons[trade_id] = {
-            "paired_dates": len(points),
-            "python_dates": len(dates),
-            "first_date": points[0] if points else None,
-            "worst_rmse": max(points, key=lambda point: point["rmse"]) if points else None,
-            "max_rmse": max((point["rmse"] for point in points), default=None),
+        methods = {
+            "closeout_date_value": payload.get("closeout_npv_paths"),
+            "valuation_date_with_closeout_state": payload.get("sticky_closeout_npv_paths"),
         }
-    return {"available": True, "depth": depth, "active_csa": active_csa, "trades": comparisons}
+        method_results = {}
+        for method, raw_matrix in methods.items():
+            matrix = np.asarray(raw_matrix or [], dtype=float)
+            points = []
+            if matrix.ndim == 2:
+                for index, day in enumerate(dates):
+                    if index >= matrix.shape[0]:
+                        break
+                    native = ore_paths.get((trade_id, str(day), str(depth)))
+                    python = matrix[index, :]
+                    if native is None or native.size != python.size or not python.size:
+                        continue
+                    points.append(_summarize_path_pair(str(day), python, native))
+            method_results[method] = {
+                "paired_dates": len(points),
+                "first_date": points[0] if points else None,
+                "worst_rmse": max(points, key=lambda point: point["rmse"]) if points else None,
+                "max_rmse": max((point["rmse"] for point in points), default=None),
+            }
+        comparisons[trade_id] = {
+            "python_dates": len(dates),
+            "native_numeraire_adjusted": bool(depth == 1 and numeraire_by_date_sample),
+            "methods": method_results,
+        }
+    return {
+        "available": True,
+        "depth": depth,
+        "active_csa": active_csa,
+        "closeout_lag": closeout_lag or None,
+        "native_closeout_mark_normalization": "rawcube / valuation_date_numeraire" if depth == 1 else "rawcube NPV",
+        "trades": comparisons,
+    }
 
 
 def main() -> int:

@@ -6923,7 +6923,10 @@ def _compute_portfolio_xva_case(
         diagnostics["python_npv_cube_paths"] = {
             trade_id: {
                 key: payload[key]
-                for key in ("npv_paths", "closeout_npv_paths", "dates", "closeout_dates")
+                for key in (
+                    "npv_paths", "closeout_npv_paths", "sticky_closeout_npv_paths",
+                    "dates", "closeout_dates",
+                )
                 if key in payload
             }
             for trade_id, payload in dict(npv_cube_payload or {}).items()

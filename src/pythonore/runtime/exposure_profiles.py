@@ -147,6 +147,12 @@ def build_ore_exposure_profile_from_paths(
     closeout_epe = _mean_positive(close)
     closeout_ene = _mean_negative(close)
     pfe = ore_pfe_quantile(close, pfe_quantile)
+    # ORE reports valuation-date exposure from the cube's t0 NPV. The first
+    # closeout mark is a future MPOR value and must not replace t0 exposure.
+    if val.ndim == 2 and close.ndim == 2 and val.shape[0] and close.shape[0]:
+        closeout_epe[0] = valuation_epe[0]
+        closeout_ene[0] = valuation_ene[0]
+        pfe[0] = ore_pfe_quantile(val[:1, :], pfe_quantile)[0]
     return build_ore_exposure_profile_from_series(
         entity_id,
         exposure_dates,

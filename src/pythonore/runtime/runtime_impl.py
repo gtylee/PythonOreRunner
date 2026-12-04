@@ -8301,6 +8301,10 @@ class PythonLgmAdapter:
             )
             valuation_paths_net = valuation_paths - collateral_paths
             closeout_paths_net = closeout_paths - collateral_paths
+            # The time-zero row in ORE exposure reports always uses today's
+            # cube NPV; closeout values begin at the first future observation.
+            if closeout_paths_net.shape[0] and valuation_paths_net.shape[0]:
+                closeout_paths_net[0, :] = valuation_paths_net[0, :]
             valuation_epe_by_ns_paths[ns] = np.mean(np.maximum(valuation_paths_net, 0.0), axis=1)
             valuation_ene_by_ns_paths[ns] = np.mean(np.maximum(-valuation_paths_net, 0.0), axis=1)
             epe_by_ns_paths[ns] = np.mean(np.maximum(closeout_paths_net, 0.0), axis=1)

@@ -26,7 +26,7 @@ if str(TOOLS_DIR) not in sys.path:
     sys.path.insert(0, str(TOOLS_DIR))
 
 from py_ore_tools import ore_snapshot_cli
-from scripts.run_mixed_rates_fx_xva_diagnostic import _xva_report_row_keys
+from scripts.run_mixed_rates_fx_xva_diagnostic import _compare_paired_cube_paths, _xva_report_row_keys
 
 REAL_CASE_XML = (
     TOOLS_DIR
@@ -279,6 +279,55 @@ class TestOreSnapshotCli(unittest.TestCase):
             ("CPTY_A", "Swap_3"),
             ("CPTY_A", "GBPUSD_FWD_1Y"),
         })
+
+    def test_paired_active_csa_comparison_uses_native_numeraire_and_both_sticky_mark_candidates(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            python_artifacts = root / "python" / "Artifacts"
+            python_artifacts.mkdir(parents=True)
+            (python_artifacts / "summary.json").write_text(json.dumps({
+                "diagnostics": {
+                    "python_npv_cube_paths": {
+                        "T1": {
+                            "closeout_dates": ["2020-01-03"],
+                            "closeout_npv_paths": [[10.0, 20.0]],
+                            "sticky_closeout_npv_paths": [[30.0, 40.0]],
+                        }
+                    }
+                }
+            }), encoding="utf-8")
+            ore_case = root / "ore" / "Examples" / "Case"
+            input_dir = ore_case / "Input"
+            ore_output = ore_case / "Output" / "fresh-ore"
+            input_dir.mkdir(parents=True)
+            ore_output.mkdir(parents=True)
+            (input_dir / "ore.xml").write_text(
+                '<ORE><Analytics><Analytic type="xva"><Parameter name="csaFile">netting.xml</Parameter>'
+                '</Analytic></Analytics></ORE>', encoding="utf-8"
+            )
+            (input_dir / "netting.xml").write_text(
+                '<NettingSetDefinitions><NettingSet><ActiveCSAFlag>true</ActiveCSAFlag></NettingSet></NettingSetDefinitions>',
+                encoding="utf-8",
+            )
+            (input_dir / "simulation.xml").write_text(
+                '<Simulation><Parameters><CloseOutLag>2W</CloseOutLag></Parameters></Simulation>',
+                encoding="utf-8",
+            )
+            (ore_output / "rawcube.csv").write_text(
+                '#Id,NettingSet,DateIndex,Date,Sample,Depth,Value\n'
+                'T1,NS1,1,2020-01-03,1,1,5\n'
+                'T1,NS1,1,2020-01-03,2,1,40\n', encoding="utf-8"
+            )
+            (ore_output / "scenariodata.csv.gz").write_text(
+                '# dimDates : 1\n# dimSamples : 2\n# keys : 1\n# 2,\n'
+                '#date,sample,key,value\n1,0,0,0.5\n1,1,0,2.0\n', encoding="utf-8"
+            )
+
+            result = _compare_paired_cube_paths(python_artifacts, ore_output)
+            self.assertTrue(result["native_closeout_mark_normalization"].startswith("rawcube /"))
+            methods = result["trades"]["T1"]["methods"]
+            self.assertAlmostEqual(methods["closeout_date_value"]["first_date"]["rmse"], 0.0)
+            self.assertAlmostEqual(methods["valuation_date_with_closeout_state"]["first_date"]["rmse"], 20.0)
 
     def _fake_snapshot_computation(self, ore_xml: Path, *, trade_id: str = "SIFMA_SWAP") -> ore_snapshot_cli.SnapshotComputation:
         return ore_snapshot_cli.SnapshotComputation(
@@ -2943,6 +2992,22 @@ class TestOreSnapshotCli(unittest.TestCase):
             profile["time_weighted_basel_epe"][1],
             places=12,
         )
+
+    def test_path_profile_uses_valuation_npv_at_t0_instead_of_future_closeout_mark(self):
+        profile = ore_snapshot_cli.build_ore_exposure_profile_from_paths(
+            "T1",
+            ["2020-01-03", "2020-02-03"],
+            [0.0, 31.0 / 365.0],
+            np.asarray([[10.0, 30.0], [-5.0, 5.0]]),
+            np.asarray([[1000.0, 2000.0], [20.0, 40.0]]),
+            discount_factors=[1.0, 0.99],
+            pfe_quantile=0.95,
+            asof_date="2020-01-03",
+        )
+        self.assertEqual(profile["closeout_epe"][0], 20.0)
+        self.assertEqual(profile["closeout_ene"][0], 0.0)
+        self.assertEqual(profile["pfe"][0], 30.0)
+        self.assertEqual(profile["closeout_epe"][1], 30.0)
 
     def test_ore_pfe_quantile_matches_ore_rounding_and_floors_after_selection(self):
         samples = np.asarray([[-10.0, -5.0, -1.0, 2.0, 100.0]], dtype=float)
