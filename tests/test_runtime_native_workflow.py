@@ -4362,6 +4362,22 @@ def test_native_observation_grid_matches_ore_joint_currency_calendar():
     assert times[114] == pytest.approx(4.368852459016393)
 
 
+def test_ore_exposure_grid_accepts_explicit_composite_period_list():
+    from pythonore.compute import irs_xva_utils
+
+    simulation_xml = """<Simulation><Parameters>
+      <Grid>2W,1M,2M,1Y,1Y3M,2Y</Grid><Calendar>EUR,USD,GBP,CHF</Calendar>
+      <DayCounter>ActualActual(ISDA)</DayCounter>
+    </Parameters></Simulation>"""
+    _, dates = _parse_ore_exposure_date_grid_from_simulation_xml_text(
+        simulation_xml, "2016-02-05", irs_xva_utils
+    )
+    assert dates == (
+        "2016-02-05", "2016-02-19", "2016-03-07", "2016-04-05",
+        "2017-02-06", "2017-05-05", "2018-02-05",
+    )
+
+
 def test_native_observation_grid_rejects_unknown_calendar():
     from pythonore.compute import irs_xva_utils
 

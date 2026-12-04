@@ -583,11 +583,26 @@ has material residuals: CVA Python/ORE `€10,500.09/€5,913.41`, DVA
 trade-level differences. Production acceptance remains gated.
 
 A separate raw-input ORE run with ActiveCSAFlag=false and StickyDate 2W MPOR
-completed at 128 paths. Python correctly rejected the initial composite grid
-periods (`1Y3M`, `1Y6M`); its parser now supports concatenated year/month
-periods and a focused test covers their date construction. The subsequent
-Python attempt failed closed because the configured ORE multi-factor process
-grid does not equal the Python valuation grid. Therefore no no-CSA exposure
-comparison is claimed; the next diagnostic must reconcile those grid
-dimensions before it can distinguish closeout valuation from collateral
-aggregation. This case remains diagnostic-only.
+completed at 128 paths. This uncovered two independent parser gaps: composite
+periods (`1Y3M`, `1Y6M`) in the Sobol process grid, and explicit period lists
+in the exposure reporting grid. Both are now parsed from XML. The fresh Python
+CLI then completed input-only with a 53-point process grid and 27 reporting
+dates, matching the independent native date set exactly; report schemas also
+match. The paired no-CSA profile still has maximum date-wise EPE/ENE errors of
+`€95,405.75`/`€86,805.31` (first-date EPE error `-€53,845.12`). Python/ORE
+netting-set CVA is `€62,276.61/€62,827.95`, DVA
+`€79,480.39/€81,085.47`, FBA `€38,886.11/€39,178.13`, and FCA
+`-€9,982.52/-€10,056.66`. The exposure gap persists without active
+collateral, so it is not explained by CSA balance/netting aggregation alone;
+the remaining cause is in scenario valuation/closeout marks and/or XVA
+integration. The case remains diagnostic-only and production acceptance stays
+closed.
+
+The standalone NPV evidence narrows the next diagnostic. Native ORE pricing
+reports `Swap_3 NPV(Base)=€1,682,932.84`; Python standalone PV is
+`€1,682,933.86`, within about `€1.02`. Yet native ORE XVA t0 EPE is
+`€1,629,089.38`, while Python t0 EPE is `€1,682,934.50`. Thus the native
+simulation cube's t0 mark differs from standalone pricing by about `€53,843`.
+With no active CSA, this points next to simulation-cube valuation conventions
+and market state (including native `cubeNpvOverlay` behavior), before any
+collateral changes.

@@ -9270,14 +9270,16 @@ def _parse_ore_exposure_date_grid_from_simulation_xml_text(
     if not grid_txt:
         return None
     grid_parts = [x.strip() for x in grid_txt.split(",") if x.strip()]
-    if len(grid_parts) != 2:
-        return None
-    try:
-        n = int(float(grid_parts[0]))
-        amount, unit = irs_utils._parse_tenor_value_unit(grid_parts[1])
-    except Exception:
-        return None
-    if n <= 0 or amount <= 0:
+    repeating_grid: tuple[int, int, str] | None = None
+    if len(grid_parts) == 2:
+        try:
+            n = int(float(grid_parts[0]))
+            amount, unit = irs_utils._parse_tenor_value_unit(grid_parts[1])
+            if n > 0 and amount > 0:
+                repeating_grid = (n, amount, unit)
+        except Exception:
+            pass
+    if not grid_parts:
         return None
 
     calendar_name = (root.findtext("./Parameters/Calendar") or "TARGET").strip() or "TARGET"
@@ -9338,11 +9340,25 @@ def _parse_ore_exposure_date_grid_from_simulation_xml_text(
     grid_calendar = parse_calendar(calendar_name)
     asof_dt = irs_utils._parse_yyyymmdd(_normalize_asof_date(asof))
     ql_asof = irs_utils._ql_date_from_py(asof_dt)
-    ql_unit = {"D": ql.Days, "W": ql.Weeks, "M": ql.Months, "Y": ql.Years}[unit]
     dates: list[date] = [asof_dt]
-    for i in range(1, n + 1):
-        period = ql.Period(amount * i, ql_unit)
-        if unit == "D":
+    periods = []
+    if repeating_grid is not None:
+        n, amount, unit = repeating_grid
+        ql_unit = {"D": ql.Days, "W": ql.Weeks, "M": ql.Months, "Y": ql.Years}[unit]
+        periods = [ql.Period(amount * i, ql_unit) for i in range(1, n + 1)]
+    else:
+        for token in grid_parts:
+            components = list(re.finditer(r"(\d+)\s*([DWMY])", token.upper().replace(" ", "")))
+            compact = token.upper().replace(" ", "")
+            if not components or "".join(match.group(0) for match in components) != compact:
+                return None
+            period = ql.Period(0, ql.Days)
+            units = {"D": ql.Days, "W": ql.Weeks, "M": ql.Months, "Y": ql.Years}
+            for component in components:
+                period += ql.Period(int(component.group(1)), units[component.group(2)])
+            periods.append(period)
+    for period in periods:
+        if period.units() == ql.Days:
             adjusted = grid_calendar.adjust(ql_asof + period, ql.Following)
         else:
             adjusted = grid_calendar.advance(ql_asof, period, ql.Following, False)
