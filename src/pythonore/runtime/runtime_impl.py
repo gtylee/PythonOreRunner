@@ -1740,8 +1740,8 @@ class PythonLgmAdapter:
             ns_valuation_paths[ns] = ns_valuation_paths.get(ns, np.zeros_like(vals_xva_val)) + vals_xva_val
             ns_closeout_paths[ns] = ns_closeout_paths.get(ns, np.zeros_like(vals_xva_obs)) + vals_xva_obs
             ns_collateral_input_paths[ns] = ns_collateral_input_paths.get(
-                ns, np.zeros_like(vals[obs_idx, :])
-            ) + vals[obs_idx, :]
+                ns, np.zeros_like(vals_xva_val)
+            ) + vals_xva_val
             # Every path added to this netting set is now in the common base
             # numeraire, including products that do not have a product-specific
             # deflator.
@@ -8586,8 +8586,8 @@ class PythonLgmAdapter:
                 ns_valuation_paths[ns] = ns_valuation_paths.get(ns, np.zeros_like(v_xva_val)) + v_xva_val
                 ns_closeout_paths[ns] = ns_closeout_paths.get(ns, np.zeros_like(v_xva_obs)) + v_xva_obs
                 ns_collateral_input_paths[ns] = ns_collateral_input_paths.get(
-                    ns, np.zeros_like(v[obs_idx, :])
-                ) + v[obs_idx, :]
+                    ns, np.zeros_like(v_xva_val)
+                ) + v_xva_val
                 xva_deflated_by_ns[ns] = True
                 exposure_profiles_by_trade[spec.trade.trade_id] = trade_profile
 
@@ -8713,10 +8713,8 @@ class PythonLgmAdapter:
         collateral_paths_by_ns: Dict[str, np.ndarray] = {}
         for ns, valuation_paths in ns_valuation_paths.items():
             closeout_paths = ns_closeout_paths[ns]
-            # ORE builds collateral account paths from the raw default-date
-            # netting-set NPV cube. XVA exposure paths use a numeraire-adjusted
-            # measure, but feeding those deflated marks to margin calls changes
-            # both collateral balances and closeout exposure.
+            # ORE builds collateral account paths from the default-date cube
+            # cells, which already include FX conversion and numeraire division.
             collateral_input_paths = ns_collateral_input_paths.get(ns, valuation_paths)
             collateral_paths = _estimate_vm_collateral_paths(
                 snapshot,
@@ -10021,6 +10019,46 @@ def marginal_allocate_trade_exposure_profiles(
     return allocated
 
 
+def _netting_set_collateral_end_time(inputs: _PythonLgmInputs, netting_set: str) -> float | None:
+    """Approximate ORE's ``min(portfolio maturity, grid end) + MPOR`` time."""
+    payment_times: list[float] = []
+    for spec in inputs.trade_specs:
+        if str(spec.trade.netting_set) != str(netting_set):
+            continue
+        legs = spec.legs or {}
+        for key in ("fixed_pay_time", "float_pay_time", "pay_time"):
+            values = np.asarray(legs.get(key, []), dtype=float)
+            payment_times.extend(float(x) for x in values[np.isfinite(values)] if x >= 0.0)
+        for rate_leg in legs.get("rate_legs", ()):
+            values = np.asarray(rate_leg.get("pay_time", []), dtype=float)
+            payment_times.extend(float(x) for x in values[np.isfinite(values)] if x >= 0.0)
+        sticky = spec.sticky_state or {}
+        values = np.asarray(sticky.get("pay_time", []), dtype=float)
+        payment_times.extend(float(x) for x in values[np.isfinite(values)] if x >= 0.0)
+        product_maturity = getattr(spec.trade.product, "maturity_years", None)
+        if product_maturity is not None and np.isfinite(float(product_maturity)):
+            payment_times.append(max(float(product_maturity), 0.0))
+    if not payment_times or not np.asarray(inputs.valuation_times).size:
+        return None
+    portfolio_maturity = min(max(payment_times), float(np.max(inputs.valuation_times)))
+    return portfolio_maturity + max(float(inputs.mpor.mpor_years), 0.0)
+
+
+def _zero_collateral_after_account_close(
+    collateral_paths: np.ndarray, observation_times: Sequence[float], end_time: float | None
+) -> np.ndarray:
+    """ORE closes the CSA account one day after portfolio maturity plus MPOR."""
+    result = np.asarray(collateral_paths, dtype=float).copy()
+    if end_time is None:
+        return result
+    times = np.asarray(observation_times, dtype=float)
+    if result.ndim < 2 or result.shape[0] != times.size:
+        raise ValueError("collateral paths and observation times must share their date axis")
+    close_time = float(end_time) + 1.0 / 365.25
+    result[times >= close_time - 1.0e-12, ...] = 0.0
+    return result
+
+
 def _estimate_vm_collateral_paths(
     snapshot: XVASnapshot,
     netting_set: str,
@@ -10103,7 +10141,17 @@ def _estimate_vm_collateral_paths(
         )
         if result.ndim >= 2 and result.shape[0] and initial_report.shape[0]:
             result[0, :] = initial_report[0, :]
-        return result
+        return _zero_collateral_after_account_close(
+            result,
+            inputs.observation_times,
+            _netting_set_collateral_end_time(inputs, netting_set),
+        ) if inputs is not None else result
+    if inputs is not None:
+        return _zero_collateral_after_account_close(
+            collateral,
+            inputs.observation_times,
+            _netting_set_collateral_end_time(inputs, netting_set),
+        )
     return collateral
 
 

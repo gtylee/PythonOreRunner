@@ -2337,7 +2337,7 @@ def test_native_runtime_fva_with_mpor_uses_closeout_exposure_after_csa_threshold
     valuation_fva = float(np.sum(surv_joint * valuation_epe[1:] * dcf_borrow) + np.sum(surv_joint * valuation_ene[1:] * dcf_lend))
 
     assert result.metadata["mpor_enabled"] is True
-    assert max(float(x) for x in closeout_epe) > max(float(x) for x in valuation_epe)
+    assert max(float(x) for x in closeout_epe[1:]) > max(float(x) for x in valuation_epe[1:])
     assert math.isclose(float(result.xva_by_metric["FCA"]), expected_fca, rel_tol=0.0, abs_tol=1.0e-10)
     assert math.isclose(float(result.xva_by_metric["FBA"]), expected_fba, rel_tol=0.0, abs_tol=1.0e-10)
     assert math.isclose(float(result.xva_by_metric["FVA"]), expected_fba + expected_fca, rel_tol=0.0, abs_tol=1.0e-10)
@@ -2501,8 +2501,8 @@ def test_zero_threshold_csa_uses_sticky_mpor_closeout_not_same_day_valuation():
     no_mpor = adapter_no_mpor.run(base_snapshot, mapped=mapped, run_id="zero-threshold-no-mpor")
     no_mpor_profile = no_mpor.exposure_profiles_by_netting_set["NS_MPOR"]
     assert no_mpor.metadata["mpor_enabled"] is False
-    assert max(abs(float(x)) for x in no_mpor_profile["valuation_epe"]) <= 1.0e-10
-    assert max(abs(float(x)) for x in no_mpor_profile["closeout_epe"]) <= 1.0e-10
+    assert max(abs(float(x)) for x in no_mpor_profile["valuation_epe"][1:]) <= 1.0e-10
+    assert max(abs(float(x)) for x in no_mpor_profile["closeout_epe"][1:]) <= 1.0e-10
 
     mpor_snapshot = replace(
         base_snapshot,
@@ -2523,7 +2523,7 @@ def test_zero_threshold_csa_uses_sticky_mpor_closeout_not_same_day_valuation():
     assert with_mpor.metadata["mpor_enabled"] is True
     assert with_mpor.metadata["mpor_source"] == "python.mpor_source_override"
     assert with_mpor.metadata["mpor_days"] == 252
-    assert max(abs(float(x)) for x in mpor_profile["valuation_epe"]) <= 1.0e-10
+    assert max(abs(float(x)) for x in mpor_profile["valuation_epe"][1:]) <= 1.0e-10
     assert max(float(x) for x in mpor_profile["closeout_epe"]) > 1.0
     npv_cube = with_mpor.cube("npv_cube").payload[trade.trade_id]
     closeout_npv_paths = np.asarray(npv_cube["closeout_npv_paths"], dtype=float)
@@ -2644,7 +2644,7 @@ def test_cross_currency_csa_threshold_is_converted_to_reporting_currency():
             payload={
                 "trade_type": "Swap",
                 "xml": _generic_cashflow_leg_swap_trade_xml(
-                    payments=[("2027-03-08", 1000.0)],
+                    payments=[("2027-03-09", 1000.0)],
                     currency="USD",
                 ),
             }

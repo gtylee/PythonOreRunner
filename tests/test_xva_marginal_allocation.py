@@ -2,6 +2,8 @@ import numpy as np
 import pytest
 
 from pythonore.runtime.runtime_impl import (
+    _netting_set_collateral_end_time,
+    _zero_collateral_after_account_close,
     marginal_allocate_trade_exposure_profiles,
     normalize_ore_closeout_paths,
 )
@@ -38,6 +40,31 @@ def test_closeout_values_use_valuation_date_numeraire():
     np.testing.assert_allclose(adjusted, [[120.0, 120.0], [100.0, 100.0]])
     with pytest.raises(ValueError, match="must share"):
         normalize_ore_closeout_paths(closeout, np.ones((1, 2)))
+
+
+def test_csa_account_closes_after_portfolio_maturity_plus_mpor():
+    from types import SimpleNamespace
+
+    inputs = SimpleNamespace(
+        trade_specs=[
+            SimpleNamespace(
+                trade=SimpleNamespace(netting_set="NS1", product=None),
+                legs={"float_pay_time": np.array([1.0, 2.5])},
+                sticky_state=None,
+            )
+        ],
+        valuation_times=np.array([0.0, 3.0]),
+        mpor=SimpleNamespace(mpor_years=0.1),
+    )
+    end_time = _netting_set_collateral_end_time(inputs, "NS1")
+    assert end_time == 2.6
+
+    times = np.array([0.0, 2.6, 2.6 + 1.0 / 365.25, 2.7])
+    collateral = np.full((times.size, 2), 100.0)
+    closed = _zero_collateral_after_account_close(collateral, times, end_time)
+
+    np.testing.assert_allclose(closed[:2], 100.0)
+    np.testing.assert_allclose(closed[2:], 0.0)
 
 
 def test_marginal_allocation_uses_proportional_and_equal_split_branches():
