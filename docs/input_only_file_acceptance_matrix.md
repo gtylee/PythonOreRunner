@@ -682,14 +682,28 @@ converted value. Holding the native USD mark fixed, Python's FX rate
 `+€19,335`. This separates the FX conversion effect from the larger USD
 discounting/floating-mark gap; it does not attribute aggregate CVA linearly.
 
-An additional runtime trace found two Python pricing contexts for the same
-Swap_3 run. The second context still reports as-of Feb 5 and the same input
-spot/vol quotes, but its USD/EUR FX path starts at `0.88213933`, which is the
-first context's Feb 19 state rather than its initial `0.88312932`. Its value
-at the Feb 19 time row is `0.88109893`, the first context's Mar 4 state. This
-matches the observed FX path offset, but the caller that constructs this
-second path context has not yet been identified. No speculative path shift
-was applied.
+An instrumented runtime trace identified why two pricing-context calls appear
+for this trade. The ordinary call prices the main simulated paths. Only when
+`python.store_npv_cube_paths` is enabled with StickyDate MPOR, the caller at
+`runtime_impl.py:1702-1737` creates a diagnostic candidate: it copies the
+closeout scenario state into the corresponding observation row, including the
+shared FX `x`, `s` and `log_s` arrays, and reprices the trade to record
+`sticky_closeout_npv_paths`. This call is not used by ordinary XVA aggregation.
+Its row retains the observation date label while containing the later
+closeout state by design; it is not a second production simulation starting at
+a shifted spot. The ordinary FX path remains aligned to the process grid.
+
+For sample 0, the diagnostic candidate at the Feb 19 valuation row with the
+Mar 4 state gives USD `1,834,064.00` (fixed `8,227,794.50`, floating
+`-6,393,730.50`). The native Mar 4 sticky mark, valued with Feb 19 retained as
+the evaluation date, is USD `1,800,391.90` (fixed `8,223,378.81`, floating
+`-6,422,986.91`). The candidate's total is USD `33,672` higher; both legs
+contribute, chiefly the floating leg. The ordinary Python Mar 4 process-row
+mark is USD `1,824,089.00`. This confirms the candidate is a distinct
+valuation-date reprice diagnostic and does not resolve the native/Python
+scenario-mark difference. No production path shift or empirical adjustment
+was made; the exact conditional curve construction and FX level residual
+remain unresolved, and XVA acceptance remains closed.
 
 The fresh active-CSA raw-input run also completes with the configured ORE
 output path absent, and its schemas and 27 exposure dates match the independent
@@ -701,6 +715,10 @@ For no CSA, the same fresh run gives CVA `€62,267.62/€64,922.41`, DVA
 `-€9,981.07/-€10,377.74`; max EPE/ENE differences are
 `€105,474.40`/`€103,253.25`. Thus the market/FX mark issue is present in the
 no-CSA control, while the active-CSA aggregation adds a separate, larger CVA
-residual. Both cases remain diagnostic-only. Next trace the second Python
-pricing context back to its creator and establish whether its initial spot
-and time grid are intended to reset or must reuse the as-of path.
+residual. Both cases remain diagnostic-only. The second pricing-context
+question is resolved: it is the opt-in sticky-closeout candidate described
+above, not a shifted production path. The next experiment should compare the
+native applied conditional curve nodes and FX state against the candidate's
+valuation-date conditional market construction at matched states, then rerun
+both no-CSA and active-CSA comparisons only if a source-supported correction
+is found.
