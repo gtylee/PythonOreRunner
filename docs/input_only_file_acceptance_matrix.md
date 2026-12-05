@@ -1411,3 +1411,47 @@ The three focused fixing tests pass. A wider run of
 `test_lgm_torch_sensitivity.py` yielded 116 passed and 16 failed. The
 unchanged `2d13a0e9a` worktree under the same Python/QuantLib/Torch
 environment yielded 115 passed and the identical 16 failures.
+
+### Paired-path index and remaining ENE trace (5 December 2026)
+
+The offline coupon comparator previously ignored the native `sample` field.
+That allowed a selected Python path to be compared with whichever ORE sample
+was last parsed. It now matches the zero-based ORE diagnostic sample to the
+Python `path_index`; the native `rawcube.csv` label is one-based, so Python
+path 127 corresponds to raw-cube `Sample=128`. The Python runner still receives
+only a fresh copy of raw XML, market quotes, fixings and portfolio inputs; the
+native cube and diagnostic logs are read only by the offline comparator.
+
+The regression verifies that Python path 127 does not match an ORE trace that
+contains only sample 0. A fresh 1,024-path Python run confirms zero coupon
+matches for that pair. The path-0 control matches 522 coupons against the ORE
+sample-0 diagnostic. It still shows a maximum normalized coupon PV gap of
+`€58,341.64` (Swap_1, 6 September 2016 observation, 20 September closeout,
+5 September 2023 payment), so a valid path match does not imply valuation
+parity.
+
+For the no-CSA trade exposure profiles, the largest date-level ENE gaps are
+Swap_1 `-€6,159` on 5 February 2020, Swap_2 `-€2,903` on 5 February 2018,
+Swap_3 `-€3,109` on 5 January 2017 and the GBP/USD forward `+€3,691` on
+6 June 2016. The largest netting-set ENE gap is `-€5,577` on 6 February 2017.
+On the selected paired Python path 127, Swap_1's normalized sticky-closeout
+mark at 5 February 2020 is `-€1,252,244`; native raw-cube `Sample=128`,
+depth 1 is `-€1,060,405`. This is one tail path, not an estimate of the
+portfolio-average contribution.
+
+The model calibration comparison identifies a source-level difference behind
+the remaining rates-node drift. ORE's `LgmBuilder` calibrates the piecewise
+Hagan alpha directly in its LGM model. Python currently calibrates QuantLib
+GSR sigma and converts it to piecewise alpha by matching integrated state
+variance. On a fresh independent USD/GBP calibration, the largest alpha-bucket
+differences are `4.09e-5` (USD) and `4.72e-5` (GBP). At four years, Python's
+integrated variance is lower by `1.44e-6` for USD (0.21%) and `2.22e-6` for
+GBP (0.30%); EUR differs by only `1.64e-8`. This is consistent with the two
+calibration parameterizations, not evidence of an FX path mismatch. The next
+bounded pricing experiment is a Python-side bootstrap directly in ORE's
+piecewise Hagan alpha representation, validated on helper prices and paired
+trade marks. No C++ change or XVA acceptance change is included in this pass.
+
+Focused trace regressions: `tests/test_closeout_coupon_trace_diagnostic.py`
+reports 5 passed. The ordinary CLI remains diagnostic-only for these XVA
+cases.

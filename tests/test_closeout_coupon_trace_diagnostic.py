@@ -11,9 +11,10 @@ _DIAG = importlib.util.module_from_spec(_SPEC)
 _SPEC.loader.exec_module(_DIAG)
 
 
-def _python_row(leg_kind: str, sign: float, flow_index: int) -> dict:
+def _python_row(leg_kind: str, sign: float, flow_index: int, path_index: int = 0) -> dict:
     return {
         "trade_id": "Swap_1",
+        "path_index": path_index,
         "observation_date": "2016-02-19",
         "closeout_date": "2016-03-04",
         "leg_index": 0 if leg_kind == "FIXED" else 1,
@@ -33,9 +34,10 @@ def _python_row(leg_kind: str, sign: float, flow_index: int) -> dict:
     }
 
 
-def _ore_row(leg_index: int, flow_index: int, amount: float) -> dict:
+def _ore_row(leg_index: int, flow_index: int, amount: float, sample: int | None = None) -> dict:
     return {
         "trade_id": "Swap_1",
+        "sample": sample,
         "observation_date": "2016-02-19",
         "closeout_date": "2016-03-04",
         "leg_index": leg_index,
@@ -82,4 +84,60 @@ def test_trace_reapplies_leg_direction_to_native_unsigned_coupon_amount() -> Non
     result = _DIAG._compare_traces(python, ore, marks)
 
     assert result["coupon_comparisons"][0]["ore_amount_signed"] == -100.0
+    assert result["coupon_comparisons"][0]["amount_gap"] == 0.0
+
+
+def test_trace_does_not_pair_different_path_indices() -> None:
+    python = [_python_row("FLOATING", -1.0, 7, path_index=127)]
+    ore = [_ore_row(1, 19, 100.0, sample=0)]
+    marks = {
+        ("Swap_1", "2016-02-19", "2016-03-04", 0): {
+            "sample": 0,
+            "fx_to_eur": 1.0,
+            "numeraire": 1.0,
+            "npv_normalized": -99.0,
+        }
+    }
+
+    result = _DIAG._compare_traces(python, ore, marks, path_index=127)
+
+    assert result["matched_coupon_rows"] == 0
+    assert result["ore_trade_marks"] == 0
+    assert result["native_sample_matched"] is False
+    assert result["available_ore_sample_indices"] == [0]
+
+
+def test_trace_fails_closed_when_native_sample_id_is_missing() -> None:
+    python = [_python_row("FLOATING", -1.0, 7, path_index=127)]
+    ore = [_ore_row(1, 19, 100.0)]
+    marks = {
+        ("Swap_1", "2016-02-19", "2016-03-04"): {
+            "fx_to_eur": 1.0,
+            "numeraire": 1.0,
+            "npv_normalized": -99.0,
+        }
+    }
+
+    result = _DIAG._compare_traces(python, ore, marks, path_index=127)
+
+    assert result["matched_coupon_rows"] == 0
+    assert result["native_sample_matched"] is False
+
+
+def test_trace_pairs_same_zero_based_path_index() -> None:
+    python = [_python_row("FLOATING", -1.0, 7, path_index=127)]
+    ore = [_ore_row(1, 19, 100.0, sample=127)]
+    marks = {
+        ("Swap_1", "2016-02-19", "2016-03-04", 127): {
+            "sample": 127,
+            "fx_to_eur": 1.0,
+            "numeraire": 1.0,
+            "npv_normalized": -99.0,
+        }
+    }
+
+    result = _DIAG._compare_traces(python, ore, marks, path_index=127)
+
+    assert result["matched_coupon_rows"] == 1
+    assert result["native_sample_matched"] is True
     assert result["coupon_comparisons"][0]["amount_gap"] == 0.0

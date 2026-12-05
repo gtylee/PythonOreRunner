@@ -26,7 +26,8 @@ if str(ROOT / "src") not in sys.path:
 
 _ORE_TRADE = re.compile(
     r"ORE_DIAG trade=(?P<trade>\S+) eval=(?P<eval>\d{4}-\d\d-\d\d) "
-    r"grid=(?P<grid>\d{4}-\d\d-\d\d).*?npv_local=(?P<npv_local>[-+0-9.eE]+) "
+    r"grid=(?P<grid>\d{4}-\d\d-\d\d).*?sample=(?P<sample>\d+) "
+    r".*?npv_local=(?P<npv_local>[-+0-9.eE]+) "
     r"fx_to_eur=(?P<fx>[-+0-9.eE]+).*?npv_normalized=(?P<npv_normalized>[-+0-9.eE]+) "
     r"numeraire=(?P<numeraire>[-+0-9.eE]+) ccy=(?P<ccy>\S+)"
 )
@@ -51,7 +52,7 @@ def _as_date(pricer: Any, snapshot: Any, t: float) -> str:
     return str(pricer._date_from_time_cached(snapshot, float(t)))
 
 
-def _capture_coupon_rows(path_index: int, allowed_trades: set[str], leg_indices: dict[tuple[str, str], int], focus_dates: set[str] | None = None, capture_all_paths: bool = False):
+def _capture_coupon_rows(path_index: int, allowed_trades: set[str], leg_indices: dict[tuple[str, str], int], focus_dates: set[str] | None = None, capture_all_paths: bool = False, factor_paths: set[int] | None = None):
     from pythonore.compute import irs_xva_utils
     from pythonore.compute import lgm_torch_xva
 
@@ -170,7 +171,7 @@ def _capture_coupon_rows(path_index: int, allowed_trades: set[str], leg_indices:
                             converted_target_base_ratios.append(
                                 [float(wrapped_target(float(nt))) / wrapped_t for nt in row_times]
                             )
-                scenario_node_captures.append({
+                node_capture = {
                     "trade_id": trade_id,
                     "curve_role": curve_role,
                     "eval_times": _numpy(local["t_np"]).tolist(),
@@ -185,7 +186,13 @@ def _capture_coupon_rows(path_index: int, allowed_trades: set[str], leg_indices:
                     "base_discount_at_eval": _path_slice(local["p_t"]),
                     "raw_target_base_ratios": raw_target_base_ratios,
                     "converted_target_base_ratios": converted_target_base_ratios,
-                })
+                }
+                for factor_path in factor_paths or ():
+                    if factor_path < 0 or factor_path >= _numpy(local["x"]).shape[-1]:
+                        raise ValueError(f"factor path {factor_path} is outside simulated path range")
+                    node_capture.setdefault("model_state_x_selected_paths", {})[str(factor_path)] = _numpy(local["x"])[..., factor_path].tolist()
+                    node_capture.setdefault("node_dfs_selected_paths", {})[str(factor_path)] = _numpy(local["node_dfs"])[..., factor_path].tolist()
+                scenario_node_captures.append(node_capture)
             except Exception as exc:
                 scenario_node_captures.append({"trace_error": f"{type(exc).__name__}: {exc}"})
             return trace
@@ -285,6 +292,11 @@ def _capture_coupon_rows(path_index: int, allowed_trades: set[str], leg_indices:
                     "model_state_x": path_slice("x"),
                     "model_H": [float(model.H(float(t))) for t in eval_times],
                     "model_zeta": [float(model.zeta(float(t))) for t in eval_times],
+                    "model_alpha_times": _numpy(getattr(model, "alpha_times", [])).tolist(),
+                    "model_alpha_values": _numpy(getattr(model, "alpha_values", [])).tolist(),
+                    "model_kappa_times": _numpy(getattr(model, "kappa_times", [])).tolist(),
+                    "model_kappa_values": _numpy(getattr(model, "kappa_values", [])).tolist(),
+                    "model_scaling": float(getattr(model, "scaling", 1.0)),
                     "realized_float_coupon_all_paths": _numpy(
                         caller_local.get("realized_coupon", [])
                     ).tolist(),
@@ -490,15 +502,16 @@ def _capture_coupon_rows(path_index: int, allowed_trades: set[str], leg_indices:
     return trace, rows, torch_captures, scenario_node_captures, plain_rows
 
 
-def _read_ore_trace(path: Path) -> tuple[list[dict[str, Any]], dict[tuple[str, str, str], dict[str, Any]]]:
+def _read_ore_trace(path: Path) -> tuple[list[dict[str, Any]], dict[tuple[str, str, str, int], dict[str, Any]]]:
     flows: list[dict[str, Any]] = []
-    marks: dict[tuple[str, str, str], dict[str, Any]] = {}
+    marks: dict[tuple[str, str, str, int], dict[str, Any]] = {}
     current: dict[str, Any] | None = None
     for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
         match = _ORE_TRADE.search(line)
         if match:
             current = match.groupdict()
-            key = (current["trade"], current["eval"], current["grid"])
+            current["sample"] = int(current["sample"])
+            key = (current["trade"], current["eval"], current["grid"], current["sample"])
             marks[key] = {
                 **current,
                 "npv_local": float(current["npv_local"]),
@@ -511,6 +524,7 @@ def _read_ore_trace(path: Path) -> tuple[list[dict[str, Any]], dict[tuple[str, s
         if flow_match and current is not None:
             row = flow_match.groupdict()
             row.update({"trade_id": current["trade"], "observation_date": current["eval"], "closeout_date": current["grid"]})
+            row["sample"] = current["sample"]
             row["leg_index"] = int(row.pop("leg"))
             row["flow_index"] = int(row.pop("index"))
             for field in ("amount", "fixing", "rate", "df"):
@@ -520,13 +534,39 @@ def _read_ore_trace(path: Path) -> tuple[list[dict[str, Any]], dict[tuple[str, s
 
 
 def _compare_traces(
-    python_rows: list[dict[str, Any]], ore_flows: list[dict[str, Any]], ore_marks: dict[tuple[str, str, str], dict[str, Any]]
+    python_rows: list[dict[str, Any]],
+    ore_flows: list[dict[str, Any]],
+    ore_marks: dict[tuple[str, str, str, int], dict[str, Any]],
+    path_index: int = 0,
 ) -> dict[str, Any]:
+    # Python paths and the native diagnostic's `sample` are zero-based. ORE's
+    # rawcube CSV labels those same simulated paths starting at 1, but that
+    # format is not used by this text-trace comparator.
+    selected_marks = {
+        (key[0], key[1], key[2]): mark
+        for key, mark in ore_marks.items()
+        if (
+            (len(key) == 3 and path_index == 0)
+            or (len(key) > 3 and int(mark.get("sample", key[3])) == path_index)
+        )
+    }
+    selected_flows = [
+        row for row in ore_flows
+        if (
+            (row.get("sample") is None and path_index == 0)
+            or (row.get("sample") is not None and int(row["sample"]) == path_index)
+        )
+    ]
+    native_samples = sorted({
+        int(mark.get("sample", key[3]))
+        for key, mark in ore_marks.items()
+        if len(key) > 3 or mark.get("sample") is not None
+    })
     # Python has already removed paid floating coupons, so its local array
     # offset is not ORE's schedule index. Align by trade/date/leg and accrual
     # period instead.
     ore_closeout_by_observation: dict[tuple[str, str], str] = {}
-    for trade, observation, closeout in ore_marks:
+    for trade, observation, closeout in selected_marks:
         ore_closeout_by_observation[(trade, observation)] = closeout
 
     def key(r):
@@ -542,7 +582,7 @@ def _compare_traces(
     ore_by_key = {
         (r.get("trade_id"), r.get("observation_date"), r.get("closeout_date"),
          r.get("leg_index"), r.get("pay_date"), r.get("accrual_start"), r.get("accrual_end")): r
-        for r in ore_flows
+        for r in selected_flows
     }
     comparisons = []
     for key in sorted(py_by_key.keys() & ore_by_key.keys()):
@@ -556,8 +596,8 @@ def _compare_traces(
         # Apply the payer/receiver sign from the portfolio XML in both cases.
         sign = float(py["leg_sign"])
         ore_signed_amount = sign * float(ore_amount)
-        ore_fx = ore_marks[(key[0], key[1], key[2])]["fx_to_eur"]
-        ore_numeraire = ore_marks[(key[0], key[1], key[2])]["numeraire"]
+        ore_fx = selected_marks[(key[0], key[1], key[2])]["fx_to_eur"]
+        ore_numeraire = selected_marks[(key[0], key[1], key[2])]["numeraire"]
         ore_normalized_pv = ore_signed_amount * float(ore_df) * ore_fx / ore_numeraire
         comparisons.append(
             {
@@ -606,7 +646,7 @@ def _compare_traces(
         out = sums.setdefault("|".join(key), {"trade_id": key[0], "observation_date": key[1], "closeout_date": key[2], "python_coupon_pv_sum": 0.0})
         out["python_coupon_pv_sum"] += float(row["normalized_report_pv"])
     for key, out in sums.items():
-        mark = ore_marks.get((out["trade_id"], out["observation_date"], out["closeout_date"]))
+        mark = selected_marks.get((out["trade_id"], out["observation_date"], out["closeout_date"]))
         out["ore_normalized_trade_mark"] = mark["npv_normalized"] if mark else None
         out["python_coupon_sum_minus_ore_trade_mark"] = (
             out["python_coupon_pv_sum"] - mark["npv_normalized"] if mark else None
@@ -618,7 +658,12 @@ def _compare_traces(
         "python_coupon_rows": len(python_rows),
         "matched_coupon_rows": len(comparisons),
         "unmatched_python_coupon_rows": len(python_rows) - len(comparisons),
-        "ore_trade_marks": len(ore_marks),
+        "ore_trade_marks": len(selected_marks),
+        "python_path_index": path_index,
+        "available_ore_sample_indices": native_samples,
+        "native_sample_matched": path_index in native_samples or (
+            not native_samples and path_index == 0 and bool(selected_marks)
+        ),
         "max_abs_normalized_coupon_pv_gap": max(pv_gaps) if pv_gaps else None,
         "max_abs_cashflow_amount_gap": max(amount_gaps) if amount_gaps else None,
         "max_abs_discount_factor_gap": max(discount_gaps) if discount_gaps else None,
@@ -650,6 +695,7 @@ def _compare_torch_forward_traces(torch_captures, ore_flows):
             if (
                 flow.get("trade_id") != capture.get("trade_id")
                 or int(flow.get("leg_index", -1)) != int(capture.get("floating_leg_index", -99))
+                or (flow.get("sample") is not None and int(flow["sample"]) != int(capture.get("path_index", 0)))
             ):
                 continue
             fixing_date = flow.get("fixing_date")
@@ -731,6 +777,8 @@ def main(argv: list[str] | None = None) -> int:
                         help="Date whose current Torch coupon PVs are traced; repeat for closeout dates")
     parser.add_argument("--capture-all-paths", action="store_true",
                         help="Include full FX path matrices for offline paired-factor comparison")
+    parser.add_argument("--factor-path", action="append", type=int, default=[],
+                        help="Also capture LGM state and conditional node DFs for this sample")
     args = parser.parse_args(argv)
     if args.path_index < 0 or args.path_index >= args.paths:
         parser.error("path-index must be inside the simulated path range")
@@ -757,7 +805,8 @@ def main(argv: list[str] | None = None) -> int:
                     raise ValueError(f"multiple {kind} legs for {trade_id} are not supported by this diagnostic")
                 leg_indices[key] = index
     trace, rows, torch_captures, scenario_node_captures, plain_rows = _capture_coupon_rows(
-        args.path_index, allowed, leg_indices, set(args.focus_dates), args.capture_all_paths
+        args.path_index, allowed, leg_indices, set(args.focus_dates),
+        args.capture_all_paths, set(args.factor_path)
     )
     cli_args = [
         str(args.ore_xml.resolve()), "--price", "--xva", "--engine", "python",
@@ -784,7 +833,7 @@ def main(argv: list[str] | None = None) -> int:
     }
     if args.ore_stderr:
         ore_flows, ore_marks = _read_ore_trace(args.ore_stderr)
-        summary["comparison"] = _compare_traces(rows, ore_flows, ore_marks)
+        summary["comparison"] = _compare_traces(rows, ore_flows, ore_marks, args.path_index)
         summary["torch_forward_comparison"] = _compare_torch_forward_traces(
             torch_captures, ore_flows
         )
