@@ -2972,6 +2972,54 @@ def test_compute_realized_float_coupons_uses_ore_update_and_target_curve():
     assert realized[0, 0] > 1.9 * pricing_rate
 
 
+def test_realized_float_coupon_uses_scenario_tenor_nodes_at_update_date():
+    import QuantLib as ql
+
+    class _DeterministicModel:
+        def discount_bond(self, t, maturity, x, p_t, p0_maturity):
+            return np.full_like(np.asarray(x, dtype=float), p0_maturity / p_t)
+
+    asof = ql.Date(5, ql.February, 2016)
+    update = ql.Date(19, ql.February, 2016)
+    dc = ql.Actual365Fixed()
+    t_update = dc.yearFraction(asof, update)
+    curve = lambda t: math.exp(-0.02 * float(t) - 0.01 * float(t) ** 2)
+    legs = {
+        "float_start_time": np.array([4.0 / 365.0]),
+        "float_end_time": np.array([0.5]),
+        "float_accrual": np.array([0.25]),
+        "float_index_accrual": np.array([0.25]),
+        "float_spread": np.array([0.0]),
+        "float_fixing_time": np.array([4.0 / 365.0]),
+        "float_fixing_date": np.array(["2016-02-09"], dtype=object),
+        "float_index": "GBP-LIBOR-3M",
+        "float_index_tenor": "3M",
+    }
+    process_times = np.array([0.0, t_update, 1.0])
+    node_grid = np.full((3, 2), [0.25, 0.5])
+    got = compute_realized_float_coupons(
+        _DeterministicModel(), curve, curve, legs, process_times,
+        np.zeros((3, 1)),
+        fixing_update_times=process_times,
+        fixing_update_dates=("2016-02-05", "2016-02-19", "2017-02-05"),
+        asof_date="2016-02-05", model_day_counter="A365F",
+        target_forward_curve=curve,
+        scenario_node_tenors=node_grid,
+        scenario_interpolation_tenors=np.array([0.25, 0.5]),
+        scenario_curve_day_counter="A365F",
+    )
+    index = ql.GBPLibor(ql.Period("3M"))
+    value_date = index.valueDate(update)
+    maturity_date = index.maturityDate(value_date)
+    knots = np.array([0.0, 0.25, 0.5])
+    log_dfs = np.log([1.0, curve(t_update + 0.25) / curve(t_update),
+                      curve(t_update + 0.5) / curve(t_update)])
+    value_df = math.exp(np.interp(dc.yearFraction(update, value_date), knots, log_dfs))
+    maturity_df = math.exp(np.interp(dc.yearFraction(update, maturity_date), knots, log_dfs))
+    expected = (value_df / maturity_df - 1.0) / index.dayCounter().yearFraction(value_date, maturity_date)
+    assert float(got[0, 0]) == pytest.approx(expected, abs=1.0e-12)
+
+
 def test_swap_npv_uses_explicit_live_coupons_for_averaged_overnight_legs():
     class _DummyModel:
         def discount_bond(self, t, maturity, x, p_t, p0_maturity):

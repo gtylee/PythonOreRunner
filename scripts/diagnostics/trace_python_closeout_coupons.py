@@ -51,7 +51,7 @@ def _as_date(pricer: Any, snapshot: Any, t: float) -> str:
     return str(pricer._date_from_time_cached(snapshot, float(t)))
 
 
-def _capture_coupon_rows(path_index: int, allowed_trades: set[str], leg_indices: dict[tuple[str, str], int]):
+def _capture_coupon_rows(path_index: int, allowed_trades: set[str], leg_indices: dict[tuple[str, str], int], focus_dates: set[str] | None = None):
     from pythonore.compute import irs_xva_utils
     from pythonore.compute import lgm_torch_xva
 
@@ -74,8 +74,14 @@ def _capture_coupon_rows(path_index: int, allowed_trades: set[str], leg_indices:
         torch_first_line + offset for offset, line in enumerate(torch_source)
         if "pv = pv + torch.sum(amount * p_tp_d * live[:, :, None]" in line
     }
+    torch_fixed_capture_lines = {
+        torch_first_line + offset for offset, line in enumerate(torch_source)
+        if "pv = pv + torch.sum(fixed_disc * fixed_amount[None," in line
+    }
     torch_captures: list[dict[str, Any]] = []
     torch_code = torch_method.__code__
+    plain_rows: list[dict[str, Any]] = []
+    pricing_call_ids: dict[str, int] = {}
     scenario_helper = lgm_torch_xva._scenario_curve_discount_grid_torch
     scenario_source, scenario_first_line = inspect.getsourcelines(scenario_helper)
     scenario_capture_lines = {
@@ -183,7 +189,7 @@ def _capture_coupon_rows(path_index: int, allowed_trades: set[str], leg_indices:
             except Exception as exc:
                 scenario_node_captures.append({"trace_error": f"{type(exc).__name__}: {exc}"})
             return trace
-        if frame.f_code is torch_code and frame.f_lineno in torch_capture_lines:
+        if frame.f_code is torch_code and frame.f_lineno in (torch_capture_lines | torch_fixed_capture_lines):
             local = frame.f_locals
             try:
                 caller = frame.f_back
@@ -200,6 +206,46 @@ def _capture_coupon_rows(path_index: int, allowed_trades: set[str], leg_indices:
                 snapshot = ctx.snapshot
                 p = int(path_index)
                 eval_times = _numpy(local["eval_times_np"])
+                target_indices = [i for i, t in enumerate(eval_times)
+                                  if focus_dates and _as_date(pricer, snapshot, float(t)) in focus_dates]
+                fixed_leg = frame.f_lineno in torch_fixed_capture_lines
+                if fixed_leg:
+                    pricing_call_ids[trade_id] = pricing_call_ids.get(trade_id, -1) + 1
+                call_id = pricing_call_ids.get(trade_id, 0)
+                if target_indices:
+                    kind = "FIXED" if fixed_leg else "FLOATING"
+                    leg_idx = leg_indices[(trade_id, kind)]
+                    legs_local = local["legs"]
+                    prefix = "fixed" if fixed_leg else "float"
+                    pay_all = _numpy(legs_local[f"{prefix}_pay_time"])
+                    starts = _numpy(legs_local.get(f"{prefix}_start_time", pay_all))
+                    ends = _numpy(legs_local.get(f"{prefix}_end_time", pay_all))
+                    fixings = _numpy(legs_local.get("float_fixing_time", starts))
+                    mask = _numpy(local["fixed_live"] if fixed_leg else local["live"])
+                    dfs = _numpy(local["fixed_disc"] if fixed_leg else local["p_tp_d"])
+                    amounts = _numpy(local["fixed_amount"] if fixed_leg else local["amount"])
+                    for i in target_indices:
+                        for j in np.flatnonzero(mask[i]):
+                            signed = float(amounts[j] if fixed_leg else amounts[i, j, p])
+                            discount = float(dfs[i, j, p])
+                            plain_rows.append({
+                                "trade_id": trade_id, "kind": kind, "leg_index": leg_idx,
+                                "date": _as_date(pricer, snapshot, float(eval_times[i])),
+                                "reference_date": _as_date(
+                                    pricer, snapshot,
+                                    float(inputs.curve_reference_times[i]
+                                          if inputs.curve_reference_times is not None else inputs.times[i])),
+                                "eval_index": i, "pricing_call_id": call_id,
+                                "flow_index": int(j),
+                                "pay_date": _as_date(pricer, snapshot, float(pay_all[j])),
+                                "accrual_start": _as_date(pricer, snapshot, float(starts[j])),
+                                "accrual_end": _as_date(pricer, snapshot, float(ends[j])),
+                                "fixing_date": _as_date(pricer, snapshot, float(fixings[j])) if not fixed_leg else None,
+                                "amount_signed": signed, "discount_factor": discount,
+                                "local_pv": signed * discount,
+                            })
+                if fixed_leg:
+                    return trace
                 def path_slice(name):
                     value = local.get(name)
                     if value is None:
@@ -437,7 +483,7 @@ def _capture_coupon_rows(path_index: int, allowed_trades: set[str], leg_indices:
             rows.append({"trace_error": f"{type(exc).__name__}: {exc}", "line": frame.f_lineno})
         return trace
 
-    return trace, rows, torch_captures, scenario_node_captures
+    return trace, rows, torch_captures, scenario_node_captures, plain_rows
 
 
 def _read_ore_trace(path: Path) -> tuple[list[dict[str, Any]], dict[tuple[str, str, str], dict[str, Any]]]:
@@ -677,6 +723,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--path-index", type=int, default=0)
     parser.add_argument("--trade-id", action="append", dest="trade_ids", default=[])
+    parser.add_argument("--focus-date", action="append", dest="focus_dates", default=[],
+                        help="Date whose current Torch coupon PVs are traced; repeat for closeout dates")
     args = parser.parse_args(argv)
     if args.path_index < 0 or args.path_index >= args.paths:
         parser.error("path-index must be inside the simulated path range")
@@ -702,8 +750,8 @@ def main(argv: list[str] | None = None) -> int:
                 if key in leg_indices:
                     raise ValueError(f"multiple {kind} legs for {trade_id} are not supported by this diagnostic")
                 leg_indices[key] = index
-    trace, rows, torch_captures, scenario_node_captures = _capture_coupon_rows(
-        args.path_index, allowed, leg_indices
+    trace, rows, torch_captures, scenario_node_captures, plain_rows = _capture_coupon_rows(
+        args.path_index, allowed, leg_indices, set(args.focus_dates)
     )
     cli_args = [
         str(args.ore_xml.resolve()), "--price", "--xva", "--engine", "python",
@@ -721,6 +769,8 @@ def main(argv: list[str] | None = None) -> int:
     summary: dict[str, Any] = {
         "python_rows": rows,
         "python_row_count": len(rows),
+        "current_torch_coupon_rows": plain_rows,
+        "current_torch_coupon_row_count": len(plain_rows),
         "torch_captures": torch_captures,
         "torch_capture_count": len(torch_captures),
         "scenario_node_captures": scenario_node_captures,
@@ -734,6 +784,8 @@ def main(argv: list[str] | None = None) -> int:
         )
     args.trace_output.write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
     print(f"Wrote {len(rows)} Python coupon trace rows to {args.trace_output}")
+    if args.focus_dates:
+        print(f"Captured {len(plain_rows)} current Torch coupon rows at {', '.join(args.focus_dates)}")
     if "comparison" in summary:
         comp = summary["comparison"]
         print(

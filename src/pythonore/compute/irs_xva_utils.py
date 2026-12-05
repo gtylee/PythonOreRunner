@@ -2157,6 +2157,9 @@ def compute_realized_float_coupons(
     asof_date: str | None = None,
     model_day_counter: str = "A365F",
     target_forward_curve: Callable[[float], float] | None = None,
+    scenario_node_tenors: np.ndarray | None = None,
+    scenario_interpolation_tenors: np.ndarray | None = None,
+    scenario_curve_day_counter: str | None = None,
 ) -> np.ndarray:
     """Pathwise full floating coupon (forward+spread) locked at each fixing time.
 
@@ -2250,8 +2253,44 @@ def compute_realized_float_coupons(
         x_fix = interpolate_path_grid(sim_times, x_paths_on_sim_grid, fixing_time)[0, :]
         p_ft_f = float(fixing_curve(fixing_time))
         s_eff = max(start_time, fixing_time)
-        p_t_s_f = model.discount_bond(fixing_time, s_eff, x_fix, p_ft_f, float(fixing_curve(s_eff)))
-        p_t_e_f = model.discount_bond(fixing_time, end_time, x_fix, p_ft_f, float(fixing_curve(end_time)))
+        if (scenario_node_tenors is not None and scenario_interpolation_tenors is not None
+                and scenario_curve_day_counter and index is not None and update_index is not None):
+            # FixingManager requests the index on the *updated scenario market*.
+            # That market rebuilds a log-linear curve from simulated tenor-node
+            # quotes; querying the model-implied target directly biases locked
+            # coupons whenever the fixing period falls between those nodes.
+            process_index = int(np.searchsorted(sim_times, fixing_time))
+            if (process_index >= len(sim_times)
+                    or abs(float(sim_times[process_index]) - fixing_time) > 1.0e-10):
+                raise ValueError("fixing update date is not on the scenario process grid")
+            node_offsets = np.asarray(scenario_node_tenors[process_index], dtype=float)
+            knots = np.concatenate(([0.0], np.asarray(scenario_interpolation_tenors, dtype=float)))
+            node_maturities = fixing_time + node_offsets
+            node_dfs = np.stack([
+                np.asarray(model.discount_bond(
+                    fixing_time, float(t), x_fix, p_ft_f, float(fixing_curve(float(t)))
+                ), dtype=float)
+                for t in node_maturities
+            ])
+            log_dfs = np.vstack((np.zeros((1, n_paths)), np.log(np.maximum(node_dfs, 1.0e-18))))
+
+            def scenario_df(query_date: date) -> np.ndarray:
+                offset = max(0.0, _year_fraction(
+                    date(update_ql_date.year(), update_ql_date.month(), update_ql_date.dayOfMonth()),
+                    query_date, scenario_curve_day_counter,
+                ))
+                right = min(max(int(np.searchsorted(knots, offset, side="right")), 1), len(knots) - 1)
+                left = right - 1
+                weight = (offset - knots[left]) / (knots[right] - knots[left])
+                return np.exp(log_dfs[left] + weight * (log_dfs[right] - log_dfs[left]))
+
+            value_py = date(value_date.year(), value_date.month(), value_date.dayOfMonth())
+            maturity_py = date(maturity_date.year(), maturity_date.month(), maturity_date.dayOfMonth())
+            p_t_s_f = scenario_df(value_py)
+            p_t_e_f = scenario_df(maturity_py)
+        else:
+            p_t_s_f = model.discount_bond(fixing_time, s_eff, x_fix, p_ft_f, float(fixing_curve(s_eff)))
+            p_t_e_f = model.discount_bond(fixing_time, end_time, x_fix, p_ft_f, float(fixing_curve(end_time)))
         if is_averaged:
             fwd_path = np.log(np.clip(p_t_s_f / p_t_e_f, 1.0e-18, None)) / accrual_time
         else:

@@ -1355,3 +1355,40 @@ failure in the EUR ten-year discount-factor assertion
 The same assertion fails on an isolated clean worktree at base `cae48b7b8`, so
 it is a pre-existing QuantLib 1.44 curve-fit failure and was not changed in
 this credit-curve pass.
+
+### Paired fixing update diagnostic (5 December 2026)
+
+The fresh 1,024-path seed-42 Sobol run now traces coupon PVs from the actual
+Torch swap pricer. On sample 0 at the 6 November 2017 observation and
+20 November sticky closeout, the USD swap's 22 January 2018 floating amount
+was `-129,167.23` in Python versus `+132,892.90` before payer direction in
+ORE. The native `FixingManager` requests the index on the updated scenario
+market. Python had projected the locked fixing from the continuous model
+target curve. Rebuilding the configured log-linear tenor curve at the fixing
+update date changes the Python amount to `-132,865.52`, leaving `€27.38` on
+that coupon before discounting. The GBP swap's first floating amount changes
+from `+180,244.00` to `+179,163.47`, versus ORE `+179,216.19`.
+
+The change is a source-convention correction, not a calibration to native
+output. The same fixed quote inputs were used in fresh, separate native and
+Python runs. Overall parity remains gated:
+
+| Case, 1,024 paths | Metric | Python after | Fresh ORE | Python minus ORE |
+| --- | --- | ---: | ---: | ---: |
+| No CSA | CVA | 145,029.17 | 145,371.87 | -342.70 |
+| No CSA | DVA | 198,511.49 | 198,907.00 | -395.51 |
+| Active CSA, 2W sticky MPOR | CVA | 13,324.62 | 13,374.74 | -50.12 |
+| Active CSA, 2W sticky MPOR | DVA | 23,413.46 | 23,480.09 | -66.63 |
+
+The first corrected coupons align more closely, but other pathwise coupon and
+trade marks still differ. The no-CSA aggregate CVA/DVA residuals increase
+because previously offsetting coupon errors no longer cancel. No acceptance
+tolerance was relaxed. The diagnostic hook uses `--focus-date` for the
+observation and closeout dates; native trace files are read only after the
+Python CLI completes.
+
+The three focused fixing tests pass. A wider run of
+`test_runtime_rate_swap_support.py`, `test_irs_xva_utils.py`, and
+`test_lgm_torch_sensitivity.py` yielded 116 passed and 16 failed. The
+unchanged `2d13a0e9a` worktree under the same Python/QuantLib/Torch
+environment yielded 115 passed and the identical 16 failures.

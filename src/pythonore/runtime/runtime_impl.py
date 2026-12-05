@@ -6697,6 +6697,12 @@ class PythonLgmAdapter:
         fixed_mask = np.asarray(legs.get("float_is_historically_fixed", np.zeros(s.shape, dtype=bool)), dtype=bool)
         fixing_kwargs = {}
         if ctx is not None:
+            target_fwd = self._resolve_index_curve(
+                ctx.inputs,
+                str(ccy or ctx.inputs.model_ccy),
+                str(legs.get("float_index", "")),
+                simulation=False,
+            )
             fixing_kwargs = {
                 "fixing_update_times": np.asarray(ctx.inputs.valuation_times, dtype=float),
                 "fixing_update_dates": ctx.inputs.observation_dates,
@@ -6704,13 +6710,19 @@ class PythonLgmAdapter:
                 "model_day_counter": self._day_counter_from_sim_xml(
                     (ctx.snapshot.config.xml_buffers or {}).get("simulation.xml", "")
                 ),
-                "target_forward_curve": self._resolve_index_curve(
-                    ctx.inputs,
-                    str(ccy or ctx.inputs.model_ccy),
-                    str(legs.get("float_index", "")),
-                    simulation=False,
-                ),
+                "target_forward_curve": target_fwd,
             }
+            node_grid = self._scenario_node_tenor_grid(legs, ctx.inputs, ctx.snapshot)
+            if node_grid is not None:
+                coordinates = self._scenario_curve_time_coordinates(
+                    legs, ctx.inputs, ctx.snapshot, target_fwd, np.asarray([], dtype=float)
+                )
+                if coordinates is not None:
+                    fixing_kwargs.update({
+                        "scenario_node_tenors": node_grid,
+                        "scenario_interpolation_tenors": coordinates[0],
+                        "scenario_curve_day_counter": getattr(target_fwd, "curve_day_counter", None),
+                    })
         out = self._irs_utils.compute_realized_float_coupons(
             model=model,
             p0_disc=p0_disc,
