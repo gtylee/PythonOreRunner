@@ -51,7 +51,7 @@ def _as_date(pricer: Any, snapshot: Any, t: float) -> str:
     return str(pricer._date_from_time_cached(snapshot, float(t)))
 
 
-def _capture_coupon_rows(path_index: int, allowed_trades: set[str], leg_indices: dict[tuple[str, str], int], focus_dates: set[str] | None = None):
+def _capture_coupon_rows(path_index: int, allowed_trades: set[str], leg_indices: dict[tuple[str, str], int], focus_dates: set[str] | None = None, capture_all_paths: bool = False):
     from pythonore.compute import irs_xva_utils
     from pythonore.compute import lgm_torch_xva
 
@@ -259,9 +259,12 @@ def _capture_coupon_rows(path_index: int, allowed_trades: set[str], leg_indices:
 
                 shared_fx = getattr(ctx, "shared_fx_sim", None)
                 fx_paths = {}
+                fx_paths_all = {}
                 if shared_fx is not None:
                     for key, values in shared_fx.sim.get("s", {}).items():
                         fx_paths[str(key)] = path_slice_from(values)
+                        if capture_all_paths:
+                            fx_paths_all[str(key)] = _numpy(values).tolist()
 
                 ref_times = getattr(inputs, "curve_reference_times", None)
                 if ref_times is None:
@@ -317,6 +320,7 @@ def _capture_coupon_rows(path_index: int, allowed_trades: set[str], leg_indices:
                     "spread": _numpy(local["spread"]).tolist(),
                     "gearing": _numpy(local.get("legs", {}).get("float_gearing", [])).tolist(),
                     "fx_paths": fx_paths,
+                    "fx_paths_all": fx_paths_all if capture_all_paths else None,
                     "scenario_fwd_node_tenors": _numpy(legs.get("scenario_node_tenor_grid", [])).tolist(),
                     "scenario_fwd_interpolation_node_tenors": _numpy(legs.get("scenario_fwd_interpolation_node_tenors", [])).tolist(),
                     "scenario_fwd_node_grid": path_slice("scenario_grid"),
@@ -725,6 +729,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--trade-id", action="append", dest="trade_ids", default=[])
     parser.add_argument("--focus-date", action="append", dest="focus_dates", default=[],
                         help="Date whose current Torch coupon PVs are traced; repeat for closeout dates")
+    parser.add_argument("--capture-all-paths", action="store_true",
+                        help="Include full FX path matrices for offline paired-factor comparison")
     args = parser.parse_args(argv)
     if args.path_index < 0 or args.path_index >= args.paths:
         parser.error("path-index must be inside the simulated path range")
@@ -751,7 +757,7 @@ def main(argv: list[str] | None = None) -> int:
                     raise ValueError(f"multiple {kind} legs for {trade_id} are not supported by this diagnostic")
                 leg_indices[key] = index
     trace, rows, torch_captures, scenario_node_captures, plain_rows = _capture_coupon_rows(
-        args.path_index, allowed, leg_indices, set(args.focus_dates)
+        args.path_index, allowed, leg_indices, set(args.focus_dates), args.capture_all_paths
     )
     cli_args = [
         str(args.ore_xml.resolve()), "--price", "--xva", "--engine", "python",

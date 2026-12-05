@@ -1,6 +1,6 @@
 # Input-only file-level acceptance matrix
 
-Updated 2026-12-04. This matrix records bounded acceptance evidence for PythonORE
+Updated 2026-12-05. This matrix records bounded acceptance evidence for PythonORE
 invoked from `ore.xml`. A price marked accepted covers only the listed report
 and product configurations; it does not imply general ORE file-level
 compatibility. XVA remains diagnostic where indicated. Python runs use copied
@@ -14,8 +14,8 @@ separately and compared after both programs finish.
 | EUR vanilla swap, `Examples/MinimalSetup/Input` | `npv.csv`, `flows.csv` | Yes; fresh native process from a separate copy | **Accepted for these two reports** | NPV: 1 row, same schema, max numeric difference 0. Cashflows: 60 rows, same schema, max numeric difference `9.02e-10`; numeric tolerance `1e-6`. Curves, sensitivities and XVA are outside this result. |
 | GBP/USD FX forward, `Examples/InputOnlyFx` | `npv.csv` for 3M, 1Y, 5Y, each currency direction | Yes; `scripts/run_input_only_fx_acceptance.py --fresh-ore ...` | **Accepted for NPV only** | Schema exact; configured tolerance `$10` in each trade currency and `1e-6` maturity-time. Five cases matched printed precision; two 5Y cases differ by `$0.77` and `$0.55`. No XVA, flows or exposure acceptance. |
 | Cap, floor and collar portfolio, `Examples/Exposure/Input/ore_capfloor.xml` | Per-trade `npv.csv` rows; 128-path XVA and exposure diagnostics | Yes; a separate fresh native ORE run from raw inputs | **Pricing accepted narrowly; XVA diagnostic only** | Three unique rows (`cap_01`, `floor_01`, `collar_02`); each USD NPV residual is under `$150` (observed `$67.17`, `$68.66`, `$135.82`). For XVA, CVA/DVA/FBA/FCA signs agree, but numerical and exposure differences below remain; no overall file-level acceptance. |
-| Three swaps plus GBP/USD forward, no active CSA, 1,024-path Sobol bridge | `npv.csv`, trade/netting EPE/ENE/PFE, CVA/DVA/FBA/FCA | Yes; Python and native ORE each ran from fresh input-only copies, seed 42 | **Diagnostic only** | Current CVA/DVA/FBA/FCA residuals are `-€292.36/-€309.69/-€69.02/+€25.58`. Netting EPE/ENE/PFE/ExpectedCollateral RMSE is `€8,016/€3,546/€28,605/€157`; maximum absolute gaps are `€18,074/€7,840/€104,623/€813`. The configured own-credit curve reduced DVA residual from `-€2,438.49` to `-€309.69`; default-mark and exposure differences still prevent acceptance. |
-| Three swaps plus GBP/USD forward, active CSA and 2W sticky-date MPOR, 1,024-path Sobol bridge | `npv.csv`, trade/netting exposure, paired closeout paths, XVA | Yes; Python and native ORE each ran from fresh input-only copies, seed 42 | **Diagnostic only; fail-closed** | 27 exposure dates, 26 paired future dates. CVA/DVA/FBA/FCA residuals are `-€49.76/-€66.00/-€8.05/+€5.85`. Netting EPE/ENE/PFE/ExpectedCollateral RMSE is `€4,001/€2,545/€17,681/€7,731`; maximum absolute gaps are `€17,746/€10,789/€86,328/€20,564`. Trade EPE/ENE paths and marginal allocations still differ; XVA report values are not accepted. |
+| Three swaps plus GBP/USD forward, no active CSA, 1,024-path Sobol bridge | `npv.csv`, trade/netting EPE/ENE/PFE, CVA/DVA/FBA/FCA | Yes; Python and native ORE each ran from fresh input-only copies, seed 42 | **Diagnostic only** | After the source-matched fixing update, CVA/DVA/FBA/FCA residuals are `-€342.70/-€395.51/-€109.84/+€33.06`. Netting EPE/ENE/PFE/ExpectedCollateral RMSE is `€8,036/€3,259/€27,639/€156`; maximum absolute gaps are `€17,584/€5,577/€102,754/€813`. The configured own-credit curve and source-matched fixing reduce some profile differences, while trade marks still differ and prevent acceptance. |
+| Three swaps plus GBP/USD forward, active CSA and 2W sticky-date MPOR, 1,024-path Sobol bridge | `npv.csv`, trade/netting exposure, paired closeout paths, XVA | Yes; Python and native ORE each ran from fresh input-only copies, seed 42 | **Diagnostic only; fail-closed** | 27 exposure dates, 26 paired future dates. After the source-matched fixing update, CVA/DVA/FBA/FCA residuals are `-€50.12/-€66.63/-€8.35/+€5.91`. Netting EPE/ENE/PFE/ExpectedCollateral RMSE is `€4,000/€2,545/€17,676/€7,795`; maximum absolute gaps are `€17,745/€10,787/€86,303/€20,417`. Trade EPE/ENE paths and marginal allocations still differ; XVA report values are not accepted. |
 | Single USD Swap_3, inactive CSA and active CSA with 2W sticky-date MPOR | Input-only CLI run; paired default and closeout marks; CVA/DVA/FBA/FCA | Yes; 128 Sobol bridge paths, seed 42, native ORE from separate fresh inputs | **Diagnostic only; fail-closed** | Input-only Python XVA CLI runs for one swap. ORE depth-0 overlay changes first-date default RMSE `€55,248` to `€2,310`, but closeout RMSE remains `€75,729`; overlay-on XVA still differs materially. |
 
 The XVA comparator checks the netting-set aggregate and trade rows by key.
@@ -1315,27 +1315,30 @@ raw quote is missing.
 | No CSA | DVA | 196,468.51 | 198,597.31 | 198,907.00 | -309.69 |
 | Active CSA + 2W sticky MPOR | DVA | 23,162.06 | 23,414.09 | 23,480.09 | -66.00 |
 
-This reduces the DVA gap by 87% in the no-CSA case and 79% with active CSA.
-The other current no-CSA residuals are CVA `-€292.36`, FBA `-€69.02`, and FCA
-`+€25.58`; with active CSA they are CVA `-€49.76`, FBA `-€8.05`, and FCA
-`+€5.85`. The own-credit survival curve also enters FBA weighting, so the
-configured bootstrap moves FBA as well as DVA.
+At this stage, the configured bootstrap reduced the DVA gap by 87% in the
+no-CSA case and 79% with active CSA. The other then-current no-CSA residuals
+were CVA `-€292.36`, FBA `-€69.02`, and FCA `+€25.58`; with active CSA they
+were CVA `-€49.76`, FBA `-€8.05`, and FCA `+€5.85`. The later fixing update
+diagnostic below supersedes these values for the latest paired run. The
+own-credit survival curve also enters FBA weighting, so the configured
+bootstrap moves FBA as well as DVA.
 
 Offline comparison of the Python bootstrap with the separate fresh ORE
 `curves.csv` found maximum absolute BANK survival-probability difference
 `9.152e-5` at the 27 exposure dates. Reweighting the unchanged Python ENE
 profiles with the ORE survival curve changes DVA by only `€16.47` without CSA
 and `€25.61` with CSA. The remaining XVA difference is therefore no longer
-explained primarily by the credit curve. The paired netting ENE RMSE remains
+explained primarily by the credit curve. At that pre-fixing-update revision,
+paired netting ENE RMSE was
 `€3,546` without CSA and `€2,545` with CSA (mean Python-minus-ORE gaps
 `-€2,065` and `+€218`). Across matched default-date samples, trade mark
 residuals remain highly correlated but have systematic levels: for the no-CSA
 case, default-mark RMSE is `€7,918` for the FX forward, `€21,507` for Swap_1,
 `€4,656` for Swap_2 and `€9,915` for Swap_3. A prior paired numeraire check
 showed bias `-8.34e-6`, RMSE `1.84e-4` and maximum absolute difference
-`0.00415`; this is not the main source of the DVA residual. The remaining
-trade-level/default-mark and XVA aggregation differences are unresolved, so
-both cases remain diagnostic-only.
+`0.00415`; this is not the main source of the DVA residual. The subsequent
+paired fixing update and current FX alignment checks are reported below; both
+CSA cases remain diagnostic-only pending exposure and XVA parity.
 
 Focused checks run:
 
@@ -1379,6 +1382,22 @@ Python runs. Overall parity remains gated:
 | No CSA | DVA | 198,511.49 | 198,907.00 | -395.51 |
 | Active CSA, 2W sticky MPOR | CVA | 13,324.62 | 13,374.74 | -50.12 |
 | Active CSA, 2W sticky MPOR | DVA | 23,413.46 | 23,480.09 | -66.63 |
+
+The same input-only 1,024-path runs show that USD/EUR spot is well aligned at
+the largest 2017 default-mark date once native `scenariodata` dates are mapped
+to Python observation times rather than process-grid array positions. At
+6 November 2017, all 1,024 paired spots have RMSE `0.00014945`, mean
+Python/ORE ratio `0.999827`, and maximum absolute relative gap `0.0273%`.
+This removes the apparent multi-percent FX discrepancy caused by comparing
+different process-grid indices. On the matching Swap_3 sticky path, the
+remaining measured difference is in conditional curve nodes: native versus
+Python 3M/6M/1Y/2Y forward node DFs are
+`0.99725846/0.99429189/0.98793249/0.97348574` versus
+`0.99732578/0.99425977/0.98790044/0.97345173`; the discount node DFs are
+`0.99561272/0.99136580/0.98230207/0.96239475` versus
+`0.99570608/0.99131614/0.98225182/0.96233386`. These small node residuals
+and pathwise coupon mark differences remain the next source-level target; no
+XVA acceptance tolerance was changed.
 
 The first corrected coupons align more closely, but other pathwise coupon and
 trade marks still differ. The no-CSA aggregate CVA/DVA residuals increase
